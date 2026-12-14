@@ -489,8 +489,10 @@ pub struct FrameIn {
     pub record: Option<Record>,
     /// From 5:00 until the module has used it (`FrameOut::m5_done`).
     pub m5: Option<M5In>,
+    /// Arms Race pick-ups so far by team 0 and team 1 (`RawSnap::picks`); None in a battle without them.
+    pub picks: Option<[i64; 2]>,
 }
-wire!(FrameIn { stage, my_team, me, group, own_damage, named, players, record, m5 });
+wire!(FrameIn { stage, my_team, me, group, own_damage, named, players, record, m5, picks });
 
 /// Something the app writes in its log; `x` as the kind says.
 #[derive(Clone, Copy)]

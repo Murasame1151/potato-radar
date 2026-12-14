@@ -131,6 +131,7 @@ impl LiveModel {
         let snap = dec.snapshot();
         let my_team = dec.me().and_then(|p| p.team);
         let stage = snap.as_ref().and_then(|s| s.stage);
+        let picks = snap.as_ref().and_then(|s| s.picks);
         let record = match (snap, my_team) {
             (Some(snap), Some(_)) => Some(dec.record("", &[snap])?),
             _ => None,
@@ -149,6 +150,7 @@ impl LiveModel {
             players: frame_players(dec),
             record,
             m5: (!self.m5_done && sec.is_some_and(|s| s as f64 >= crate::plan_a::M5_S)).then(|| m5_in(dec, snaps)).flatten(),
+            picks,
         };
         let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
         self.m5_done = out.m5_done;

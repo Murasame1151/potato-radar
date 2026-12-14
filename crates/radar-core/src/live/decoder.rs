@@ -58,6 +58,9 @@ pub struct RawSnap {
     /// The decoder's credit for sinkings and every ship's known loss of health so far (`Decoder::credit`, `named`).
     pub credit: Pairs,
     pub lost: HashMap<i64, f64>,
+    /// Arms Race pick-ups taken so far by team 0 and team 1 (`BattleLogic.state.drop.picked`, seen whoever took them);
+    /// None in a battle without them.
+    pub picks: Option<[i64; 2]>,
 }
 
 /// (victim's vehicle, attacker's vehicle) -> damage.
@@ -622,6 +625,17 @@ impl Decoder {
             let Value::Str(class) = k.field(types, "shipType")? else { return None };
             kill.insert(String::from_utf8_lossy(class).into_owned(), pair(&k, "reward", "penalty")?);
         }
+        // one pick-up can name two ships of the same team: it counts once, for the team of the first one known
+        let picks = state.field(types, "drop").filter(|d| matches!(d, Value::Dict(..))).map(|d| {
+            let mut n = [0; 2];
+            for pick in list(d, "picked").unwrap_or_default() {
+                let owners = list(&pick, "owners").unwrap_or_default();
+                if let Some(t @ (0 | 1)) = owners.iter().find_map(|o| o.int().and_then(|v| self.seat(v)).and_then(|p| p.team)) {
+                    n[t as usize] += 1;
+                }
+            }
+            n
+        });
         Some(RawSnap {
             stage: int(logic, "battleStage"),
             left: int(logic, "timeLeft"),
@@ -639,6 +653,7 @@ impl Decoder {
             fires: self.fires.count.clone(),
             credit: self.credit.clone(),
             lost: self.lost.clone(),
+            picks,
         })
     }
 
