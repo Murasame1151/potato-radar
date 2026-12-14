@@ -112,7 +112,15 @@ fn a_finished_battle_as_a_picture() {
     let tall = page(&Model::default(), &d, &v, &Approx).pane.map_or(720.0, |b| b.content + super::NAV).ceil();
     let p = page(&Model::default(), &d, &View { size: (840.0, tall), ..v }, &Approx);
     std::fs::write(dir.join("stats-840.png"), kit::offscreen::png(&p.scene, 840.0, v.scale, false).unwrap()).unwrap();
-    for id in ids.split(',') {
+    // and each day of it
+    for key in got.answer.summary.days.keys() {
+        let day = Some(Day::of(key));
+        let v = View { stats: Stats { day, shown: day, ..Default::default() }, ..v };
+        let tall = page(&Model::default(), &d, &v, &Approx).pane.map_or(720.0, |b| b.content + super::NAV).ceil();
+        let p = page(&Model::default(), &d, &View { size: (840.0, tall), ..v }, &Approx);
+        std::fs::write(dir.join(format!("stats-{key}-840.png")), kit::offscreen::png(&p.scene, 840.0, v.scale, false).unwrap()).unwrap();
+    }
+    for id in ids.split(',').filter(|id| !id.is_empty()) {
         fn part<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
             serde_json::from_str(&text?).ok()
         }

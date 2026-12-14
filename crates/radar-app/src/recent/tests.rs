@@ -8,16 +8,18 @@ const ANSWER: &str = r#"{
       "div": { "1": { "battles": 3, "wins": 2, "win": 66.6, "pr": 1600, "damage": 1, "xp": 1, "xpw": 1, "dr": 1, "fr": 1, "kills": 1, "survive": 1, "hit": 1 } },
       "ships": [ { "ship": "3552524080", "battles": 2, "wins": 2, "win": 100, "pr": 3527, "damage": 2e5, "xp": 1, "xpw": 1, "dr": 2, "fr": 2, "kills": 2, "survive": 100, "hit": 50 },
                  { "ship": "999", "battles": 1, "wins": 0, "win": 0, "pr": null, "damage": 5e4, "xp": 1, "xpw": 1, "dr": null, "fr": null, "kills": 0, "survive": 0, "hit": null } ],
-      "weapons": { "main": 3 }, "kills_total": 3, "wo_avg": 0.48, "wo_n": 2, "verdict": "good", "rows": [] } },
+      "weapons": { "main": 3 }, "kills_total": 3, "lean": null, "wo_n": 2, "verdict": "good", "rows": [] } },
     "days": {
       "2026-12-10": { "battles": 1, "wins": 0, "win": 0, "pr": null, "damage": 5e4, "xp": 1, "xpw": 1, "dr": null, "fr": null, "kills": 0, "survive": 0, "hit": null,
         "kd": null, "from": "2026-12-10T20:00:00", "to": "2026-12-10T20:00:00", "div": {}, "ships": [], "weapons": {}, "kills_total": 0,
-        "wo_avg": null, "wo_n": 0, "verdict": "few",
+        "lean": null, "wo_n": 0, "verdict": "few",
         "rows": [ { "id": "a", "ship": "999", "t": "20:00", "win": 0, "map": "16_OC_bees_to_honey", "damage": 50000, "kills": 0, "rank": 9, "wo": null, "with": null,
                     "margin": null, "p5": null, "pmin": null, "pmax": null, "v": "fed", "div": 1, "alive": false, "life": 400 } ] },
       "2026-12-11": { "battles": 2, "wins": 2, "win": 100, "pr": 3527, "damage": 2e5, "xp": 1, "xpw": 1, "dr": 2, "fr": 2, "kills": 2, "survive": 100, "hit": 50,
         "kd": null, "from": "2026-12-11T21:00:00", "to": "2026-12-12T02:55:30", "div": {}, "ships": [], "weapons": {}, "kills_total": 4,
-        "wo_avg": 0.48, "wo_n": 2, "verdict": "great",
+        "lean": { "n": 2, "punish": 15.68, "carry": 11.52, "spread": 0.5215, "bias": -0.1529, "net": -0.0797, "cell": null,
+                  "expected": 0.96, "wins": 2, "sd": 0.6033 },
+        "wo_n": 2, "verdict": "great",
         "rows": [ { "id": "b", "ship": "3552524080", "t": "21:00", "win": 1, "map": "x", "damage": 141177, "kills": 2, "rank": 1, "wo": 0.22, "with": 0.3,
                     "margin": 0.38, "p5": 0.61, "pmin": 0.2, "pmax": 0.9, "v": "hard_carry", "div": 2, "alive": true, "life": 1200,
                     "day": "2026-12-11", "team_n": 12, "duration": 1140, "left": [6, 0], "lost7": [1, 2], "hits": 50, "shots": 120, "xp": 1600, "xpw": 2400, "dr": 2.1 },
@@ -141,7 +143,7 @@ fn recent_day_verdicts() {
         ("warming_up", "渐入佳境", "这段时间前半段胜率比后半段低35个点以上。", Tone::Win),
         ("good", "小赢一手", "这段时间胜率55%到65%。", Tone::Win),
         ("even", "输输赢赢", "这段时间胜率45%到55%。", Tone::Neutral),
-        ("rigged", "被制裁了", "这段时间胜率不到45%，分房优劣平均也不到−10%。", Tone::Loss),
+        ("rigged", "被制裁了", "这段时间胜率不到45%，分房波动满10%且偏逆风。", Tone::Loss),
         ("tried", "带不动", "这段时间胜率不到45%，但PR满1750。", Tone::Loss),
         ("bad", "今天坐牢", "这段时间胜率不到45%，PR在1100到1750。", Tone::Loss),
         ("tilt", "该歇了", "这段时间胜率不到45%，PR不到1100。", Tone::StrongLoss),
@@ -345,26 +347,41 @@ fn recent_tips() {
 
 #[test]
 fn recent_charts_and_sentences() {
-    assert_eq!(daily_axis(&[(73.08, Some(0.48)), (60.0, None)]), (0.3, 0.9));
-    assert_eq!(daily_axis(&[(55.0, None)]), (0.4, 0.7));
-    assert_eq!(daily_axis(&[(100.0, Some(0.95))]), (0.4, 1.0));
+    // from 0, where the columns stand
+    assert_eq!(daily_axis(&[(73.08, Some(0.48)), (60.0, None)]), (0.0, 0.9));
+    assert_eq!(daily_axis(&[(40.0, None)]), (0.0, 0.6));
+    assert_eq!(daily_axis(&[(100.0, Some(0.95))]), (0.0, 1.0));
     let a = parse(ANSWER).unwrap();
     let day = &a.summary.days["2026-12-11"];
-    let text: String = say(day).iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(text, "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。分房大体均势，输赢看自己。");
+    let text = |c: &Card| say(c).iter().map(|r| r.0.as_str()).collect::<String>();
+    // two battles: no cell, the wins only listed
+    assert_eq!(text(day), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。按分房该赢 1.0 局，实际赢了 2 局。");
     let runs = say(day);
     let bold: Vec<&str> = runs.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
-    assert_eq!(bold, ["1", "1", "1"]);
+    assert_eq!(bold, ["1", "1", "1", "1.0", "2"]);
     let mut worse = day.clone();
     worse.rows[1].win = 0;
     worse.rows[0].win = 0;
-    worse.wo_avg = Some(0.3);
-    let text: String = say(&worse).iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(text, "1 局逆风，拿下 0 局；1 局顺风，输掉 1 局。分房逆风，赢了全凭你的本事。");
-    assert_eq!(wo_avg_line(&place(Some("2026-12-11")), day.wo_avg), [("12-11 · 日均分房优劣 ".to_string(), false), ("−4%".to_string(), true)]);
+    worse.lean = Some(Lean { n: 8, cell: Some([6, 2]), expected: 3.0, wins: 0, sd: 1.2, ..Lean::default() });
+    assert_eq!(text(&worse), "1 局逆风，拿下 0 局；1 局顺风，输掉 1 局。天胡刚读完条，天崩又续费了。按分房该赢 3.0 局，实际赢了 0 局，少赢了不少。");
+    // won more than lost: the same cell brags; five battles or fewer say so
+    let mut better = day.clone();
+    better.lean = Some(Lean { n: 4, cell: Some([6, 2]), expected: 1.5, wins: 2, sd: 0.9, ..Lean::default() });
+    assert_eq!(text(&better), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。发牌员把把上难度，偏偏你越战越勇（局数少，仅供参考）。按分房该赢 1.5 局，实际赢了 2 局，跟预期差不多。");
+    better.lean = Some(Lean { wins: 3, ..better.lean.unwrap() });
+    assert!(text(&better).ends_with("实际赢了 3 局，比预期多赢一点。"));
+    better.lean = Some(Lean { wins: 4, ..better.lean.unwrap() });
+    assert!(text(&better).ends_with("实际赢了 4 局，多赢了不少。"));
+    let parts = ["12-11 · 分房波动 ", "52%", " · 整体优劣 ", "−8%"];
+    assert_eq!(lean_line(&place(Some("2026-12-11")), day.lean.as_ref()), parts.iter().enumerate().map(|(i, s)| (s.to_string(), i % 2 == 1)).collect::<Vec<_>>());
+    assert_eq!(lean_line("12-11", None), [("12-11".to_string(), false)]);
+    let tiny = Lean { net: 0.004, spread: 0.05, expected: 4.25, wins: 6, sd: 1.4, ..Lean::default() };
+    assert_eq!(lean_figures(&tiny), ["5%", "0%", "4.2 / 6", "+1.2σ"]);
+    assert_eq!(lean_figures(&Lean { sd: 0.0, ..tiny })[3], "—");
+    assert!(LEAN_COPY.iter().flatten().flatten().all(|l| !l.is_empty() && l.chars().count() <= 18));
     assert_eq!(no_wo_days(&["2026-12-09", "2026-12-10"]).unwrap(), "12-09、12-10 没记分房优劣。");
-    assert_eq!(daily_win_tip("2026-12-11", day), "12-11 周五：2 场，胜率 100.00%，日均分房优劣 −4%。点开看这天");
-    assert_eq!(daily_wo_tip("2026-12-11", day), "12-11 日均分房优劣 −4%，实际胜率 100.00%");
+    assert_eq!(daily_win_tip("2026-12-11", day), "12-11 周五：2 场，胜率 100.00%，分房波动 52%，整体优劣 −8%。点开看这天");
+    assert_eq!(daily_lean_tip("2026-12-11", &day.lean.unwrap()), "12-11 分房波动 52%，整体优劣 −8%（制裁 15.7 / 躺赢 11.5），按分房该赢 1.0 局，实际赢了 2 局");
     let row = day_row(Some("2026-12-11"), day, &today(&a.now), false);
     assert_eq!((row.name.as_str(), row.count.as_str(), row.tag.as_str(), row.pr.as_str()), ("12-11 周五", "2 场", "今天吃肉", "3 527"));
     assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false).tag, "小打两把");

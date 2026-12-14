@@ -436,7 +436,7 @@ fn every_region_has_its_tip() {
     m.review = Some(told());
     look(&m);
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
-    let own = ["bar", "daily_win", "daily_wo", "day_tag", "group", "head", "reason", "row", "scale"];
+    let own = ["bar", "daily_win", "daily_wo", "day_tag", "group", "head", "lean_tile", "reason", "row", "scale"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
 }

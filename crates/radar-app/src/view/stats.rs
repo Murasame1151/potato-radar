@@ -191,7 +191,7 @@ fn chart(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y:
     let place = recent::place(day);
     let Some(day) = day else {
         let top = heading(pen, y, "每日胜率", "daily", &[(place, false)], None, 0.0);
-        return daily(pen, a, v, top);
+        return daily(pen, a, card, v, top);
     };
     let title = recent::hand_title(day == today(a));
     if card.wo_n == 0 {
@@ -202,7 +202,7 @@ fn chart(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y:
         sentences(pen, &[(recent::NO_WO_DAY.into(), false)], left + 16.0, top + 10.0 + base(24.0, 15.0), right - left - 32.0);
         return top + 20.0 + 24.0 * lines;
     }
-    let top = heading(pen, y, title, "hand", &recent::wo_avg_line(&place, card.wo_avg), None, 0.0);
+    let top = heading(pen, y, title, "hand", &recent::lean_line(&place, card.lean.as_ref()), None, 0.0);
     hand(pen, a, card, v, top)
 }
 
@@ -288,27 +288,31 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, v: &View, top: f32) -> f32 {
     let say_top = y + 6.0;
     let lines = sentences(pen, &recent::say(card), ox, say_top + base(24.0, 15.0), wd);
     let mut bottom = say_top + 24.0 * lines as f32 + 10.0;
-    // the battle picked from the chart, as a row under it
+    // the battle picked from the chart, as a row right under it
     if let Some(row) = v.stats.pick.and_then(|p| card.rows.iter().find(|r| Id::of(&r.id) == p)) {
-        let y = say_top + 24.0 * lines as f32 + 8.0;
+        let y = bottom - 2.0;
         let first = pen.items.len();
         let cols = recent::picked_cols(f64::from(cq(v)));
         battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, true, false, false);
         let k = ease("power2.out", v.fx.pick, 0.2);
         shade(&mut pen.items[first..], k, 0.0, 6.0 * (1.0 - k));
-        bottom = y + 36.0;
+        bottom = y + 36.0 + 10.0;
+    }
+    if let Some(l) = card.lean {
+        bottom = lean_tiles(pen, &l, ox, wd, bottom) + 12.0;
     }
     pen.grow(card_at, bottom - top);
     bottom
 }
 
-/// Each day's win rate, and the average WG偏心率 of the day dashed beside it.
-fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
+/// Each day's win rate, and how far the day's rooms leaned (分房波动) in grey beside it, with its two parts — against
+fn daily(pen: &mut Pen, a: &Answer, card: &Card, v: &View, top: f32) -> f32 {
     let (left, right) = pen.pane;
     let card_at = pen.card(top);
     let (ox, wd) = (left + 16.0, right - left - 32.0);
     let dark = hex(0x3d4650);
-    // the legend: a line and a dashed line, each before its words
+    let (against, for_) = (hex(recent::HEAD_WIND), hex(recent::TAIL_WIND));
+    // the legend: a line and a dashed line, each before its words, then the two parts' swatches
     let oy = top + 10.0 + 19.0 + 4.0;
     pen.item(Kind::PushClip { rect: Rect::new(ox, top + 10.0, wd, 19.0), radius: 0.0 });
     let ink = (15.0, 400, MUTE);
@@ -316,8 +320,14 @@ fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
     pen.fill(ox, top + 18.0, 18.0, 3.0, 0.0, dark);
     pen.text(recent::DAILY_LEGEND[0], ox + 23.0, line, Align::Left, ink);
     let x2 = ox + 23.0 + pen.width(recent::DAILY_LEGEND[0], ink) + 14.0;
-    pen.item(Kind::Line { points: vec![(x2, top + 20.0), (x2 + 18.0, top + 20.0)], width: 2.0, color: DEAD, dash: Some((6.0, 6.0)) });
+    pen.item(Kind::Line { points: vec![(x2, top + 20.0), (x2 + 18.0, top + 20.0)], width: 2.0, color: DEAD, dash: None });
     pen.text(recent::DAILY_LEGEND[1], x2 + 23.0, line, Align::Left, ink);
+    let mut x3 = x2 + 23.0 + pen.width(recent::DAILY_LEGEND[1], ink) + 14.0;
+    for (color, text) in [(against, recent::DAILY_LEGEND[2]), (for_, recent::DAILY_LEGEND[3])] {
+        pen.fill(x3, top + 16.0, 10.0, 10.0, 2.0, color);
+        pen.text(text, x3 + 15.0, line, Align::Left, ink);
+        x3 += 15.0 + pen.width(text, ink) + 14.0;
+    }
     pen.item(Kind::PopClip);
 
     let days: Vec<(&String, &Card)> = a.summary.days.iter().collect();
@@ -326,7 +336,7 @@ fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
     let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
     let ins = if n > 1 { (56.0f32).min((wd - l - r) / (2.0 * n as f32)) } else { 0.0 };
     let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
-    let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.wo_avg)).collect::<Vec<_>>());
+    let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.lean.map(|l| l.spread))).collect::<Vec<_>>());
     let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
     let quiet = (15.0, 500, MUTE);
     for p in [lo, 0.5, hi] {
@@ -337,11 +347,20 @@ fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
     // the lines come in from the left
     let reveal = ease("power2.out", v.fx.grow - 0.06, 0.4);
     pen.item(Kind::PushClip { rect: Rect::new(ox, oy, wd * reveal, hh), radius: 0.0 });
-    let wo: Vec<(f32, f32)> = days.iter().enumerate().filter_map(|(i, (_, c))| c.wo_avg.map(|w| (x(i), y(w)))).collect();
+    // the columns first, under the lines: against at the bottom, for on top, as tall together as the spread
+    for (i, (_, c)) in days.iter().enumerate() {
+        let Some(l) = c.lean.filter(|l| l.punish + l.carry > 0.0) else { continue };
+        let (bottom, peak) = (y(0.0), y(l.spread));
+        let split = bottom - (bottom - peak) * (l.punish / (l.punish + l.carry)) as f32;
+        pen.fill(x(i) - 6.0, split, 12.0, bottom - split, 0.0, against);
+        pen.fill(x(i) - 6.0, peak, 12.0, split - peak, 0.0, for_);
+    }
+    let wo: Vec<(f32, f32)> = days.iter().enumerate().filter_map(|(i, (_, c))| c.lean.map(|l| (x(i), y(l.spread)))).collect();
     match wo.len() {
         0 => {}
-        1 => pen.item(Kind::Line { points: vec![(wo[0].0 - 18.0, wo[0].1), (wo[0].0 + 18.0, wo[0].1)], width: 2.0, color: DEAD, dash: Some((5.0, 4.0)) }),
-        _ => pen.item(Kind::Line { points: wo, width: 2.0, color: DEAD, dash: Some((5.0, 4.0)) }),
+        // solid: the dashed line across is the 50% of the win rate
+        1 => pen.item(Kind::Line { points: vec![(wo[0].0 - 18.0, wo[0].1), (wo[0].0 + 18.0, wo[0].1)], width: 2.0, color: DEAD, dash: None }),
+        _ => pen.item(Kind::Line { points: wo, width: 2.0, color: DEAD, dash: None }),
     }
     if n > 1 {
         pen.item(Kind::Line { points: days.iter().enumerate().map(|(i, (_, c))| (x(i), y(c.total.win / 100.0))).collect(), width: 2.5, color: dark, dash: None });
@@ -351,13 +370,14 @@ fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
     for (i, (key, c)) in days.iter().enumerate() {
         // the higher of a day's two dots has its number above, the lower below: they never sit on each other
         // (the prototype always put the dashed one's below, which real data overlapped)
-        let wo_up = c.wo_avg.is_some_and(|w| w > c.total.win / 100.0);
-        if let Some(w) = c.wo_avg {
-            let (cx, cy) = (x(i), y(w));
+        let wo_up = c.lean.is_some_and(|l| l.spread > c.total.win / 100.0);
+        if let Some(l) = c.lean {
+            let (cx, cy) = (x(i), y(l.spread));
             pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
             pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
-            pen.text(&lean(Some(w)), cx, cy + if wo_up { -11.0 } else { 21.0 }, Align::Center, quiet);
-            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_wo_tip(key, c)), false, 0.0);
+            // beside the dot, clear of its column
+            pen.text(&recent::spread_text(&l), cx + 10.0, cy + 5.0, Align::Left, quiet);
+            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(key, &l)), false, 0.0);
         }
         let (cx, cy) = (x(i), y(c.total.win / 100.0));
         let color = if c.total.win >= 50.0 { recent::WIN_GREEN } else { recent::LOSS_RED };
@@ -374,13 +394,32 @@ fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
         pen.text(&format!("{} 场", c.total.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
     }
     let mut bottom = oy + hh + 10.0;
-    let missing: Vec<&str> = days.iter().filter(|(_, c)| c.wo_avg.is_none()).map(|(k, _)| k.as_str()).collect();
+    let missing: Vec<&str> = days.iter().filter(|(_, c)| c.lean.is_none()).map(|(k, _)| k.as_str()).collect();
     if let Some(text) = recent::no_wo_days(&missing) {
         let lines = sentences(pen, &[(text, false)], ox, oy + hh + 8.0 + base(24.0, 15.0), wd);
         bottom = oy + hh + 8.0 + 24.0 * lines as f32 + 10.0;
     }
+    // the whole span's rooms
+    if let Some(l) = card.lean {
+        bottom = lean_tiles(pen, &l, ox, wd, bottom) + 12.0;
+    }
     pen.grow(card_at, bottom - top);
     bottom
+}
+
+/// A card's four room figures in a row of tiles at `top`, each explained on hover; returns their bottom.
+fn lean_tiles(pen: &mut Pen, l: &recent::Lean, ox: f32, wd: f32, top: f32) -> f32 {
+    let (gap, h) = (8.0, 54.0);
+    let tw = (wd - 3.0 * gap) / 4.0;
+    let ground = hex(recent::Tone::Neutral.colors().0);
+    for (i, ((label, tip), figure)) in recent::LEAN_TILES.iter().zip(recent::lean_figures(l)).enumerate() {
+        let x = ox + (tw + gap) * i as f32;
+        pen.fill(x, top, tw, h, 6.0, ground);
+        mid(pen, label, x + tw / 2.0, top + 16.0, Align::Center, (14.0, 500, MUTE));
+        mid(pen, &figure, x + tw / 2.0, top + 37.0, Align::Center, (20.0, 700, INK));
+        pen.say(Rect::new(x, top, tw, h), "lean_tile", Words::Text((*tip).into()), false, 0.0);
+    }
+    top + h
 }
 
 /// A table of fixed height under its heads at `top`: `content` is what it holds, `draw` puts that at its top `y`

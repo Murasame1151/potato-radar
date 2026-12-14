@@ -67,11 +67,13 @@ pub fn bar_tip(b: &Brief, ship: &str) -> String {
     let wo = b.wo.map_or("没记分房".into(), |w| format!("分房优劣 {}", lean(Some(w))));
     format!("{} {ship} · {} · {wo} · {}。点一下在图下展开", b.t, if b.win == 1 { "赢" } else { "输" }, battle_label(&b.v))
 }
-/// The daily chart's dots: the day's win rate, and its WG偏心率 average.
+/// The daily chart's dots: the day's win rate, and how its rooms leaned.
 pub fn daily_win_tip(day: &str, c: &Card) -> String {
-    let wo = c.wo_avg.map_or(String::new(), |w| format!("，日均分房优劣 {}", lean(Some(w))));
+    let wo = c.lean.map_or(String::new(), |l| format!("，分房波动 {}，整体优劣 {}", spread_text(&l), net_text(&l)));
     format!("{}：{} 场，胜率 {}{wo}。点开看这天", day_name(day), c.total.battles, p2(Some(c.total.win)))
 }
-pub fn daily_wo_tip(day: &str, c: &Card) -> String {
-    format!("{} 日均分房优劣 {}，实际胜率 {}", day.get(5..).unwrap_or(day), lean(c.wo_avg), p2(Some(c.total.win)))
+/// `12-13 分房波动 50%，整体优劣 −16%（制裁 16.6 / 躺赢 8.5），按分房该赢 4.3 局，实际赢了 6 局`.
+pub fn daily_lean_tip(day: &str, l: &Lean) -> String {
+    let (d, s, n) = (day.get(5..).unwrap_or(day), spread_text(l), net_text(l));
+    format!("{d} 分房波动 {s}，整体优劣 {n}（制裁 {:.1} / 躺赢 {:.1}），按分房该赢 {:.1} 局，实际赢了 {} 局", l.punish, l.carry, l.expected, l.wins)
 }

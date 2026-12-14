@@ -53,8 +53,8 @@ pub struct Card {
     pub ships: Vec<Ship>,
     pub weapons: BTreeMap<String, u32>,
     pub kills_total: u32,
-    /// Mean forecast without the player and his division, over the battles the app logged.
-    pub wo_avg: Option<f64>,
+    /// How the rooms leaned, over the battles the app logged (`None` without any).
+    pub lean: Option<Lean>,
     pub wo_n: usize,
     pub verdict: &'static str,
     pub rows: Vec<Brief>,
@@ -167,21 +167,74 @@ fn group(rows: &[&Row], expected: &ExpectedMap) -> Group {
     }
 }
 
-/// Weight of an underdog battle (`without < 0.5`) in `wo_avg` on a losing set (user, 2026-12-13).
-const LOSING_UNDERDOG_WEIGHT: f64 = 1.5;
+/// draws left out, each battle's room L = 2·without − 1 weighing the same.
+#[derive(Debug, Serialize, Clone, Copy, PartialEq)]
+pub struct Lean {
+    pub n: usize,
+    /// 制裁分 A and 躺赢分 B: 100 × the sum of L² over the rooms against (L < 0) / for the player, over n.
+    pub punish: f64,
+    pub carry: f64,
+    /// 偏心度 R = √(mean L²), 0..1.
+    pub spread: f64,
+    /// 偏向 r = (B − A) / (A + B): −1 all against, +1 all for, 0 when A + B = 0.
+    pub bias: f64,
+    /// 净偏心 r × R.
+    pub net: f64,
+    /// The grid's [row 1..=7 by spread, column 1..=5 by bias]; `None` under `LEAN_MIN` battles.
+    pub cell: Option<[u8; 2]>,
+    /// Wins the rooms gave E = Σ without, the wins W, and how far W strays by chance σ = √Σ p(1−p).
+    pub expected: f64,
+    pub wins: usize,
+    pub sd: f64,
+}
 
-/// Mean of `log.without` over rows that have it; on a losing set (`losses > wins`), underdog rows (`< 0.5`) weigh 1.5 (user, 2026-12-13).
-pub(super) fn wo_avg(rows: &[&Row]) -> Option<f64> {
-    let wins = rows.iter().filter(|b| b.win).count();
-    let losses = rows.iter().filter(|b| !b.win && !b.draw).count();
-    let losing = losses > wins;
-    let (mut sum, mut weight) = (0.0, 0.0);
-    for w in rows.iter().filter_map(|b| b.log.without) {
-        let wt = if losing && w < 0.5 { LOSING_UNDERDOG_WEIGHT } else { 1.0 };
-        sum += wt * w;
-        weight += wt;
+/// Fewer battles only list the numbers.
+pub const LEAN_MIN: usize = 3;
+
+/// Row by spread: <10, 10–20, …, 50–60, ≥60 %. Column by bias: ≤−0.6, to −0.2, under ±0.2, to 0.6, ≥0.6.
+fn cell(spread: f64, bias: f64) -> [u8; 2] {
+    const EPS: f64 = 1e-9;
+    let row = ((spread * 10.0 + EPS).floor() as u8).min(6) + 1;
+    let col = if bias <= -0.6 + EPS {
+        1
+    } else if bias <= -0.2 + EPS {
+        2
+    } else if bias < 0.2 - EPS {
+        3
+    } else if bias < 0.6 - EPS {
+        4
+    } else {
+        5
+    };
+    [row, col]
+}
+
+pub fn lean(rows: &[&Row]) -> Option<Lean> {
+    let ps: Vec<(f64, bool)> = rows.iter().filter(|b| !b.draw).filter_map(|b| Some((b.log.without?, b.win))).collect();
+    let n = ps.len();
+    if n == 0 {
+        return None;
     }
-    (weight > 0.0).then(|| sum / weight)
+    let (mut against, mut for_) = (0.0, 0.0);
+    for &(p, _) in &ps {
+        let l = 2.0 * p - 1.0;
+        if l < 0.0 { against += l * l } else { for_ += l * l }
+    }
+    let m = n as f64;
+    let spread = ((against + for_) / m).sqrt();
+    let bias = if against + for_ > 0.0 { (for_ - against) / (against + for_) } else { 0.0 };
+    Some(Lean {
+        n,
+        punish: 100.0 * against / m,
+        carry: 100.0 * for_ / m,
+        spread,
+        bias,
+        net: bias * spread,
+        cell: (n >= LEAN_MIN).then(|| cell(spread, bias)),
+        expected: ps.iter().map(|p| p.0).sum(),
+        wins: ps.iter().filter(|p| p.1).count(),
+        sd: ps.iter().map(|p| p.0 * (1.0 - p.0)).sum::<f64>().sqrt(),
+    })
 }
 
 /// The card of battles in time order; `None` without battles.
@@ -219,7 +272,7 @@ fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'sta
         ships,
         weapons,
         kills_total,
-        wo_avg: wo_avg(rows),
+        lean: lean(rows),
         wo_n,
         rows: rows.iter().map(|b| brief(b, verdicts[&b.id], expected)).collect(),
     })
@@ -306,48 +359,53 @@ mod tests {
     }
 
     #[test]
-    fn wo_avg_weights_underdogs_on_losing_sets() {
+    fn lean_is_judged_by_spread_and_bias() {
         let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
         let base: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
-        let mk = |win: bool, draw: bool, wo: Option<f64>| {
+        let mk = |win: bool, draw: bool, room: Option<f64>| {
             let mut r = base.clone();
             r.win = win;
             r.draw = draw;
-            r.log.without = wo;
+            r.log.without = room.map(|l| (l + 1.0) / 2.0);
             r
         };
-        let eval = |rows: &[Row]| {
-            let refs: Vec<&Row> = rows.iter().collect();
-            wo_avg(&refs)
-        };
-        let wos = [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.60, 0.60, 0.60, 0.60];
+        let eval = |rows: &[Row]| lean(&rows.iter().collect::<Vec<_>>());
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
 
-        // 6 losses, 4 wins -> weighted mean 5.55 / 13.0
-        let losing: Vec<Row> = wos.iter().enumerate().map(|(i, &w)| mk(i >= 6, false, Some(w))).collect();
-        assert!((eval(&losing).unwrap() - 5.55 / 13.0).abs() < 1e-12);
+        // 3 rooms of −80 % and 12 of +20 %: as hard against as 12.8, for 3.2
+        let mixed: Vec<Row> = (0..15).map(|i| mk(i >= 3, false, Some(if i < 3 { -0.8 } else { 0.2 }))).collect();
+        let l = eval(&mixed).unwrap();
+        assert!(near(l.punish, 12.8) && near(l.carry, 3.2) && near(l.spread, 0.4) && near(l.bias, -0.6) && near(l.net, -0.24), "{l:?}");
+        assert_eq!(l.cell, Some([5, 1]));
+        // E = 3 × 0.1 + 12 × 0.6, σ² = 3 × 0.09 + 12 × 0.24
+        assert!(near(l.expected, 7.5) && l.wins == 12 && near(l.sd, 3.15f64.sqrt()), "{l:?}");
 
-        // 6 wins, 4 losses -> plain mean 0.45
-        let winning: Vec<Row> = wos.iter().enumerate().map(|(i, &w)| mk(i < 6, false, Some(w))).collect();
-        assert!((eval(&winning).unwrap() - 0.45).abs() < 1e-12);
+        // ±40 % by turns: as wide, both ways
+        let both: Vec<Row> = (0..15).map(|i| mk(true, false, Some(if i % 2 == 0 { 0.4 } else { -0.4 }))).collect();
+        let l = eval(&both).unwrap();
+        assert!(near(l.punish, 112.0 / 15.0) && near(l.carry, 128.0 / 15.0) && near(l.spread, 0.4), "{l:?}");
+        assert_eq!(l.cell, Some([5, 3]));
+        // −10 % every time: barely, but all one way; ±5 %: fair
+        assert_eq!(eval(&vec![mk(false, false, Some(-0.1)); 15]).unwrap().cell, Some([2, 1]));
+        let fair: Vec<Row> = (0..15).map(|i| mk(true, false, Some(if i % 2 == 0 { 0.05 } else { -0.05 }))).collect();
+        assert_eq!(eval(&fair).unwrap().cell, Some([1, 3]));
+        // ≥ 60 % is the last row
+        assert_eq!(eval(&vec![mk(false, false, Some(-0.95)); 3]).unwrap().cell, Some([7, 1]));
 
-        // equal wins and losses -> plain mean 0.45
-        let even: Vec<Row> = wos.iter().enumerate().map(|(i, &w)| mk(i < 5, false, Some(w))).collect();
-        assert!((eval(&even).unwrap() - 0.45).abs() < 1e-12);
+        // the old 1.5 for underdogs on a losing day is gone: every battle weighs the same
+        let losing = [mk(false, false, Some(-0.3)), mk(false, false, Some(-0.3)), mk(true, false, Some(0.3))];
+        let l = eval(&losing).unwrap();
+        assert!(near(l.punish, 6.0) && near(l.carry, 3.0), "{l:?}");
 
-        // rows without `log.without` are skipped; none gives `None`
-        let mut with_none = winning.clone();
-        with_none.push(mk(true, false, None));
-        assert!((eval(&with_none).unwrap() - 0.45).abs() < 1e-12);
-        assert_eq!(eval(&[mk(false, false, None), mk(true, false, None)]), None);
+        // draws and battles without the number are left out; under 3, no cell
+        let l = eval(&[mk(true, false, Some(0.5)), mk(false, true, Some(-0.9)), mk(false, false, None)]).unwrap();
+        assert_eq!((l.n, l.cell), (1, None));
+        assert!(near(l.carry, 25.0) && near(l.bias, 1.0));
+        assert_eq!(eval(&[mk(false, false, None)]), None);
         assert_eq!(eval(&[]), None);
-
-        // a draw is neither a win nor a loss:
-        // 1 win, 1 loss, 2 draws -> wins == losses -> plain mean (0.35 + 0.60) / 2 = 0.475
-        let draw_even = vec![mk(true, false, Some(0.35)), mk(false, false, Some(0.60)), mk(false, true, None), mk(false, true, None)];
-        assert!((eval(&draw_even).unwrap() - 0.475).abs() < 1e-12);
-        // 0 wins, 1 loss, 2 draws -> losses > wins -> weighted (1.5*0.35 + 1.0*0.60) / 2.5 = 0.45
-        let draw_losing = vec![mk(false, false, Some(0.35)), mk(false, true, Some(0.60)), mk(false, true, None)];
-        assert!((eval(&draw_losing).unwrap() - (1.5 * 0.35 + 0.60) / 2.5).abs() < 1e-12);
+        // all exactly even: no spread, no bias
+        let l = eval(&vec![mk(true, false, Some(0.0)); 3]).unwrap();
+        assert_eq!((l.spread, l.bias, l.cell), (0.0, 0.0, Some([1, 3])));
     }
 
     /// The first path where `a` (ours) and `b` (the prototype's) differ.

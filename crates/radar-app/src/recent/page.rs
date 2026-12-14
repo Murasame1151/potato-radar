@@ -5,11 +5,10 @@ use super::*;
 pub fn daily_height(days: usize) -> f64 {
     if days < 3 { 146.0 } else { 168.0 }
 }
-/// The 7-day chart's vertical range (0..1), from each day's (win %, WG偏心率 average): a tenth beyond the data, 50% always in.
+/// The 7-day chart's vertical range (0..1), from each day's (win %, 偏心度), 50% always in: from 0, where the spread's columns stand, to a tenth over the highest of the win rates (percent) and spreads.
 pub fn daily_axis(days: &[(f64, Option<f64>)]) -> (f64, f64) {
-    let vals = days.iter().flat_map(|&(w, wo)| [Some(w / 100.0), wo]).flatten().chain([0.5]);
-    let (min, max) = vals.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
-    (((min * 10.0 - 1.0).floor() / 10.0).max(0.0), ((max * 10.0 + 1.0).ceil() / 10.0).min(1.0))
+    let max = days.iter().flat_map(|&(w, s)| [Some(w / 100.0), s]).flatten().fold(0.5f64, f64::max);
+    (0.0, ((max * 10.0 + 1.0).ceil() / 10.0).min(1.0))
 }
 // The day chart (user, 2026-12-13): two rows of tiles read column by column, the oldest battle at the left. The room
 // (WG偏心率) on top, the result under it, and a word under a column whose result went against its room.

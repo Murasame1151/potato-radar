@@ -5,6 +5,7 @@
 mod format;
 mod levels;
 mod page;
+mod spread;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 pub use format::*;
 pub use levels::*;
 pub use page::*;
+pub use spread::*;
 pub use tables::*;
 pub use tips::*;
 pub use verdicts::*;
@@ -93,8 +95,8 @@ pub struct Card {
     pub ships: Vec<ShipRow>,
     pub weapons: BTreeMap<String, u32>,
     pub kills_total: u32,
-    /// 0..1, over the battles the app logged.
-    pub wo_avg: Option<f64>,
+    /// How the rooms leaned, over the battles the app logged.
+    pub lean: Option<Lean>,
     pub wo_n: u32,
     pub verdict: String,
     /// Oldest first.

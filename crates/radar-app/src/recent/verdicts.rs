@@ -61,7 +61,7 @@ const DAY: [(&str, &str, &str, Tone); 13] = [
     ("warming_up", "渐入佳境", "前半段胜率比后半段低35个点以上。", Tone::Win),
     ("good", "小赢一手", "胜率55%到65%。", Tone::Win),
     ("even", "输输赢赢", "胜率45%到55%。", Tone::Neutral),
-    ("rigged", "被制裁了", "胜率不到45%，分房优劣平均也不到−10%。", Tone::Loss),
+    ("rigged", "被制裁了", "胜率不到45%，分房波动满10%且偏逆风。", Tone::Loss),
     ("tried", "带不动", "胜率不到45%，但PR满1750。", Tone::Loss),
     ("bad", "今天坐牢", "胜率不到45%，PR在1100到1750。", Tone::Loss),
     ("tilt", "该歇了", "胜率不到45%，PR不到1100。", Tone::StrongLoss),
@@ -135,36 +135,34 @@ pub fn reason(b: &Brief) -> String {
 /// Text with some of it bold: (text, bold).
 pub type Runs = Vec<(String, bool)>;
 
-/// The sentence under a day's chart. Only for a day with WG偏心率 (`wo_n > 0`).
+/// The sentences under a day's chart: the rooms counted, the grid cell's line, then the wins the rooms gave against
 pub fn say(c: &Card) -> Runs {
     let k: Vec<&Brief> = c.rows.iter().filter(|r| r.wo.is_some()).collect();
     let bad: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w < 0.45)).collect();
     let good: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w > 0.55)).collect();
     let bw = bad.iter().filter(|r| r.win == 1).count();
     let gl = good.iter().filter(|r| r.win == 0).count();
-    let wo = c.wo_avg.unwrap_or(0.0);
-    let tail = if wo >= 0.55 {
-        "这天是 WG 在带你。"
-    } else if wo >= 0.45 {
-        "分房大体均势，输赢看自己。"
-    } else {
-        "分房逆风，赢了全凭你的本事。"
-    };
     let (t, b) = (|s: &str| (s.to_string(), false), |n: usize| (n.to_string(), true));
     let mut r = vec![b(bad.len()), t(" 局逆风，拿下 "), b(bw), t(" 局；")];
     r.extend([b(good.len()), t(" 局顺风，")]);
     if gl > 0 {
-        r.extend([t("输掉 "), b(gl), t(" 局")]);
+        r.extend([t("输掉 "), b(gl), t(" 局。")]);
     } else {
-        r.push(t("输掉 0 局"));
+        r.push(t("输掉 0 局。"));
     }
-    r.push(t(&format!("。{tail}")));
+    if let Some(l) = &c.lean {
+        if let Some(line) = cell_line(l, lost_more(c)) {
+            r.push(t(&format!("{line}。")));
+        }
+        r.extend(due_line(l));
+    }
     r
 }
 
-/// The day chart's subtitle: `12-11 · WG偏心率平均 **48%**`.
-pub fn wo_avg_line(place: &str, wo_avg: Option<f64>) -> Runs {
-    vec![(format!("{place} · 日均分房优劣 "), false), (lean(wo_avg), true)]
+/// The day chart's subtitle: `12-11 · 分房波动 **53%** · 整体优劣 **−16%**`.
+pub fn lean_line(place: &str, lean: Option<&Lean>) -> Runs {
+    let Some(l) = lean else { return vec![(place.to_string(), false)] };
+    vec![(format!("{place} · 分房波动 "), false), (spread_text(l), true), (" · 整体优劣 ".into(), false), (net_text(l), true)]
 }
 /// The subtitles' "where": the period or the day.
 pub fn place(day: Option<&str>) -> String {
@@ -180,7 +178,8 @@ pub const NO_WO_DAY: &str = "这天没记分房优劣，12-11 晚起才有。";
 pub fn no_wo_days(days: &[&str]) -> Option<String> {
     (!days.is_empty()).then(|| format!("{} 没记分房优劣。", days.iter().map(|d| d.get(5..).unwrap_or(d)).collect::<Vec<_>>().join("、")))
 }
-pub const DAILY_LEGEND: [&str; 2] = ["实际胜率", "日均分房优劣"];
+/// The 7-day chart: the win-rate line, the spread's dashed line, and the two parts stacked under it.
+pub const DAILY_LEGEND: [&str; 4] = ["实际胜率", "分房波动", "制裁", "躺赢"];
 /// The two hues of the 分房 row, how to read them, and the tile of a battle without the number (only when some are).
 pub const HAND_LEGEND: [&str; 4] = ["顺风", "逆风", "越深越狠", "– 无记录"];
 /// The day chart's two rows, top to bottom.

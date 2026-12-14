@@ -1,6 +1,6 @@
 //! One word for a battle, one for a day.
 //! the first rule that fits wins, and a rule that needs the app's log is skipped when the battle has none.
-use super::{summary::{day_of, wo_avg}, Row};
+use super::{summary::{day_of, lean}, Row};
 use crate::expected::Expected;
 
 // Battle thresholds: first guesses the user may tune.
@@ -59,8 +59,10 @@ const GREAT_PR: f64 = 1550.0;
 /// Second half's win rate minus the first half's, percent; from this many battles.
 const SWING: f64 = 35.0;
 const SWING_MIN_N: usize = 8;
-/// Mean forecast without the player below this, from enough logged battles (at least `WO_MIN` and half of them).
-const DAY_RIGGED_WO: f64 = 0.45;
+/// The rooms leaned against the player: a grid cell past the fair row and in the two "against" columns, from enough
+fn rigged_cell(cell: [u8; 2]) -> bool {
+    cell[0] >= 2 && cell[1] <= 2
+}
 const WO_MIN: usize = 3;
 const TRIED_PR: f64 = 1750.0;
 const BAD_PR: f64 = 1100.0;
@@ -147,9 +149,9 @@ pub fn day(rows: &[&Row], pr: Option<f64>) -> &'static str {
     }
     let rate = |rs: &[&Row]| 100.0 * rs.iter().filter(|b| b.win).count() as f64 / rs.len() as f64;
     let (win, pr) = (rate(rows), pr.unwrap_or(0.0));
-    // the day chart's weighted mean, so that the label and the chart agree
+    // the day chart's grid cell, so that the label and the chart agree
     let known = rows.iter().filter(|b| b.log.without.is_some()).count();
-    let wo = (known >= WO_MIN.max(n / 2)).then(|| wo_avg(rows)).flatten();
+    let cell = (known >= WO_MIN.max(n / 2)).then(|| lean(rows).and_then(|l| l.cell)).flatten();
     let (mut down, mut up, mut best_down, mut best_up) = (0, 0, 0, 0);
     for b in rows {
         (down, up) = if b.win { (0, up + 1) } else { (down + 1, 0) };
@@ -173,7 +175,7 @@ pub fn day(rows: &[&Row], pr: Option<f64>) -> &'static str {
         "good"
     } else if win >= EVEN_WIN {
         "even"
-    } else if wo.is_some_and(|w| w < DAY_RIGGED_WO) {
+    } else if cell.is_some_and(rigged_cell) {
         "rigged"
     } else if pr >= TRIED_PR {
         "tried"
@@ -316,7 +318,7 @@ mod tests {
         assert_eq!(day_key("WLWLWLW", false, p, None), "good"); // 57 %, under eight: no swing
         assert_eq!(day_key("WLWL", false, p, None), "even");
         assert_eq!(day_key("WLL", false, p, Some(0.44)), "rigged");
-        assert_eq!(day_key("WLL", false, Some(1750.0), Some(0.45)), "tried");
+        assert_eq!(day_key("WLL", false, Some(1750.0), Some(0.46)), "tried"); // −8 % each: fair
         assert_eq!(day_key("WLL", false, Some(1100.0), None), "bad");
         assert_eq!(day_key("WLL", false, None, None), "tilt");
         // streaks only within one day
@@ -325,12 +327,17 @@ mod tests {
     }
 
     #[test]
-    fn a_losing_day_is_rigged_by_the_weighted_mean_of_its_rooms() {
-        let mut rows = days("WLL", false);
-        // plain mean 0.453, but the two underdog losses weigh 1.5 each: (0.60 + 1.5 * 0.38 * 2) / 4 = 0.435
-        for (b, wo) in rows.iter_mut().zip([0.60, 0.38, 0.38]) {
-            b.log.without = Some(wo);
-        }
-        assert_eq!(day(&rows.iter().collect::<Vec<_>>(), Some(1200.0)), "rigged");
+    fn a_losing_day_is_rigged_by_its_grid_cell() {
+        let key = |rooms: [f64; 3]| {
+            let mut rows = days("WLL", false);
+            for (b, wo) in rows.iter_mut().zip(rooms) {
+                b.log.without = Some(wo);
+            }
+            day(&rows.iter().collect::<Vec<_>>(), Some(1200.0))
+        };
+        // mean 0.453 (−9 %), which the old rule let pass: spread 23 %, leaning against (bias −0.49)
+        assert_eq!(key([0.60, 0.38, 0.38]), "rigged");
+        // as wide but both ways: not rigged, whatever the mean
+        assert_eq!(key([0.95, 0.05, 0.40]), "bad");
     }
 }

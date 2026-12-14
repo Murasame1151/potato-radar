@@ -539,8 +539,9 @@ mod tests {
     }
 
     /// The same stream through the live path (a file that grows piece by piece, polled after each) and through the
-    /// import: the same lines. RADAR_TEST_REPLAY names the replay, else the newest of the game folder; the models
-    /// are RADAR_MODELS or the data folder's export. Nothing is written but a temp file, and nobody is looked up.
+    /// import: the same lines. RADAR_TEST_REPLAY names the replay, else the newest of the game folder that lasted 10
+    /// minutes (a short one has too few lines to tell); the models are RADAR_MODELS or the data folder's export.
+    /// Nothing is written but a temp file, and nobody is looked up.
     #[test]
     #[ignore = "reads a replay, the models and the player cache of this machine"]
     fn a_replay_gives_the_lines_of_the_live_path() {
@@ -549,7 +550,9 @@ mod tests {
         let file = std::env::var_os("RADAR_TEST_REPLAY").map(PathBuf::from).unwrap_or_else(|| {
             let mut files = Vec::new();
             store::replays(Path::new(r"D:\World_of_Warships\replays"), &mut files);
-            files.into_iter().max().expect("no replay in the game folder")
+            files.sort_unstable();
+            let long = |f: &PathBuf| replay::read(f).ok().and_then(|(_, s)| Some(replay::outcome(&replay::results(&s)?)?.1)).is_some_and(|secs| secs >= 600);
+            files.into_iter().rev().find(long).expect("no replay of 10 minutes in the game folder")
         });
         let (arena, stream) = replay::read(&file).unwrap();
         let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
