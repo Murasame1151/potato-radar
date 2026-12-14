@@ -108,3 +108,7 @@ Close the radar and delete `%LOCALAPPDATA%\potato-radar\` (or the `data` folder 
 To build from source or run the CLI, see [BUILD.md](BUILD.md).
 
 Started as a Rust rewrite of PotatoAlert; stat lookup follows ApeRadar (海猴雷达). Ship strength data comes from ShipTool, PR baselines from wows-numbers, recent stats from Yuyuko, and the stats page layout follows the Kokomi bot cards. Thanks to all of them.
+
+## License
+
+The source is licensed under [GPL-3.0](LICENSE). The prebuilt win-probability module `radar_model.lib` is not: it is closed source, all rights reserved, and may only be used as linked into this program. See [LICENSE-EXCEPTION](LICENSE-EXCEPTION).

@@ -1,0 +1,33 @@
+potato-radar (海猴通鉴)
+Copyright (C) 2026 Simohara
+
+The source code in this repository is licensed under the GNU General Public
+License, version 3 (see LICENSE), with the exception and the additional
+permission below.
+
+1. Not covered by the GPL
+
+   crates/radar-model-sys/lib/x86_64-pc-windows-msvc/radar_model.lib, the
+   prebuilt win-probability module, is not licensed under the GPL or any other
+   open-source license. All rights reserved. Its source is not published. You
+   may not decompile, disassemble or otherwise reverse engineer it, and you may
+   use it only as linked into this program.
+
+2. Additional permission under GNU GPL version 3 section 7
+
+   If you modify this program, or any covered work, by linking or combining it
+   with radar_model.lib (or a modified version of that library), containing
+   parts covered by the terms of its own license above, the licensors of this
+   program grant you additional permission to convey the resulting work.
+   Corresponding Source for a non-source form of such a combination shall not
+   include the source code for the parts of radar_model.lib used as well as
+   that of the covered work.
+
+---
+
+本仓库的源码按 GNU 通用公共许可证第 3 版(见 LICENSE)授权，另有下面两条：
+
+1. 预编译的胜率模块 radar_model.lib 不在 GPL 或任何开源协议之内，保留所有权利，
+   不公开源码，不许反编译、反汇编或以其他方式逆向，只能作为本程序的一部分链接使用。
+2. 按 GPL 第 3 版第 7 节给出附加许可：本程序和 radar_model.lib 链接后，可以一起分发；
+   这时要提供的"对应源码"不包括 radar_model.lib 的源码。

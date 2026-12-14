@@ -109,3 +109,7 @@
 想自己从源码编译，或者用命令行模式，看 [BUILD.md](BUILD.md)。
 
 这个程序起于想用 Rust 把 PotatoAlert 重写一遍，查战绩的做法学的是 ApeRadar（海猴雷达）。船的强弱数据来自 ShipTool，PR 基准来自 wows-numbers，近期战绩来自 Yuyuko，战绩页照的是 Kokomi 机器人的卡片。谢谢这些项目。
+
+## 协议
+
+源码按 [GPL-3.0](LICENSE) 开源。预编译的胜率模块 `radar_model.lib` 除外：不开源、保留所有权利，只能随本程序链接使用；详见 [LICENSE-EXCEPTION](LICENSE-EXCEPTION)。

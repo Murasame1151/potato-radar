@@ -363,11 +363,11 @@ fn recent_charts_and_sentences() {
     worse.rows[1].win = 0;
     worse.rows[0].win = 0;
     worse.lean = Some(Lean { n: 8, cell: Some([6, 2]), expected: 3.0, wins: 0, sd: 1.2, ..Lean::default() });
-    assert_eq!(text(&worse), "1 局逆风，拿下 0 局；1 局顺风，输掉 1 局。天胡刚读完条，天崩又续费了。按分房该赢 3.0 局，实际赢了 0 局，少赢了不少。");
+    assert_eq!(text(&worse), "1 局逆风，拿下 0 局；1 局顺风，输掉 1 局。从头坐牢到尾，今天还是趁早关游戏。按分房该赢 3.0 局，实际赢了 0 局，少赢了不少。");
     // won more than lost: the same cell brags; five battles or fewer say so
     let mut better = day.clone();
     better.lean = Some(Lean { n: 4, cell: Some([6, 2]), expected: 1.5, wins: 2, sd: 0.9, ..Lean::default() });
-    assert_eq!(text(&better), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。发牌员把把上难度，偏偏你越战越勇（局数少，仅供参考）。按分房该赢 1.5 局，实际赢了 2 局，跟预期差不多。");
+    assert_eq!(text(&better), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。牢坐得多了，越狱都能带团了（局数少，仅供参考）。按分房该赢 1.5 局，实际赢了 2 局，跟预期差不多。");
     better.lean = Some(Lean { wins: 3, ..better.lean.unwrap() });
     assert!(text(&better).ends_with("实际赢了 3 局，比预期多赢一点。"));
     better.lean = Some(Lean { wins: 4, ..better.lean.unwrap() });
