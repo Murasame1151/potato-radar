@@ -816,15 +816,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Over the real lines: the zip of v0.1.1 from GitHub and from each mirror, checked as an update's is, and what
+    /// Over the real lines: the zip of v0.1.2 from GitHub and from each mirror, checked as an update's is, and what
     /// they say of the newest release today. A free mirror is now and then over its daily quota (429): each line is
-    /// printed, and it fails only when none hands the zip over.
+    /// printed, and it fails only when none hands the zip over. The repo was recreated on 2026-12-14 with v0.1.2 only.
     #[test]
     #[ignore = "asks GitHub and the accelerators; run by hand with --nocapture"]
     fn the_real_lines_hand_over_a_release() {
-        let sha256 = "3a39f04b450f01fd33c5b91066df70bc770291e11da30ddefe3b146eed704d07".to_owned();
-        let zip = Zip { name: "potato-radar-v0.1.1-windows-x64.zip".into(), size: 3_706_077, sha256, sig: String::new() };
-        let r = Release { version: "0.1.1".into(), exe: "radar-app.exe".into(), size: 0, sha256: String::new(), notes: Vec::new(), sig: String::new(), zip: Some(zip) };
+        let sha256 = "aa1fd00e2202871e11f75f107281875973e675ac4a12ae933835640e0c8a2d73".to_owned();
+        let zip = Zip { name: "potato-radar-v0.1.2-windows-x64.zip".into(), size: 6_271_966, sha256, sig: String::new() };
+        let r = Release { version: "0.1.2".into(), exe: "radar-app.exe".into(), size: 0, sha256: String::new(), notes: Vec::new(), sig: String::new(), zip: Some(zip) };
         let to = std::env::temp_dir().join(format!("potato-radar-lines-{}.zip", std::process::id()));
         let client = client().unwrap();
         let mut good = 0;

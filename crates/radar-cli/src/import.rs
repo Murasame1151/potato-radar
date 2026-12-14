@@ -288,13 +288,28 @@ pub(crate) fn fill(cfg: &Cfg, stage: &Path, job: Job) -> Result<Log> {
 pub(crate) fn view(cfg: Option<&Arc<Cfg>>, file: &Path) -> String {
     let answer = || -> Result<Value> {
         let cfg = cfg.context("后台还没准备好，稍等再试")?;
-        let id = file.file_name().and_then(|n| store::replay_id(n.to_str()?)).filter(|_| file.extension().is_some_and(|e| e == "wowsreplay")).context("不是对局录像")?.to_string();
+        let name = file.file_name().and_then(|n| n.to_str()).filter(|_| file.extension().is_some_and(|e| e == "wowsreplay")).context("不是对局录像")?;
+        let (arena, stream) = replay::read(file)?;
+        // a renamed replay: the id is the battle's own time, and the settler finds it by that prefix, so it gets a copy named so
+        let (id, file) = match store::replay_id(name) {
+            Some(id) => (id.to_string(), file.to_path_buf()),
+            None => {
+                let id = crate::serve::replay_stamp(arena["dateTime"].as_str().context("录像里没有对局时间")?);
+                let dir = cfg.data.join("replay-view-src");
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir)?;
+                let copy = dir.join(format!("{id}_{name}"));
+                std::fs::copy(file, &copy)?;
+                (id, copy)
+            }
+        };
         let logs = cfg.data.join("live-log");
         if history::read_log(&logs, &id).is_some() {
             return Ok(json!({ "dir": logs, "id": id }));
         }
+        replay::results(&stream).context("录像里没有结算：对局没打完")?;
         let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
-        replay::results(&read(file)?.1).context("录像里没有结算：对局没打完")?;
+        let file = file.as_path();
         let clients = fetch::Clients::slow()?;
         // multi-threaded: the full mode's lookups use block_in_place
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
