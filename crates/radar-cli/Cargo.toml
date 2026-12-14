@@ -1,0 +1,12 @@
+[package]
+name = "radar-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+radar-core = { path = "../radar-core" }
+radar-model-sys = { path = "../radar-model-sys", features = ["host", "serde"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }

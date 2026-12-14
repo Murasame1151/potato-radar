@@ -1,0 +1,288 @@
+//! Where the live win probability of a battle swung, and what caused each swing (user, 2026-12-12: "能不能及时复盘
+//!
+//! A swing = the probability moved by `THRESHOLD` or more within `WINDOW` seconds; swings that touch and go the same
+//! way are one. Its move is booked frame by frame: to the ship that vanished in the frame (and to the score for the
+//! sinking, which lands a second later), to the zone that changed hands, to the ships that lost health (by the
+//! model's own `per_bar`, capped at the frame's move), the rest to nobody.
+use super::decoder::Zone;
+use super::model::{ShipWeight, ZoneWeight};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const WINDOW: i64 = 10;
+pub const THRESHOLD: f64 = 0.08;
+/// Until then the number shown is the pre-battle one.
+const QUIET_S: i64 = 120;
+/// The score for a sinking lands within this many seconds of the ship vanishing.
+const SCORE_S: i64 = 3;
+/// A cause is named when it carries at least this share of the swing; at most `CAUSES` of them.
+const SHARE: f64 = 0.25;
+const CAUSES: usize = 2;
+
+/// What `swings` reads of one logged frame (`model::Estimate` as JSON).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Frame {
+    pub sec: Option<i64>,
+    pub p: Option<f64>,
+    pub stage: Option<i64>,
+    pub my_team: Option<i64>,
+    pub score: [Option<i64>; 2],
+    #[serde(default)]
+    pub zones: Vec<Zone>,
+    #[serde(default)]
+    pub ship_weights: Vec<ShipWeight>,
+    #[serde(default)]
+    pub zone_weights: Vec<ZoneWeight>,
+}
+
+/// (account, ally, ship type): bots have no account.
+type Ship = (Option<i64>, bool, Option<i64>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Sink,
+    Health,
+    Zone,
+    /// The switch from the pre-battle number to the live one, two minutes in.
+    Start,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Cause {
+    pub kind: Kind,
+    /// The ship sunk or hit.
+    pub account: Option<i64>,
+    pub ally: Option<bool>,
+    pub ship: Option<i64>,
+    /// The zone that changed hands, and whose it is now: "ally", "enemy" or "neutral".
+    pub zone: Option<usize>,
+    pub owner: Option<&'static str>,
+    /// Share of its health the ship had before the swing and after it (0 = sunk); `seen` = the client had seen it before.
+    pub hp: Option<(f64, f64)>,
+    pub seen: Option<bool>,
+    /// Its part of the move.
+    pub points: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Swing {
+    /// Battle seconds.
+    pub from: i64,
+    pub to: i64,
+    pub p0: f64,
+    pub p1: f64,
+    /// The largest causes going the swing's way, largest first.
+    pub causes: Vec<Cause>,
+    /// The part of the move booked to no cause.
+    pub rest: f64,
+    /// [the user's side, the enemy] at the end of the swing.
+    pub score: [Option<i64>; 2],
+}
+
+struct Step {
+    t0: i64,
+    t1: i64,
+    dp: f64,
+    p1: f64,
+    /// (ship, what the model said its sinking was worth).
+    sinks: Vec<(Ship, f64)>,
+    zones: Vec<(usize, Option<f64>)>,
+    /// Ship -> what the health it lost was worth.
+    hp: Vec<(Ship, f64)>,
+    score: [i64; 2],
+}
+
+fn key(s: &ShipWeight) -> Ship {
+    (s.account, s.ally, s.ship)
+}
+
+fn steps(fr: &[&Frame]) -> Vec<Step> {
+    fr.windows(2).map(|w| {
+        let (a, b) = (w[0], w[1]);
+        let after: HashMap<Ship, &ShipWeight> = b.ship_weights.iter().map(|s| (key(s), s)).collect();
+        let (mut sinks, mut hp) = (Vec::new(), Vec::new());
+        if !a.ship_weights.is_empty() && !after.is_empty() {
+            for s in &a.ship_weights {
+                match after.get(&key(s)) {
+                    None => sinks.push((key(s), s.dp)),
+                    Some(now) if now.hp != s.hp && s.hp > 0.0 => hp.push((key(s), s.dp * (s.hp - now.hp) / s.hp.max(0.1))),
+                    Some(_) => {}
+                }
+            }
+        }
+        let mut zones = Vec::new();
+        for (i, (x, y)) in a.zones.iter().zip(&b.zones).enumerate() {
+            if x.0 != y.0 {
+                let w = a.zone_weights.iter().find(|z| z.zone == i);
+                zones.push((i, if y.0 == a.my_team { w.and_then(|w| w.if_ours) } else if y.0 != Some(-1) { w.and_then(|w| w.if_theirs) } else { None }));
+            }
+        }
+        let score = [0, 1].map(|i| b.score[i].unwrap_or(0) - a.score[i].unwrap_or(0));
+        Step { t0: a.sec.unwrap_or(0), t1: b.sec.unwrap_or(0), dp: b.p.unwrap_or(0.0) - a.p.unwrap_or(0.0), p1: b.p.unwrap_or(0.0), sinks, zones, hp, score }
+    }).collect()
+}
+
+/// (from second, to second, value then, value now).
+fn spans(first_p: f64, st: &[Step]) -> Vec<(i64, i64, f64, f64)> {
+    let (Some(a), Some(b)) = (st.first(), st.last()) else { return Vec::new() };
+    let (first, mut j, mut cur) = (a.t0, 0, first_p);
+    let mut grid = Vec::new(); // the value shown at each whole second
+    for s in first..=b.t1 {
+        while j < st.len() && st[j].t1 <= s {
+            cur = st[j].p1;
+            j += 1;
+        }
+        grid.push(cur);
+    }
+    let mut out: Vec<(i64, i64, bool)> = Vec::new();
+    for i in 0..grid.len() {
+        let Some(w) = (1..=WINDOW as usize).find(|w| i + w < grid.len() && (grid[i + w] - grid[i]).abs() >= THRESHOLD) else { continue };
+        let (a, b, up) = (first + i as i64, first + (i + w) as i64, grid[i + w] > grid[i]);
+        match out.last_mut() {
+            Some(last) if last.2 == up && a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b, up)),
+        }
+    }
+    out.into_iter().map(|(a, b, _)| (a, b, grid[(a - first) as usize], grid[(b - first) as usize])).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Sink(Ship),
+    Health(Ship),
+    Zone(usize),
+    Start,
+}
+
+fn book(parts: &mut Vec<(Part, f64)>, part: Part, v: f64) {
+    match parts.iter_mut().find(|(p, _)| *p == part) {
+        Some((_, sum)) => *sum += v,
+        None => parts.push((part, v)),
+    }
+}
+
+/// (each cause's part of the move in the seconds a..b, in the order they first appear; the part booked to nobody).
+fn causes(st: &[Step], a: i64, b: i64) -> (Vec<(Part, f64)>, f64) {
+    let (mut parts, mut rest): (Vec<(Part, f64)>, f64) = (Vec::new(), 0.0);
+    let mut add = |part: Part, v: f64| book(&mut parts, part, v);
+    let mut sunk: Option<(i64, Vec<Ship>)> = None;
+    for t in st {
+        if !t.sinks.is_empty() {
+            sunk = Some((t.t1, t.sinks.iter().map(|s| s.0).collect()));
+        }
+        if t.t1 <= a || t.t1 > b {
+            continue;
+        }
+        let events: Vec<(Part, f64)> = t.sinks.iter().map(|(k, w)| (Part::Sink(*k), w.abs() + 1e-6)).chain(t.zones.iter().map(|(i, w)| (Part::Zone(*i), w.unwrap_or(0.0).abs() + 1e-6))).collect();
+        let lost: f64 = t.hp.iter().map(|h| h.1).sum();
+        let scored = t.score.iter().any(|d| *d >= 15) || t.score.iter().any(|d| *d <= -10);
+        if !events.is_empty() {
+            let whole: f64 = events.iter().map(|e| e.1).sum();
+            for (part, w) in events {
+                add(part, t.dp * w / whole);
+            }
+        } else if let Some((_, ships)) = sunk.as_ref().filter(|s| scored && t.t1 - s.0 <= SCORE_S) {
+            for k in ships {
+                add(Part::Sink(*k), t.dp / ships.len() as f64);
+            }
+        } else if t.t0 < QUIET_S && QUIET_S <= t.t1 {
+            add(Part::Start, t.dp);
+        } else if !t.hp.is_empty() && lost * t.dp > 0.0 {
+            let with_it: f64 = t.hp.iter().filter(|h| h.1 * t.dp > 0.0).map(|h| h.1.abs()).sum();
+            let share = (lost.abs() / t.dp.abs()).min(1.0);
+            for (k, v) in t.hp.iter().filter(|h| h.1 * t.dp > 0.0) {
+                add(Part::Health(*k), t.dp * share * v.abs() / with_it);
+            }
+            rest += t.dp * (1.0 - share);
+        } else {
+            rest += t.dp;
+        }
+    }
+    // a ship that lost health and then sank: one cause
+    let sinks: Vec<Ship> = parts.iter().filter_map(|(p, _)| if let Part::Sink(k) = p { Some(*k) } else { None }).collect();
+    let mut out: Vec<(Part, f64)> = Vec::new();
+    for (part, v) in parts {
+        let part = match part {
+            Part::Health(k) if sinks.contains(&k) => Part::Sink(k),
+            other => other,
+        };
+        book(&mut out, part, v);
+    }
+    (out, rest)
+}
+
+/// The swings of the frames so far, oldest first. Frames outside the running battle are passed over.
+pub fn swings(frames: &[Frame]) -> Vec<Swing> {
+    let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some() && f.sec.is_some() && f.stage == Some(0)).collect();
+    let Some(first) = fr.first() else { return Vec::new() };
+    let st = steps(&fr);
+    // a ship's health and whether it had been seen, at the last frame up to `sec` (0.0 once it is gone)
+    let at = |k: Ship, sec: i64, before: bool| {
+        let f = if before { fr.iter().rev().find(|f| f.sec <= Some(sec)) } else { fr.iter().find(|f| f.sec >= Some(sec)) };
+        f.and_then(|f| f.ship_weights.iter().find(|s| key(s) == k)).map_or((0.0, true), |s| (s.hp, s.seen))
+    };
+    spans(first.p.unwrap_or(0.0), &st).into_iter().map(|(a, b, p0, p1)| {
+        let (parts, rest) = causes(&st, a, b);
+        let total: f64 = parts.iter().map(|p| p.1).sum::<f64>() + rest;
+        let mut named: Vec<&(Part, f64)> = parts.iter().filter(|p| p.1 * total > 0.0 && p.1.abs() >= SHARE * total.abs()).collect();
+        named.sort_by(|x, y| y.1.abs().total_cmp(&x.1.abs()));
+        let end = fr.iter().find(|f| f.sec >= Some(b)).unwrap_or(first);
+        let mine = end.my_team.unwrap_or(0).clamp(0, 1) as usize;
+        let causes = named.into_iter().take(CAUSES).map(|(part, points)| {
+            let blank = Cause { kind: Kind::Start, account: None, ally: None, ship: None, zone: None, owner: None, hp: None, seen: None, points: *points };
+            match *part {
+                Part::Sink(k) | Part::Health(k) => {
+                    let ((before, seen), after) = (at(k, a, true), at(k, b, false).0);
+                    Cause { kind: if matches!(part, Part::Sink(_)) { Kind::Sink } else { Kind::Health }, account: k.0, ally: Some(k.1), ship: k.2, hp: Some((before, after)), seen: Some(seen), ..blank }
+                }
+                Part::Zone(i) => {
+                    let owner = end.zones.get(i).and_then(|z| z.0);
+                    Cause { kind: Kind::Zone, zone: Some(i), owner: Some(if owner == end.my_team { "ally" } else if owner == Some(-1) { "neutral" } else { "enemy" }), ..blank }
+                }
+                Part::Start => blank,
+            }
+        }).collect();
+        Swing { from: a, to: b, p0, p1, causes, rest, score: [end.score[mine], end.score[1 - mine]] }
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ship(account: i64, ally: bool, hp: f64, dp: f64) -> ShipWeight {
+        ShipWeight { account: Some(account), ally, ship: Some(1), hp, seen: true, dp, per_bar: dp / hp.max(0.1) }
+    }
+
+    fn frame(sec: i64, p: f64, score: [i64; 2], owner: i64, ships: Vec<ShipWeight>) -> Frame {
+        let zone = ZoneWeight { zone: 0, owner: "neutral".into(), points: 100.0, if_ours: Some(0.1), if_theirs: Some(-0.1) };
+        Frame { sec: Some(sec), p: Some(p), stage: Some(0), my_team: Some(0), score: score.map(Some), zones: vec![Zone(Some(owner), Some(-1), Some(0.0))], ship_weights: ships, zone_weights: vec![zone] }
+    }
+
+    /// An enemy loses half its health, then sinks; the score for it lands a second later; later a zone is taken.
+    #[test]
+    fn a_sinking_takes_the_health_lost_before_it_and_the_score_after_it() {
+        let both = |hp: f64| vec![ship(1, true, 1.0, -0.2), ship(2, false, hp, 0.2)];
+        let frames = vec![
+            frame(200, 0.50, [300, 300], -1, both(1.0)),
+            frame(201, 0.50, [300, 300], -1, both(1.0)),
+            frame(203, 0.55, [300, 300], -1, both(0.5)),
+            frame(204, 0.60, [300, 300], -1, vec![ship(1, true, 1.0, -0.2)]),
+            frame(205, 0.68, [340, 275], -1, vec![ship(1, true, 1.0, -0.2)]),
+            frame(230, 0.68, [340, 275], -1, vec![ship(1, true, 1.0, -0.2)]),
+            frame(231, 0.78, [340, 275], 0, vec![ship(1, true, 1.0, -0.2)]),
+            frame(260, 0.78, [340, 275], 0, vec![ship(1, true, 1.0, -0.2)]),
+        ];
+        let found = swings(&frames);
+        assert_eq!(found.len(), 2, "{found:?}");
+        let (sink, zone) = (&found[0], &found[1]);
+        assert_eq!((sink.causes.len(), sink.causes[0].kind, sink.causes[0].account, sink.causes[0].ally), (1, Kind::Sink, Some(2), Some(false)));
+        assert!((sink.causes[0].points - 0.18).abs() < 1e-9 && sink.rest.abs() < 1e-9 && sink.causes[0].hp == Some((1.0, 0.0)), "{sink:?}");
+        assert_eq!((zone.causes[0].kind, zone.causes[0].zone, zone.causes[0].owner, zone.score), (Kind::Zone, Some(0), Some("ally"), [Some(340), Some(275)]));
+        // nothing swings in a battle that does not move, and frames from before the battle are passed over
+        let mut calm = vec![frame(0, 0.5, [300, 300], -1, both(1.0)), frame(60, 0.53, [300, 300], -1, both(1.0))];
+        calm[0].stage = Some(1);
+        assert!(swings(&calm).is_empty());
+    }
+}

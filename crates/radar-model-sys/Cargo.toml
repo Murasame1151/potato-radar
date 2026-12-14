@@ -1,0 +1,13 @@
+[package]
+name = "radar-model-sys"
+version = "0.1.0"
+edition = "2021"
+# The C ABI of the win module and its byte format, shared by the app (feature `host`) and the module itself.
+
+[features]
+host = []
+# the app's serde and Debug on the boundary types; never in the module's own build
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }

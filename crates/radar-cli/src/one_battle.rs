@@ -1,0 +1,441 @@
+//! One battle of `serve`, from the lineup to the end of its live feed.
+use crate::feed::{LiveFeed, Plans, Poll};
+use crate::serve::{replay_stamp, Served, Settle};
+use crate::{completed, map_id, models_dir};
+use anyhow::Result;
+use radar_core::api::Http;
+use radar_core::plan_a::{self, seat};
+use radar_core::{arena, battle, cache, expected, fetch, game, seen, ships, win};
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// When a ship the catalogue lacks is asked for again, seconds after the attempt before: the failure seen on
+/// 2026-12-11 was over half an hour later at the latest, and nobody watches the lineup past the first minute.
+const SHIP_RETRY_SECS: [u64; 3] = [5, 15, 45];
+
+/// One battle, published to `/battle` as its data lands. Each `PlayerView::pending` names what that row still
+/// waits for, `BattleView::pending` what any row does:
+///   1. the lineup, with the stats of players seen in the last 7 days as they were then. No network: a ship missing
+///      from the catalogue on disk has a placeholder name, and expected values older than a day still score;
+///   2. each other player's stats, score and karma as that player's lookup finishes, with seven-day stats arriving
+///      independently on a client of their own. The completed catalogue and new expected values correct every row;
+///   3. the win rate once all of these are in (seven-day stats aside). The live feed starts then, and late
+///      seven-day stats keep filling in beside it;
+///   4. beside the live feed, everyone who came from the cache is asked for again (`fetch::Plan::refresh`; nothing
+///      shows it), and so are players whose lookup failed (`fetch::Refetch`, or the refresh button): as they land
+///      the averages, the win rate and what the live model starts from are recomputed.
+/// Returns when the live feed is over and nothing is being fetched; while players are still missing it stays
+/// for the refresh button until `next_battle`.
+pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, mut next_battle: impl FnMut() -> bool) -> Result<()> {
+    let started = Instant::now();
+    let secs = || started.elapsed().as_secs_f64();
+    let expected_file = data.join("expected.json");
+    // what is on disk, until the network has completed it
+    let mut tables = (ships::Catalog::load(Some(data.join("ships-extra.json"))), expected::cached(&expected_file).unwrap_or_default());
+    let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
+    let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+    let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
+    let plan = Arc::new(cache.plan(region, &names, opts, cache::KEEP_SECS));
+
+    // what the local table has seen of each account before this battle; shown for hidden profiles
+    let seen = seen::before(data, &replay_stamp(arena.date_time.as_deref().unwrap_or_default()));
+    let build = |players: &[fetch::RawPlayer], catalog: &ships::Catalog, expected: &expected::ExpectedMap| {
+        let mut view = battle::build(&arena, region, players.to_vec(), catalog, expected);
+        let ship = |id: u64| {
+            let s = catalog.get(&id.to_string());
+            let expected_damage = expected.get(&s.id).map_or(0.0, |e| e.damage);
+            seen::ShipFacts { expected_damage, tier: s.tier as f64, class: seen::class(&s.kind) }
+        };
+        for p in view.allies.players.iter_mut().chain(&mut view.enemies.players) {
+            p.seen = p.account_id.as_ref().and_then(|id| seen.get(&id.parse().ok()?).cloned());
+            if let Some(s) = p.seen.as_mut() {
+                s.pr = seen::models().estimate(&s.facts, seen::class(&p.ship.kind), ship);
+            }
+        }
+        view
+    };
+    // until the win rate exists the view says that it waits for "stats", even when every row has come from the cache
+    let first = |players: &[fetch::RawPlayer], (catalog, expected): &(ships::Catalog, expected::ExpectedMap)| {
+        let mut view = build(players, catalog, expected);
+        if !view.pending.iter().any(|what| what == "stats") {
+            view.pending.insert(0, "stats".into());
+        }
+        view
+    };
+    let mut players = plan.players.clone();
+    let lineup = first(&players, &tables);
+    *state.lock().unwrap() = Served { battle: Some(serde_json::to_string(&lineup)?), fetching: true, ..Default::default() };
+    /// `Served::fetching` goes back to false however this battle ends: the replay import waits for it.
+    struct Fetching<'a>(&'a Mutex<Served>);
+    impl Drop for Fetching<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).fetching = false;
+        }
+    }
+    let _fetching = Fetching(state);
+    eprintln!("{} | {} | {} 人 | 阵容 {:.1}s", lineup.date_time, lineup.map, arena.vehicles.len(), secs());
+
+    // The lookups run on their own task and report each player through this channel: rows fill while the
+    // rest of this function waits for other things, and seven-day stats keep arriving after the live feed has started.
+    // Both end with this function, so nothing can reach the next battle or take request slots beside it.
+    let clients = fetch::Clients::new()?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut lookups = tokio::task::JoinSet::new();
+    let mut start = |plan: Arc<fetch::Plan>, refresh: bool| {
+        let (clients, tx) = (clients.clone(), tx.clone());
+        lookups.spawn(async move {
+            let report = |i, update| drop(tx.send((i, update, refresh)));
+            fetch::fetch_progressive(&clients, region, &plan, opts, report).await
+        });
+    };
+    start(plan.clone(), false);
+    let mut catalog = tables.0.clone();
+    let completing = async {
+        let (filled, expected) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file));
+        let expected = completed(filled, expected);
+        (catalog, expected)
+    };
+    tokio::pin!(completing);
+
+    let publish = |view: &battle::BattleView| -> Result<String> {
+        let battle = serde_json::to_string(view)?;
+        state.lock().unwrap().battle = Some(battle.clone());
+        Ok(battle)
+    };
+    let waits = |players: &[fetch::RawPlayer], what: &str| players.iter().filter(|p| p.waits(what)).count();
+    let failed = |players: &[fetch::RawPlayer]| players.iter().filter(|p| p.status == fetch::Status::Unavailable).count();
+    // for the timing lines: the first row of each kind to land
+    let (mut first_stats, mut first_extras) = (None::<f64>, None::<f64>);
+    fn note(update: &fetch::Update, at: f64, stats: &mut Option<f64>, extras: &mut Option<f64>) {
+        let first = if matches!(update, fetch::Update::Stats(_)) { stats } else { extras };
+        first.get_or_insert(at);
+    }
+
+    // rows as they land, at most four publishes a second (the UI polls once a second)
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut dirty, mut tables_done) = (false, false);
+    while !tables_done || waits(&players, "stats") > 0 {
+        tokio::select! {
+            done = &mut completing, if !tables_done => {
+                tables = done;
+                (dirty, tables_done) = (true, true);
+            }
+            Some((i, update, _)) = rx.recv() => {
+                note(&update, secs(), &mut first_stats, &mut first_extras);
+                players[i].apply(update);
+                dirty = true;
+            }
+            _ = tick.tick(), if dirty => {
+                publish(&first(&players, &tables))?;
+                dirty = false;
+            }
+        }
+    }
+    let (catalog, expected) = (std::cell::RefCell::new(tables.0), tables.1);
+    let mut win = win::WinProbability::default();
+    let render = |players: &[fetch::RawPlayer], win: &win::WinProbability| {
+        let mut view = build(players, &catalog.borrow(), &expected);
+        view.win = win.clone();
+        view
+    };
+
+    // every player's stats are in: the win rates, and the log (this view has everything the predictions depend on)
+    let mut view = render(&players, &win);
+    // no roster yet, so everyone counts as solo until the live feed has read it
+    let plan_a = plans.map(|p| p.mode);
+    let session = seat::Session::from_history(log_dir, &data.join("history-results.json"), &expected, &view.date_time);
+    let predict = |view: &battle::BattleView| forecast(plan_a, view, map_id(&arena), &session, personal.then_some(data));
+    win = predict(&view);
+    view.win = win.clone();
+    let mut battle = publish(&view)?;
+    let log_file = log_path(log_dir, &arena, &view.date_time);
+    let mut log = write_log(&log_file, &battle, &[])?;
+    let keep = |cache: &mut cache::PlayerCache, players: &[fetch::RawPlayer], extras_done: bool| {
+        cache.store(region, &plan, players, opts, extras_done);
+        if let Err(e) = cache.save() {
+            eprintln!("玩家缓存保存失败: {e:#}");
+        }
+    };
+    keep(&mut cache, &players, false);
+    eprintln!("战绩和赛前 {win:?} | 第一行 {:.1}s，全部 {:.1}s，没拉到 {} 人", first_stats.unwrap_or_default(), secs(), failed(&players));
+
+    // who came from the cache is brought up to date now that nobody is waiting; `refreshing` = answers still to come
+    let mut refreshing = 0;
+    if let Some(plan) = plan.refresh(opts) {
+        refreshing = plan.need_stats.iter().chain(&plan.need_extras).filter(|n| **n).count();
+        eprintln!("刷新缓存里的 {} 人，{:.1}s", plan.need_stats.iter().filter(|n| **n).count(), secs());
+        start(Arc::new(plan), true);
+    }
+
+    // The full mode's clans and deep stats, asked for once every lookup has landed (they fill what it left out) and
+    // again while some are missing; they arrive here beside the live feed. Ends with this function.
+    let (full_tx, mut full_rx) = tokio::sync::oneshot::channel::<Option<fetch::FullFetch>>();
+    let mut full_tx = (opts.mode == plan_a::Mode::Full).then_some(full_tx);
+    let mut full_job = tokio::task::JoinSet::new();
+    let plan_feed = plans.cloned().map(|p| (p, session.clone(), personal.then(|| data.to_path_buf())));
+    let mut feed = LiveFeed::open(&arena, &view, &models_dir(data), Some(&file.with_file_name("temp.wowsreplay")), &expected_file, plan_feed).map_err(|e| eprintln!("这一局没有实况: {e:#}")).ok();
+    let mut refetch = fetch::Refetch::default();
+    // Ships the catalogue still lacks (the one request failed, or WG left them out of its answer) are asked for again
+    // beside the live feed: until they are known they count as nameless and without a tier. Ends with this function.
+    let (ship_tx, mut ship_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut ship_lookup = tokio::task::JoinSet::new();
+    let lacking = catalog.borrow().missing(&ids).len();
+    if lacking > 0 {
+        eprintln!("船表里缺 {lacking} 条船，过 {} 秒再查", SHIP_RETRY_SECS[0]);
+        ship_lookup.spawn(retry_ships(catalog.borrow().clone(), clients.wg.clone(), region, ids.clone(), lacking, ship_tx));
+    }
+    let mut fetching = true; // something was on its way at the last look
+    loop {
+        let (mut dirty, mut rescore, mut round, was_refreshing) = (false, false, false, refreshing > 0);
+        let mut ships_found = false;
+        while let Ok(found) = ship_rx.try_recv() {
+            *catalog.borrow_mut() = found;
+            (dirty, rescore, ships_found) = (true, true, true);
+            eprintln!("船表补上了，还缺 {} 条 | {:.1}s", catalog.borrow().missing(&ids).len(), secs());
+        }
+        if let Ok(Some(full)) = full_rx.try_recv() {
+            eprintln!("军团和深层战绩到了，补上 {} 人，缺 {} 项 | {:.1}s", full.filled.len(), full.missing, secs());
+            for (i, update) in full.filled {
+                players[i].apply(update);
+            }
+            if let Some(feed) = &mut feed {
+                feed.full(full.inputs, full.missing);
+            }
+            (dirty, rescore) = (true, true);
+        }
+        while let Ok((i, update, refresh)) = rx.try_recv() {
+            let stats = matches!(update, fetch::Update::Stats(_));
+            if refresh {
+                refreshing -= 1;
+                if !players[i].refresh(update) {
+                    continue; // failed: the cached numbers stay
+                }
+                cache.refreshed(region, &players[i], opts, stats);
+            } else {
+                note(&update, secs(), &mut first_stats, &mut first_extras);
+                players[i].apply(update);
+                round |= stats;
+            }
+            rescore |= stats;
+            dirty = true;
+        }
+        if rescore {
+            let view = render(&players, &win);
+            win = predict(&view);
+            // the live estimate starts from the same numbers; the lines already given stay as they were
+            if let Some(feed) = &mut feed {
+                feed.update(&view);
+            }
+            eprintln!("新战绩到货 | 还缺 {} 人，赛前 {win:?}，{:.1}s", failed(&players), secs());
+        }
+        let asked = std::mem::take(&mut state.lock().unwrap().refresh);
+        if let Some(plan) = refetch.next(&players, opts, asked, Instant::now()) {
+            eprintln!("{} | {} 人，{:.1}s", if asked { "手动刷新" } else { "自动重试" }, plan.need_stats.iter().filter(|n| **n).count(), secs());
+            players = plan.players.clone();
+            start(Arc::new(plan), false);
+            (dirty, fetching) = (true, true);
+        }
+        if dirty {
+            let mut view = render(&players, &win);
+            // the win rates exist: rows being asked for again must not send the whole panel back to waiting
+            view.pending.retain(|what| what != "stats");
+            battle = publish(&view)?;
+        }
+        // a round's stats, the refresh, or everything asked for, have landed: the cache, and the log's first line as the battle now stands
+        let complete = fetching && players.iter().all(|p| p.pending.is_empty());
+        let refreshed = was_refreshing && refreshing == 0;
+        if complete || refreshed || ships_found || round && waits(&players, "stats") == 0 {
+            keep(&mut cache, &players, complete || !fetching);
+            match write_log(&log_file, &battle, &state.lock().unwrap().live) {
+                Ok(file) => log = file,
+                Err(e) => eprintln!("留底没更新: {e:#}"),
+            }
+        }
+        if refreshed {
+            eprintln!("缓存刷新完 | {:.1}s", secs());
+        }
+        // shortcut: one roster snapshot misses late recoveries, revisit with the minute-5 fallback policy.
+        if let Some(tx) = full_tx.take_if(|_| complete) {
+            let (clients, players, file) = (clients.clone(), players.clone(), data.join("clans.json"));
+            full_job.spawn(async move { drop(tx.send(full_inputs(&clients, region, &players, opts, file, &fetch::FULL_TRIES).await)) });
+        }
+        if !fetching && refreshing == 0 {
+            state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
+        }
+        if complete {
+            fetching = false;
+            eprintln!("全部拉完 | 第一个人品或七天 {:.1}s，{:.1}s", first_extras.unwrap_or_default(), secs());
+        }
+        match feed.as_mut().map(LiveFeed::poll) {
+            Some(Ok(Poll::Line(line))) => {
+                let frame = serde_json::from_value(line["live"].clone()).ok();
+                let line = line.to_string();
+                writeln!(log, "{line}")?;
+                let mut state = state.lock().unwrap();
+                state.live.push(line);
+                state.frames.extend(frame);
+            }
+            Some(Ok(Poll::Ended)) => feed = None,
+            Some(Err(e)) => {
+                eprintln!("实况中断: {e:#}");
+                feed = None;
+            }
+            // A renamed replay can stay open at EOF forever without being truncated.
+            Some(Ok(Poll::Idle)) | None if next_battle() => {
+                if fetching || refreshing > 0 {
+                    keep(&mut cache, &players, !fetching); // what had landed by now
+                    write_log(&log_file, &battle, &state.lock().unwrap().live)?;
+                }
+                return Ok(());
+            }
+            Some(Ok(Poll::Idle)) => {}
+            None if !fetching && refreshing == 0 && failed(&players) == 0 => return Ok(()),
+            None => settle.poll(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Where the log of this battle goes: into the history for one that is recorded (`arena::recorded`), else a scratch
+/// file outside it that the next such battle writes over (the live view reads what `serve` holds, not this file).
+fn log_path(log_dir: &Path, arena: &arena::Arena, date_time: &str) -> std::path::PathBuf {
+    if arena.recorded() {
+        log_dir.join(format!("{}.jsonl", replay_stamp(date_time)))
+    } else {
+        std::env::temp_dir().join("potato-radar-unrecorded.jsonl")
+    }
+}
+
+/// It reads no clan or deep stats (those of the full mode are for minute 5), and the seats have no roster yet, so
+/// everyone counts as solo. `personal` = the data folder when 设置 ticks 「个人修正」.
+pub(crate) fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>) -> win::WinProbability {
+    let mut win = win::predict(view, map);
+    if let Some(mode) = plan_a {
+        let me = view.allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_deref()?.parse::<i64>().ok()).filter(|a| *a > 0);
+        let adapters = personal.zip(me).map(|(data, me)| plan_a::personal::load(&plan_a::personal::file(data, me), mode.hyper()));
+        if let Some(p) = plan_a::forecast(mode, view, session, adapters) {
+            win.margin = Some(p);
+        }
+    }
+    win
+}
+
+/// Asks for the `left` ships among `ids` the catalogue lacks after each wait of `SHIP_RETRY_SECS`, and sends the
+/// catalogue on whenever it knows more.
+async fn retry_ships(mut catalog: ships::Catalog, wg: Http, region: game::Region, ids: Vec<String>, mut left: usize, found: UnboundedSender<ships::Catalog>) {
+    for wait in SHIP_RETRY_SECS {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        if let Err(e) = catalog.fill_missing(&wg, region, &ids).await {
+            eprintln!("船表补全失败: {e:#}");
+        }
+        let now = catalog.missing(&ids).len();
+        if now < left {
+            drop(found.send(catalog.clone()));
+        }
+        left = now;
+        if left == 0 {
+            return;
+        }
+    }
+    eprintln!("船表里仍缺 {left} 条船，这一局不再查");
+}
+
+/// `fetch::fetch_full_inputs` with the clan cache in `file`, whose disk I/O leaves the runtime's other work running.
+pub(crate) async fn full_inputs(clients: &fetch::Clients, region: game::Region, players: &[fetch::RawPlayer], opts: fetch::Options, file: std::path::PathBuf, tries: &[Duration]) -> Option<fetch::FullFetch> {
+    let mut clans = tokio::task::block_in_place(|| cache::ClanCache::load(Some(file)));
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let got = fetch::fetch_full_inputs(clients, region, players, opts, now, &mut clans, tries).await;
+    if let Err(e) = tokio::task::block_in_place(|| clans.save()) {
+        eprintln!("军团缓存保存失败: {e:#}");
+    }
+    got
+}
+
+/// The battle record /history reads, then every live line so far. Returns the file, open for the lines to come.
+/// Written beside the target and swapped in, so a reader never sees half a file.
+pub(crate) fn write_log(path: &Path, battle: &str, live: &[String]) -> Result<std::fs::File> {
+    let tmp = path.with_extension("tmp");
+    let mut text = format!("{{\"battle\":{battle}}}\n");
+    for line in live {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(std::fs::OpenOptions::new().append(true).open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radar_core::history::Settler;
+    use std::collections::HashMap;
+
+    #[test]
+    fn only_a_recorded_battle_is_logged_in_the_history() {
+        let at = |group: &str, per_team: u64| {
+            let json = format!(r#"{{"vehicles":[{{"id":1,"name":"a","relation":0,"shipId":1}}],"matchGroup":"{group}","playersPerTeam":{per_team}}}"#);
+            log_path(Path::new("live-log"), &arena::parse_arena_bytes(json.as_bytes()).unwrap(), "13.12.2026 23:57:39")
+        };
+        assert_eq!(at("pvp", 12), Path::new("live-log").join("20261213_235739.jsonl"));
+        assert_eq!(at("ranked", 7), Path::new("live-log").join("20261213_235739.jsonl"));
+        assert!(!at("pvp", 1).starts_with("live-log") && !at("cooperative", 12).starts_with("live-log"));
+    }
+
+    #[tokio::test]
+    async fn cached_rows_do_not_wait_for_an_unknown_ship_or_new_expected_values() {
+        let data = std::env::temp_dir().join(format!("potato-radar-first-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        // a ship the catalogue knows, one it does not, and expected values from two days ago
+        let file = data.join("tempArenaInfo.json");
+        std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"a","relation":0,"shipId":3248404240},{"id":2,"name":"b","relation":2,"shipId":1}],"matchGroup":"pvp"}"#).unwrap();
+        let expected = data.join("expected.json");
+        std::fs::write(&expected, r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+        std::fs::File::options().write(true).open(&expected).unwrap().set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400)).unwrap();
+        // both players are in the cache
+        let (region, opts, names) = (game::Region::Asia, fetch::Options::default(), ["a", "b"].map(String::from));
+        let fought = fetch::Combat { battles: 100, wins: 50, damage: 5_000_000, frags: 80, ..Default::default() };
+        let player = |name: &String| fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, overall: fought, ships: HashMap::from([("3248404240".into(), fought)]), ..fetch::RawPlayer::new(name) };
+        let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
+        let plan = cache.plan(region, &names, opts, cache::KEEP_SECS);
+        cache.store(region, &plan, &names.each_ref().map(player), opts, true);
+        cache.save().unwrap();
+
+        // polled once: as far as it gets without an answer from the network
+        let first_shown = || async {
+            let state = Arc::new(Mutex::new(Served::default()));
+            let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+            let battle = one_battle(&file, arena::read_arena(&file).unwrap(), region, &data, opts, false, None, &state, &data, &mut settle, || true);
+            assert!(tokio::time::timeout(Duration::ZERO, battle).await.is_err());
+            let shown = state.lock().unwrap().battle.take().unwrap();
+            serde_json::from_str::<serde_json::Value>(&shown).unwrap()
+        };
+        let shown = first_shown().await;
+        std::fs::remove_file(&expected).unwrap();
+        let without = &first_shown().await["allies"]["players"][0];
+        std::fs::remove_dir_all(&data).unwrap();
+        let (a, b) = (&shown["allies"]["players"][0], &shown["enemies"]["players"][0]);
+        assert!(a["pending"] == serde_json::json!([]) && b["pending"] == serde_json::json!([]), "{a}\n{b}");
+        assert!(a["score"].is_number() && b["overall"]["battles"] == 100 && b["ship"]["name"] == "Unknown ship");
+        // without any expected values: the stats, and no score
+        assert!(without["overall"]["battles"] == 100 && without["score"].is_null() && without["pending"] == serde_json::json!([]), "{without}");
+        // no win rate yet: that one waits for the complete tables
+        assert!(shown["win"]["margin"].is_null() && shown["pending"] == serde_json::json!(["stats"]));
+    }
+
+    #[test]
+    fn the_log_can_be_rewritten_while_it_is_open() {
+        let path = std::env::temp_dir().join(format!("potato-radar-log-{}.jsonl", std::process::id()));
+        let mut log = write_log(&path, "{\"win\":1}", &[]).unwrap();
+        writeln!(log, "{{\"clock\":1}}").unwrap();
+        log = write_log(&path, "{\"win\":2}", &["{\"clock\":1}".into()]).unwrap();
+        writeln!(log, "{{\"clock\":2}}").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text, "{\"battle\":{\"win\":2}}\n{\"clock\":1}\n{\"clock\":2}\n");
+    }
+}

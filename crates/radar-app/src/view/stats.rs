@@ -1,0 +1,604 @@
+//! 战绩, drawn with the right pane's `Pen`; 历史 is in history.rs, what both share in parts.rs. Every size and colour
+use super::parts::*;
+use super::*;
+use crate::recent::{Answer, Card, Group};
+
+/// What /recent said last, and whether asking again failed since.
+pub struct Got {
+    pub answer: Answer,
+    pub down: bool,
+}
+
+/// What the pages beside the battle are drawn from.
+#[derive(Clone, Copy, Default)]
+pub struct Lists<'a> {
+    pub history: Option<&'a [Past]>,
+    pub recent: Option<&'a Got>,
+    /// The recording player's name, for the day list: /recent does not carry it.
+    pub me: Option<&'a str>,
+    /// The game installs found, for 设置, and which one the server follows.
+    pub games: &'a [GameRow],
+    pub game: Option<usize>,
+    /// What 导出数据 and 导入数据 say on their right: that one is running, or how the last one went; empty before any.
+    pub backup: [&'a str; 2],
+    /// The newer release found, for 设置 and the window about it.
+    pub release: Option<&'a crate::update::Release>,
+    /// 录像回放 (实验): the replayed battle on show, and what its row in 设置 says (that one is being prepared, or why
+    /// the last one failed; empty before any).
+    pub playback: Option<&'a Playback>,
+    pub replay: &'a str,
+}
+
+/// An install as 设置 lists it: its folder, and where it was found and when it was last played.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameRow {
+    pub path: String,
+    pub note: String,
+}
+
+/// The 战绩 page under the tab bar, its top at `y`. Returns its bottom.
+pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
+    let Some(got) = d.recent else { return y };
+    let a = &got.answer;
+    let week = a.summary.periods.get("7d").and_then(Option::as_ref);
+    let (Some(week), false) = (week, a.summary.days.is_empty()) else {
+        let y = notice(pen, got, y);
+        // the first read of old replays is not "no battles yet"
+        return if a.syncing || a.import.is_some() { y } else { empty(pen, y) };
+    };
+    let mut y = day_list(pen, d, a, week, v, y + 12.0);
+    y = notice(pen, got, y);
+    let shown = v.stats.shown.and_then(|k| a.summary.days.get_key_value(k.as_str()));
+    let (day, card) = shown.map_or((None, week), |(k, c)| (Some(k.as_str()), c));
+    // the old day fades, then the new one comes in block by block
+    let fx = v.fx;
+    let out = if v.stats.shown != v.stats.day && fx.out < 0.1 { 1.0 - ease("power1.out", fx.out, 0.1) } else { 1.0 };
+    let block = |pen: &mut Pen, i: usize, draw: &mut dyn FnMut(&mut Pen) -> f32| {
+        let first = pen.items.len();
+        let bottom = draw(pen);
+        let t = ease("power2.out", fx.enter - 0.02 * i as f32, 0.24);
+        shade(&mut pen.items[first..], out * t, 0.0, 8.0 * (1.0 - t));
+        bottom
+    };
+    y = block(pen, 0, &mut |pen| summary(pen, a, card, day.is_some(), v, y));
+    y = block(pen, 1, &mut |pen| chart(pen, a, card, day, v, y));
+    if day.is_some() {
+        y = block(pen, 2, &mut |pen| rows_table(pen, a, card, day, v, y));
+    }
+    y = block(pen, 3, &mut |pen| division(pen, card, day, v, y));
+    y = block(pen, 4, &mut |pen| ships_table(pen, a, card, day, v, y));
+    // what all the records say of the user: under the week, not under one day
+    if day.is_none() { block(pen, 5, &mut |pen| super::review::portrait(pen, a, v, y)) } else { y }
+}
+
+/// No battles yet: one card.
+fn empty(pen: &mut Pen, y: f32) -> f32 {
+    let (left, right) = pen.pane;
+    let top = y + 12.0;
+    pen.fill(left, top, right - left, 25.6 + 44.0, 8.0, WHITE);
+    pen.text(recent::EMPTY, left + 16.0, top + 22.0 + base(25.6, 16.0), Align::Left, (16.0, 400, MUTE));
+    top + 25.6 + 44.0
+}
+
+/// One row a day, the 7-day total on top; the day picked has a marker that slides.
+fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, week: &Card, v: &View, top: f32) -> f32 {
+    let narrow = narrowest(cq(v));
+    let (pad, cols): (f32, [f32; 6]) = if narrow { (12.0, [74.0, 40.0, 0.0, 62.0, 62.0, 44.0]) } else { (16.0, [92.0, 48.0, 0.0, 68.0, 72.0, 50.0]) };
+    let (left, right) = pen.pane;
+    let keys: Vec<Option<&String>> = std::iter::once(None).chain(a.summary.days.keys().rev().map(Some)).collect();
+    let height = 32.0 + 40.0 * keys.len() as f32;
+    let frame = Rect::new(left, top, right - left, height);
+    pen.fill(frame.x, frame.y, frame.w, frame.h, 8.0, WHITE);
+    let col = grid(left + pad, right - pad, &cols, 0.0);
+    let today = today(a);
+    // the marker, under the rows
+    let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
+    let at = v.fx.marker_from + (picked - v.fx.marker_from) * ease("power3.out", v.fx.marker, 0.25);
+    pen.item(Kind::PushClip { rect: frame, radius: 8.0 });
+    pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, MARK);
+    pen.fill(left, top + 32.0 + 40.0 * at, 3.0, 40.0, 0.0, INK);
+    pen.item(Kind::PopClip);
+    let head = (15.0, 500, MUTE);
+    let c = top + 16.0;
+    let me = d.me.map_or("随机".to_string(), |n| format!("{n} · 随机"));
+    mid_ell(pen, &me, col[0].0, c, col[2].1 - col[0].0, head);
+    for (i, text) in [(3, "胜率"), (4, "伤害"), (5, "PR")] {
+        mid(pen, text, col[i].1, c, Align::Right, head);
+    }
+    pen.tip(Rect::new(left, top, frame.w, 32.0), "days");
+    let size = if narrow { 15.0 } else { 16.5 };
+    for (i, key) in keys.iter().enumerate() {
+        let y = top + 32.0 + 40.0 * i as f32;
+        let hit = Hit::Day(key.map(|k| Day::of(k)));
+        let on = hit == Hit::Day(v.stats.day);
+        if v.hover == Some(hit) && !on {
+            pen.fill(left, y, frame.w, 40.0, 0.0, SOFT);
+        }
+        pen.hairline(left, y, frame.w);
+        let card = key.map_or(week, |k| &a.summary.days[k]);
+        let r = recent::day_row(key.map(String::as_str), card, &today, narrow);
+        let c = y + 20.0 + pen.hair / 2.0;
+        mid_ell(pen, &r.name, col[0].0, c, col[0].1 - col[0].0, (size, 600, INK));
+        mid(pen, &r.count, col[1].1, c, Align::Right, (15.0, 500, MUTE));
+        let t = tag(pen, col[2].0 + if narrow { 8.0 } else { 12.0 }, c, &r.tag, r.tone, if narrow { 5.0 } else { 8.0 }, false);
+        let ink = (size, 600, if on { MUTE } else { INK });
+        mid(pen, &r.win, col[3].1, c, Align::Right, ink);
+        mid(pen, &r.damage, col[4].1, c, Align::Right, ink);
+        mid(pen, &r.pr, col[5].1, c, Align::Right, (size, 600, hex(r.pr_color)));
+        pen.hit(Rect::new(left, y, frame.w, 40.0), hit);
+        pen.say(t, "day_tag", Words::Text(r.tip), false, 0.0);
+    }
+    top + height
+}
+
+/// The numbers before the day changed, counted towards those of `g`.
+fn counted(g: &Group, fx: Fx) -> [f32; 7] {
+    let to = [recent::gap(g.pr.unwrap_or(0.0)) as f32, g.pr.unwrap_or(0.0) as f32, g.battles as f32, g.win as f32, g.damage as f32, g.kills as f32, g.xpw as f32];
+    let t = ease("power2.out", fx.enter, 0.4);
+    std::array::from_fn(|i| fx.from[i] + (to[i] - fx.from[i]) * t)
+}
+/// What the counters start from when the day changes: banner gap, PR, then the five tiles.
+pub fn numbers(g: &Group) -> [f32; 7] {
+    counted(g, Fx::default())
+}
+
+/// The coloured banner, the five tiles and the period under them.
+fn summary(pen: &mut Pen, a: &Answer, card: &Card, one_day: bool, v: &View, y: f32) -> f32 {
+    let (cw, narrow) = (cq(v), narrowest(cq(v)));
+    let (left, right) = pen.pane;
+    let g = &card.total;
+    let n = counted(g, v.fx);
+    let top = y + 14.0;
+    let b = recent::banner(g.pr, narrow);
+    pen.fill(left, top, right - left, 49.0, 6.0, hex(b.color));
+    let line = top + 34.0;
+    let white = |size, weight| (size, weight, WHITE);
+    let nw = pen.width(&b.name, white(if narrow { 20.0 } else { 22.0 }, 700));
+    pen.text(&b.name, left + 14.0, line, Align::Left, white(if narrow { 20.0 } else { 22.0 }, 700));
+    let lead = b.gap.map_or(b.lead.clone(), |_| format!("{}{}", b.lead, n[0].round()));
+    pen.text(&lead, left + 14.0 + nw + 8.0, line, Align::Left, white(15.0, 500));
+    let pr = if g.pr.is_some() { recent::sp(Some(f64::from(n[1]))) } else { b.pr.clone() };
+    let pw = pen.width(&pr, white(26.0, 700));
+    pen.text(&pr, right - 14.0, line, Align::Right, white(26.0, 700));
+    pen.text("PR: ", right - 14.0 - pw, line, Align::Right, white(16.0, 600));
+    pen.tip(Rect::new(left, top, right - left, 49.0), "pr");
+
+    let tiles = recent::tiles(g);
+    let shown = [n[2].round().to_string(), recent::p2(Some(f64::from(n[3]))), recent::sp(Some(f64::from(n[4]))), recent::f2(Some(f64::from(n[5]))), recent::sp(Some(f64::from(n[6])))];
+    let top = top + 49.0 + 8.0;
+    let gap = if narrow { 6.0 } else { 8.0 };
+    let (pad, size, numline, h) = match cw {
+        _ if narrow => (5.0, 19.0, 24.0, 55.5),
+        w if wide(w) => (6.0, 28.0, 33.0, 66.5),
+        _ => (6.0, 24.0, 29.0, 62.5),
+    };
+    let tw = (right - left - 4.0 * gap) / 5.0;
+    for (i, (label, _, color)) in tiles.iter().enumerate() {
+        let x = left + (tw + gap) * i as f32;
+        pen.fill(x, top, tw, h, 8.0, WHITE);
+        pen.text(label, x + tw / 2.0, top + pad + base(22.5, 15.0), Align::Center, (15.0, 500, MUTE));
+        pen.tip(Rect::new(x, top + pad, tw, 22.5), "tiles");
+        pen.text(&shown[i], x + tw / 2.0, top + pad + 22.5 + base(numline, size), Align::Center, (size, 700, color.map_or(INK, hex)));
+    }
+    let top = top + h + 8.0;
+    let span = recent::span(&card.from, &card.to, one_day) + if a.syncing { recent::STILL_READING } else { "" };
+    pen.text(&span, (left + right) / 2.0, top + base(22.5, 15.0), Align::Center, (15.0, 500, MUTE));
+    top + 22.5
+}
+
+/// The chart: each day's win rate for the 7-day total, a column of two tiles a battle for a day.
+fn chart(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y: f32) -> f32 {
+    let place = recent::place(day);
+    let Some(day) = day else {
+        let top = heading(pen, y, "每日胜率", "daily", &[(place, false)], None, 0.0);
+        return daily(pen, a, v, top);
+    };
+    let title = recent::hand_title(day == today(a));
+    if card.wo_n == 0 {
+        let top = heading(pen, y, title, "hand", &[(place, false)], None, 0.0);
+        let (left, right) = pen.pane;
+        let lines = wrap(recent::NO_WO_DAY, right - left - 32.0, &|t| pen.width(t, (15.0, 400, SAY))).len() as f32;
+        pen.fill(left, top, right - left, 20.0 + 24.0 * lines, 8.0, WHITE);
+        sentences(pen, &[(recent::NO_WO_DAY.into(), false)], left + 16.0, top + 10.0 + base(24.0, 15.0), right - left - 32.0);
+        return top + 20.0 + 24.0 * lines;
+    }
+    let top = heading(pen, y, title, "hand", &recent::wo_avg_line(&place, card.wo_avg), None, 0.0);
+    hand(pen, a, card, v, top)
+}
+
+/// Swatches and words over a chart; returns the chart's top.
+fn legend(pen: &mut Pen, x: f32, room: f32, top: f32, items: &[(Option<(Color, bool)>, &str)]) -> f32 {
+    let ink = (15.0, 400, MUTE);
+    let line = top + base(19.0, 15.0);
+    pen.item(Kind::PushClip { rect: Rect::new(x, top, room, 19.0), radius: 0.0 });
+    let mut at = x;
+    for (swatch, text) in items {
+        if let Some((color, round)) = swatch {
+            pen.fill(at, top + 6.0, 10.0, 10.0, if *round { 5.0 } else { 2.0 }, *color);
+            at += 15.0;
+        }
+        pen.text(text, at, line, Align::Left, ink);
+        at += pen.width(text, ink) + 14.0;
+    }
+    pen.item(Kind::PopClip);
+    top + 19.0 + 4.0
+}
+
+/// Two rows of tiles, a column a battle, the oldest at the left: how the room leaned on top, the result under it.
+/// A day too long for one line goes on in a second pair of rows.
+fn hand(pen: &mut Pen, a: &Answer, card: &Card, v: &View, top: f32) -> f32 {
+    let (left, right) = pen.pane;
+    let card_at = pen.card(top);
+    let (ox, wd) = (left + 16.0, right - left - 32.0);
+    let hue = |tail: bool| hex(if tail { recent::TAIL_WIND } else { recent::HEAD_WIND });
+    let mut items = vec![(Some((hue(true), false)), recent::HAND_LEGEND[0]), (Some((hue(false), false)), recent::HAND_LEGEND[1]), (None, recent::HAND_LEGEND[2])];
+    if (card.wo_n as usize) < card.rows.len() {
+        items.push((None, recent::HAND_LEGEND[3]));
+    }
+    let oy = legend(pen, ox, wd, top + 10.0, &items);
+    let quiet = (15.0, 500, MUTE);
+    // the row names' column, a tile's height, the gap between tiles
+    let (l, th, gap) = (36.0, 26.0, 2.0);
+    let (per, slot) = recent::tile_lines(card.rows.len(), f64::from(wd - l));
+    // a narrow slot takes smaller figures; the two-character word under a column leaves 3 between it and its neighbour's
+    let (slot, size, small) = (slot as f32, if slot >= 32.0 { 15.0 } else { 13.0 }, ((slot as f32 - 3.0) / 2.0).floor().clamp(11.0, 13.0));
+    let word_h = if card.rows.iter().any(|r| recent::upset(r).is_some()) { 16.0 } else { 0.0 };
+    let (plain, n) = (recent::Tone::Neutral.colors(), card.rows.len() as f32);
+    let lines = card.rows.len().div_ceil(per);
+    let mut y = oy + 4.0;
+    for (k, line) in card.rows.chunks(per).enumerate() {
+        let low = y + th + gap;
+        mid(pen, recent::HAND_ROWS[0], ox, y + th / 2.0, Align::Left, quiet);
+        mid(pen, recent::HAND_ROWS[1], ox, low + th / 2.0, Align::Left, quiet);
+        for (i, row) in line.iter().enumerate() {
+            let (x, w, id) = (ox + l + slot * i as f32, slot - gap, Id::of(&row.id));
+            let first = pen.items.len();
+            let wind = recent::wind(row.wo);
+            let ground = wind.map_or(hex(plain.0), |(tail, far)| Color { a: recent::WIND_TINT[far - 1], ..hue(tail) });
+            pen.fill(x, y, w, th, 3.0, ground);
+            mid(pen, &recent::wind_text(row.wo), x + w / 2.0, y + th / 2.0, Align::Center, (size, 600, if wind.is_some() { INK } else { hex(plain.1) }));
+            let result = hex(recent::result_color(row));
+            pen.fill(x, low, w, th, 3.0, result);
+            mid(pen, recent::result(row), x + w / 2.0, low + th / 2.0, Align::Center, (size, 600, WHITE));
+            if let Some(word) = recent::upset(row) {
+                mid(pen, word, x + w / 2.0, low + th + word_h / 2.0 + 1.0, Align::Center, (small, 600, result));
+            }
+            let column = Rect::new(x, y, w, 2.0 * th + gap);
+            if v.stats.pick == Some(id) {
+                pen.item(Kind::Border { rect: Rect::new(x - 1.0, y - 1.0, w + 2.0, column.h + 2.0), radius: 4.0, color: INK, width: 2.0 });
+            } else if v.hover == Some(Hit::Pick(id)) {
+                pen.fill(column.x, column.y, column.w, column.h, 3.0, Color { a: 0.14, ..INK });
+            }
+            // the columns come in one after the other, the oldest first
+            let g = ease("power3.out", v.fx.grow - (0.06 + 0.2 * (k * per + i) as f32 / n), 0.3);
+            shade(&mut pen.items[first..], g, 0.0, 4.0 * (1.0 - g));
+            let area = Rect::new(x, y, slot, column.h + word_h);
+            pen.hit(area, Hit::Pick(id));
+            let ship = recent::ship_name(&row.ship, &a.ships, pen.zh);
+            pen.say(area, "bar", Words::Text(recent::bar_tip(row, &ship)), true, NAV - 17.0);
+        }
+        // the time axis: this line's two ends; the right one keeps clear of the left one under a short line
+        let (from, to) = recent::hand_ends(line, k == 0, k + 1 == lines);
+        let at = low + th + word_h + base(22.0, 15.0);
+        pen.text(&from, ox + l, at, Align::Left, quiet);
+        let end = (ox + l + slot * line.len() as f32 - gap).max(ox + l + pen.width(&from, quiet) + 16.0 + pen.width(&to, quiet));
+        pen.text(&to, end, at, Align::Right, quiet);
+        y = low + th + word_h + 22.0 + if k + 1 < lines { 8.0 } else { 0.0 };
+    }
+    let say_top = y + 6.0;
+    let lines = sentences(pen, &recent::say(card), ox, say_top + base(24.0, 15.0), wd);
+    let mut bottom = say_top + 24.0 * lines as f32 + 10.0;
+    // the battle picked from the chart, as a row under it
+    if let Some(row) = v.stats.pick.and_then(|p| card.rows.iter().find(|r| Id::of(&r.id) == p)) {
+        let y = say_top + 24.0 * lines as f32 + 8.0;
+        let first = pen.items.len();
+        let cols = recent::picked_cols(f64::from(cq(v)));
+        battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, true, false, false);
+        let k = ease("power2.out", v.fx.pick, 0.2);
+        shade(&mut pen.items[first..], k, 0.0, 6.0 * (1.0 - k));
+        bottom = y + 36.0;
+    }
+    pen.grow(card_at, bottom - top);
+    bottom
+}
+
+/// Each day's win rate, and the average WG偏心率 of the day dashed beside it.
+fn daily(pen: &mut Pen, a: &Answer, v: &View, top: f32) -> f32 {
+    let (left, right) = pen.pane;
+    let card_at = pen.card(top);
+    let (ox, wd) = (left + 16.0, right - left - 32.0);
+    let dark = hex(0x3d4650);
+    // the legend: a line and a dashed line, each before its words
+    let oy = top + 10.0 + 19.0 + 4.0;
+    pen.item(Kind::PushClip { rect: Rect::new(ox, top + 10.0, wd, 19.0), radius: 0.0 });
+    let ink = (15.0, 400, MUTE);
+    let line = top + 10.0 + base(19.0, 15.0);
+    pen.fill(ox, top + 18.0, 18.0, 3.0, 0.0, dark);
+    pen.text(recent::DAILY_LEGEND[0], ox + 23.0, line, Align::Left, ink);
+    let x2 = ox + 23.0 + pen.width(recent::DAILY_LEGEND[0], ink) + 14.0;
+    pen.item(Kind::Line { points: vec![(x2, top + 20.0), (x2 + 18.0, top + 20.0)], width: 2.0, color: DEAD, dash: Some((6.0, 6.0)) });
+    pen.text(recent::DAILY_LEGEND[1], x2 + 23.0, line, Align::Left, ink);
+    pen.item(Kind::PopClip);
+
+    let days: Vec<(&String, &Card)> = a.summary.days.iter().collect();
+    let n = days.len();
+    let hh = recent::daily_height(n) as f32;
+    let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
+    let ins = if n > 1 { (56.0f32).min((wd - l - r) / (2.0 * n as f32)) } else { 0.0 };
+    let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+    let (lo, hi) = recent::daily_axis(&days.iter().map(|(_, c)| (c.total.win, c.wo_avg)).collect::<Vec<_>>());
+    let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
+    let quiet = (15.0, 500, MUTE);
+    for p in [lo, 0.5, hi] {
+        let dash = (p == 0.5).then_some((4.0, 4.0));
+        pen.item(Kind::Line { points: vec![(ox + l, y(p)), (ox + wd - r, y(p))], width: 1.0, color: if p == 0.5 { DEAD } else { LINE }, dash });
+        pen.text(&format!("{}%", (p * 100.0).round()), ox + l - 8.0, y(p) + 5.0, Align::Right, quiet);
+    }
+    // the lines come in from the left
+    let reveal = ease("power2.out", v.fx.grow - 0.06, 0.4);
+    pen.item(Kind::PushClip { rect: Rect::new(ox, oy, wd * reveal, hh), radius: 0.0 });
+    let wo: Vec<(f32, f32)> = days.iter().enumerate().filter_map(|(i, (_, c))| c.wo_avg.map(|w| (x(i), y(w)))).collect();
+    match wo.len() {
+        0 => {}
+        1 => pen.item(Kind::Line { points: vec![(wo[0].0 - 18.0, wo[0].1), (wo[0].0 + 18.0, wo[0].1)], width: 2.0, color: DEAD, dash: Some((5.0, 4.0)) }),
+        _ => pen.item(Kind::Line { points: wo, width: 2.0, color: DEAD, dash: Some((5.0, 4.0)) }),
+    }
+    if n > 1 {
+        pen.item(Kind::Line { points: days.iter().enumerate().map(|(i, (_, c))| (x(i), y(c.total.win / 100.0))).collect(), width: 2.5, color: dark, dash: None });
+    }
+    pen.item(Kind::PopClip);
+    let dots = pen.items.len();
+    for (i, (key, c)) in days.iter().enumerate() {
+        // the higher of a day's two dots has its number above, the lower below: they never sit on each other
+        // (the prototype always put the dashed one's below, which real data overlapped)
+        let wo_up = c.wo_avg.is_some_and(|w| w > c.total.win / 100.0);
+        if let Some(w) = c.wo_avg {
+            let (cx, cy) = (x(i), y(w));
+            pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
+            pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
+            pen.text(&lean(Some(w)), cx, cy + if wo_up { -11.0 } else { 21.0 }, Align::Center, quiet);
+            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_wo_tip(key, c)), false, 0.0);
+        }
+        let (cx, cy) = (x(i), y(c.total.win / 100.0));
+        let color = if c.total.win >= 50.0 { recent::WIN_GREEN } else { recent::LOSS_RED };
+        pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
+        pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
+        pen.text(&recent::p2(Some(c.total.win)), cx, cy + if wo_up { 23.0 } else { -12.0 }, Align::Center, (15.0, 600, INK));
+        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
+        pen.hit(hit, Hit::Day(Some(Day::of(key))));
+        pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
+    }
+    shade(&mut pen.items[dots..], ease("power1.out", v.fx.grow - 0.3, 0.2), 0.0, 0.0);
+    for (i, (key, c)) in days.iter().enumerate() {
+        pen.text(key.get(5..).unwrap_or(key), x(i), oy + hh - 22.0, Align::Center, quiet);
+        pen.text(&format!("{} 场", c.total.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
+    }
+    let mut bottom = oy + hh + 10.0;
+    let missing: Vec<&str> = days.iter().filter(|(_, c)| c.wo_avg.is_none()).map(|(k, _)| k.as_str()).collect();
+    if let Some(text) = recent::no_wo_days(&missing) {
+        let lines = sentences(pen, &[(text, false)], ox, oy + hh + 8.0 + base(24.0, 15.0), wd);
+        bottom = oy + hh + 8.0 + 24.0 * lines as f32 + 10.0;
+    }
+    pen.grow(card_at, bottom - top);
+    bottom
+}
+
+/// A table of fixed height under its heads at `top`: `content` is what it holds, `draw` puts that at its top `y`
+/// (already scrolled). Folded, it scrolls on its own and shows half of the next row; `open` it is as tall as all of
+/// it with a 收起 row at the end. Returns its bottom.
+#[allow(clippy::too_many_arguments)]
+fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, v: &View, draw: &mut dyn FnMut(&mut Pen, f32)) -> f32 {
+    let (left, right) = pen.pane;
+    let i = if which == Table::Rows { 0 } else { 1 };
+    let long = recent::long(which, rows, low(v));
+    let open = v.stats.open[i] && long;
+    let full = content + if open { 34.0 } else { 0.0 };
+    let target = if long && !open { recent::folded(which, low(v)) as f32 } else { full };
+    let (since, from) = v.fx.fold[i];
+    let h = from + (target - from) * ease("power2.inOut", since, 0.3);
+    let h = if since >= 0.3 { target } else { h };
+    let area = Rect::new(left, top, right - left, h);
+    pen.heights[i] = h;
+    let mut at = if which == Table::Rows { v.stats.rows } else { v.stats.ships };
+    let bar = if long && !open { Bar::new(area, content, &mut at) } else { None };
+    let whole = pen.clip;
+    pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+    pen.clip = within(area, whole);
+    draw(pen, top - at.offset());
+    if open {
+        let y = top + content;
+        let row = Rect::new(left, y, right - left - BAR, 34.0);
+        if v.hover == Some(Hit::Fold(which)) {
+            pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
+        }
+        pen.hairline(row.x, row.y, row.w);
+        mid(pen, "收起 ▴", row.x + row.w / 2.0, y + 17.0, Align::Center, (15.0, 600, INK));
+        pen.hit(row, Hit::Fold(which));
+    }
+    pen.item(Kind::PopClip);
+    pen.clip = whole;
+    if let Some(bar) = bar {
+        pen.bar(&bar, &at, if which == Table::Rows { Hit::RowsBar } else { Hit::ShipsBar }, THUMB);
+        if which == Table::Rows {
+            pen.rows = Some(bar);
+        } else {
+            pen.ships = Some(bar);
+        }
+    }
+    top + h
+}
+
+/// 每局: the day's battles, newest first, as tall as six and a half of them until unfolded.
+fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y: f32) -> f32 {
+    let w = cq(v);
+    let narrow = narrowest(w);
+    let rows = recent::newest_first(&card.rows);
+    let long = recent::long(Table::Rows, rows.len(), low(v));
+    let note = recent::place(day) + if narrow { "" } else { " · 点行看详情" };
+    let link = long.then(|| (recent::more(Table::Rows, rows.len(), v.stats.open[0]), Hit::Fold(Table::Rows)));
+    let top = heading(pen, y, "每局", "rows", &[(note, false)], link, 0.0);
+    let card_at = pen.card(top);
+    let cols = recent::battle_cols(f64::from(w), card.wo_n > 0);
+    battle_heads(pen, &cols, Rows::Day, top, v);
+    let midnight = recent::midnight(&rows);
+    let content = 36.0 * rows.len() as f32 + if midnight.is_some() { 24.0 } else { 0.0 };
+    let (left, right) = pen.pane;
+    let bottom = region(pen, Table::Rows, top + 32.0, rows.len(), content, v, &mut |pen, mut y| {
+        for (i, b) in rows.iter().enumerate() {
+            if midnight == Some(i) {
+                divider(pen, left, right - BAR, y, recent::MIDNIGHT);
+                y += 24.0;
+            }
+            battle_row(pen, a, b, &cols, Rect::new(left, y, right - left - BAR, 36.0), 12.0, Rows::Day, v, false, false, false);
+            y += 36.0;
+        }
+    });
+    pen.grow(card_at, bottom - top);
+    bottom
+}
+
+/// 总体数据: solo and divisions, with the colour scale at the title's right.
+fn division(pen: &mut Pen, card: &Card, day: Option<&str>, v: &View, y: f32) -> f32 {
+    let w = cq(v);
+    let narrow = narrowest(w);
+    // 弱 ▪▪▪▪▪▪▪▪ 强, from the right
+    let quiet = (15.0, 500, MUTE);
+    let [weak, strong] = recent::SCALE_ENDS;
+    let scale_w = pen.width(weak, quiet) + pen.width(strong, quiet) + 8.0 * 12.0 + 9.0 * 3.0;
+    let top = heading(pen, y, "总体数据", "all", &[(recent::place(day), false)], None, scale_w + 10.0);
+    let line = top - 6.0 - 26.5 + base(25.5, 17.0);
+    let mut x = pen.pane.1 - 2.0 - scale_w;
+    let start = x;
+    pen.text(weak, x, line, Align::Left, quiet);
+    x += pen.width(weak, quiet) + 3.0;
+    for c in recent::LEVEL_COLORS {
+        pen.fill(x, line - 11.25 - 0.5, 12.0, 12.0, 2.0, hex(c));
+        x += 15.0;
+    }
+    pen.text(strong, x, line, Align::Left, quiet);
+    pen.say(Rect::new(start, top - 32.5, scale_w, 25.5), "scale", Words::Table(recent::scale_tip(), true), true, NAV - 17.0);
+
+    let (left, right) = pen.pane;
+    let cols: [f32; 7] = match w {
+        _ if narrow => [40.0, 26.0, 0.0, 62.0, 60.0, 40.0, 46.0],
+        w if wide(w) => [110.0, 44.0, 0.0, 84.0, 84.0, 60.0, 64.0],
+        _ => [90.0, 34.0, 0.0, 68.0, 70.0, 44.0, 50.0],
+    };
+    let spans = grid(left + 12.0, right - 12.0, &cols, 0.0);
+    let groups: Vec<(&String, &Group)> = card.div.iter().collect();
+    let height = 32.0 + 34.0 * groups.len() as f32;
+    pen.fill(left, top, right - left, height, 8.0, WHITE);
+    for (i, text) in ["类型", "场", "评分(PR)", "胜率", "伤害", "击杀", "经验"].iter().enumerate() {
+        let (x, align) = head_at(&spans, i);
+        mid(pen, text, x, top + 16.0, align, quiet);
+    }
+    let size = if narrow { 15.0 } else { 16.0 };
+    for (i, (k, g)) in groups.iter().enumerate() {
+        let y = top + 32.0 + 34.0 * i as f32;
+        pen.hairline(left, y, right - left);
+        let c = y + 17.0 + pen.hair / 2.0;
+        let name = recent::div_name(k);
+        mid(pen, name, spans[0].0, c, Align::Left, (size, 600, INK));
+        figures(pen, g, &spans, 6, size, c, narrow);
+        pen.say(Rect::new(left, y, right - left, 34.0), "group", Words::Table(recent::group_tip(name, g), false), true, NAV - 17.0);
+    }
+    top + height
+}
+
+/// 单船数据: every ship, played well and played a lot first; a click on a head sorts by it.
+fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y: f32) -> f32 {
+    let w = cq(v);
+    let narrow = narrowest(w);
+    let n = card.ships.len();
+    let sort = v.stats.sort;
+    let long = recent::long(Table::Ships, n, low(v));
+    let mut note = vec![(recent::ships_note(&recent::place(day), sort, narrow), false)];
+    let link = long.then(|| (recent::more(Table::Ships, n, v.stats.open[1]), Hit::Fold(Table::Ships)));
+    let top = if sort.is_some() {
+        // 恢复默认 follows the note as a link of its own
+        note.push((String::new(), false));
+        let top = heading(pen, y, "单船数据", "ships", &note, link, 0.0);
+        let line = top - 6.0 - 26.5 + base(25.5, 17.0);
+        let x = pen.pane.0 + 2.0 + pen.width("单船数据", (17.0, 600, INK)) + 10.0 + pen.width(&note[0].0, (15.0, 500, MUTE)) + 8.0;
+        let ink = (15.0, 600, INK);
+        pen.text(recent::RESET, x, line, Align::Left, ink);
+        pen.hit(Rect::new(x, top - 32.5, pen.width(recent::RESET, ink), 25.5), Hit::Sort(None));
+        top
+    } else {
+        heading(pen, y, "单船数据", "ships", &note, link, 0.0)
+    };
+    let (left, right) = pen.pane;
+    let k = recent::ship_cols(f64::from(w));
+    let (cols, gap): (&[f32], f32) = match w {
+        _ if narrow => (&[0.0, 22.0, 62.0, 58.0, 54.0], 5.0),
+        w if w >= 800.0 => (&[0.0, 34.0, 132.0, 72.0, 72.0, 46.0, 56.0, 72.0, 66.0], 6.0),
+        w if w >= 720.0 => (&[0.0, 30.0, 128.0, 68.0, 68.0, 42.0, 52.0, 68.0], 6.0),
+        w if wide(w) => (&[0.0, 26.0, 124.0, 64.0, 64.0, 40.0, 50.0], 6.0),
+        _ => (&[0.0, 24.0, 124.0, 56.0, 54.0, 32.0], 6.0),
+    };
+    let spans = grid(left + 12.0, right - 12.0 - BAR, &cols[..k], gap);
+    let card_at = pen.card(top);
+    let quiet = (15.0, 500, MUTE);
+    for (i, &(by, text, _, tip)) in recent::SHIP_HEADS[..k].iter().enumerate() {
+        let (x0, x1) = spans[i];
+        let on = by.is_some() && by == sort.map(|s| s.0);
+        let ink = if on { (15.0, 600, INK) } else { quiet };
+        let label = if on && !narrow { format!("{text}{}", recent::sort_arrow(sort.is_some_and(|s| s.1))) } else { text.to_string() };
+        let (x, align) = head_at(&spans, i);
+        mid(pen, &label, x, top + 16.0, align, if v.hover == Some(Hit::Sort(by)) { (ink.0, ink.1, INK) } else { ink });
+        if on {
+            pen.fill(x0, top + 30.0, x1 - x0, 2.0, 0.0, INK);
+        }
+        let cell = Rect::new(x0, top, x1 - x0, 32.0);
+        pen.hit(cell, Hit::Sort(by));
+        pen.say(cell, "head", Words::Text(tip.into()), false, 0.0);
+    }
+    let (list, few_at) = recent::sort_ships(&card.ships, sort);
+    let content = 34.0 * n as f32 + if few_at.is_some() { 24.0 } else { 0.0 };
+    let size = if wide(w) { 16.0 } else { 15.0 };
+    let bottom = region(pen, Table::Ships, top + 32.0, n, content, v, &mut |pen, mut y| {
+        for (i, s) in list.iter().enumerate() {
+            if few_at == Some(i) {
+                divider(pen, left, right - BAR, y, recent::FEW_DIVIDER);
+                y += 24.0;
+            }
+            let few = few_at.is_some_and(|f| i >= f);
+            let row = Rect::new(left, y, right - left - BAR, 34.0);
+            pen.hairline(row.x, row.y, row.w);
+            let c = y + 17.0 + pen.hair / 2.0;
+            let info = a.ships.get(&s.ship);
+            let tier = info.map_or("", |i| recent::tier(i.tier));
+            let name = recent::ship_name(&s.ship, &a.ships, pen.zh);
+            let mut x = spans[0].0;
+            if !narrow {
+                mid(pen, tier, x, c, Align::Left, quiet);
+                x += pen.width(tier, quiet).max(24.0) + 4.0;
+            }
+            mid_ell(pen, &name, x, c, spans[0].1 - x, (size, 600, if few { MUTE } else { INK }));
+            figures(pen, &s.g, &spans, k - 1, size, c, narrow);
+            let title = recent::ship_title(info.map_or(0, |i| i.tier), &name);
+            pen.say(row, "group", Words::Table(recent::group_tip(&title, &s.g), false), true, NAV - 17.0);
+            y += 34.0;
+        }
+    });
+    pen.grow(card_at, bottom - top);
+    bottom
+}
+
+/// Where a head of 总体数据 and 单船数据 goes: the first at the left, 评分 centred, the figures at the right.
+fn head_at(spans: &[(f32, f32)], i: usize) -> (f32, Align) {
+    match i {
+        0 => (spans[0].0, Align::Left),
+        2 => ((spans[2].0 + spans[2].1) / 2.0, Align::Center),
+        _ => (spans[i].1, Align::Right),
+    }
+}
+
+/// The first `n` figures of a row of 总体数据 or 单船数据 in the columns after the name, centred on `c`.
+fn figures(pen: &mut Pen, g: &Group, spans: &[(f32, f32)], n: usize, size: f32, c: f32, narrow: bool) {
+    for (j, (text, color)) in recent::cells(g, !narrow).iter().take(n).enumerate() {
+        let ink = (if j == 1 { 15.0 } else { size }, 600, color.map_or(INK, hex));
+        let (x, align) = head_at(spans, j + 1);
+        mid(pen, text, x, c, align, ink);
+    }
+}

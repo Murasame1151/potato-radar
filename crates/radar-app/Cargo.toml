@@ -1,0 +1,21 @@
+[package]
+name = "radar-app"
+version = "0.1.2"
+edition = "2024"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+radar-cli = { path = "../radar-cli" }
+radar-core = { path = "../radar-core" }
+serde.workspace = true
+serde_json.workspace = true
+# the save and open dialogs (app/dialog.rs): the version the kit builds, so only the dialog's own bindings are new
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+# the self-update (update.rs); all three are in the exe already, for radar-core's requests and their TLS
+reqwest.workspace = true
+tokio.workspace = true
+ring = "0.17"
+# the user's own Win32 + Direct2D toolkit
+kit = { git = "https://github.com/Simohara/windows-widget-kit", rev = "f70185ac9092de8e9f788979c836d7e19e9045c6" }

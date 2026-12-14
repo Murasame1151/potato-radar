@@ -1,0 +1,23 @@
+[package]
+name = "radar-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+futures = "0.3"
+winreg = "0.55"
+# a finished replay is the live packet stream under Blowfish and zlib (live/replay.rs)
+blowfish = "0.9"
+flate2 = "1"
+radar-model-sys = { path = "../radar-model-sys", features = ["host", "serde"] }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# fetch.rs: the waits of a lookup on a paused clock
+tokio = { workspace = true, features = ["test-util"] }

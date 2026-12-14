@@ -1,0 +1,904 @@
+//! The window's state: what the server has said, and what the user has done to the page. Drawing is in view.rs.
+mod client;
+mod dialog;
+#[cfg(test)]
+mod tests;
+use crate::battle::{Battle, Model, Past, Playback};
+use crate::recent::{self, Table};
+use crate::update::{self, Release};
+use crate::view::{self, Bar, Day, Fx, GameRow, Got, Hit, Id, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
+use radar_core::game::{Found, Source};
+use kit::scene::{Rect, Scene, TextMeasure};
+use kit::scroll::Scroll;
+use kit::window::{App, Op, Pointer, Start, Waker};
+use client::*;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+pub const SIZE: (f32, f32) = (840.0, 440.0);
+pub const MIN: (f32, f32) = (720.0, 400.0);
+
+/// Seconds the pointer has to rest on something before its tip shows.
+const REST: f64 = 0.5;
+/// How long the old page takes to leave, and the old day to fade.
+const LEAVE: f64 = 0.16;
+const FADE: f64 = 0.1;
+
+/// Kept across restarts in `ui.json` beside the player cache.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Saved {
+    prefs: Prefs,
+    /// The install chosen in 设置; None: the one played last.
+    game: Option<PathBuf>,
+    mini: bool,
+    /// The mini panel lets the mouse through.
+    locked: bool,
+    /// Of the full window.
+    width: f32,
+}
+impl Default for Saved {
+    fn default() -> Self {
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0 }
+    }
+}
+
+/// A scroll bar held by the mouse: which, and how far below the thumb's top.
+#[derive(Clone, Copy)]
+struct Held {
+    bar: Hit,
+    below: f32,
+}
+
+/// Where each motion of the page started (`kit::motion`'s clock: seconds), and what it started from.
+#[derive(Default)]
+struct Marks {
+    out: Option<f64>,
+    enter: Option<f64>,
+    grow: Option<f64>,
+    marker: Option<f64>,
+    fold: [Option<f64>; 2],
+    pick: Option<f64>,
+    leave: Option<f64>,
+    arrive: Option<f64>,
+    side: Option<f64>,
+    flash: Option<f64>,
+    tip: Option<f64>,
+}
+
+/// The id `opened` has while a replayed battle is on show: no battle of the history has it.
+const REPLAY: &str = "replay";
+
+/// A change of page that waits for the old one to leave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Go {
+    Tab(Tab),
+    Open(Id),
+    Back,
+}
+
+/// Where everything was scrolled to when a battle was opened, to be there again on the way back.
+#[derive(Clone, Copy)]
+struct Kept {
+    pane: Scroll,
+    list: Scroll,
+    rows: Scroll,
+    ships: Scroll,
+}
+
+pub struct Radar {
+    port: u16,
+    news: Receiver<News>,
+    /// For the threads that ask something once; None in the tests, which ask nothing.
+    post: Option<(Sender<News>, Waker)>,
+    /// The follow thread asks for /recent while this is set.
+    want_recent: Arc<AtomicBool>,
+    measure: Box<dyn TextMeasure>,
+    live: Model,
+    history: Option<Vec<Past>>,
+    recent: Option<Got>,
+    /// The past battle on show, by its id.
+    opened: Option<(String, Model)>,
+    /// 录像回放: the replayed battle, on show as `opened` with id `REPLAY` at its second; what its row in 设置 says,
+    /// whether one is being prepared (its dialog included), and whether its curve is being dragged.
+    playback: Option<Playback>,
+    replay: String,
+    replaying: Arc<AtomicBool>,
+    scrubbing: bool,
+    /// The newer release found, and the lines to fetch it from.
+    release: Option<(Vec<usize>, Release)>,
+    /// Its window is still owed: it opens once no battle is on.
+    owed: bool,
+    view: View,
+    saved: Saved,
+    /// The window started the server itself, and restarts it on another install.
+    own: bool,
+    /// The installs found, the one played last first, and their rows in 设置.
+    games: Vec<Found>,
+    game_rows: Vec<GameRow>,
+    /// What 导出数据 and 导入数据 say on their right, and whether one of them is at work (its dialog included).
+    backup: [String; 2],
+    backing: Arc<AtomicBool>,
+    marks: Marks,
+    pending: Option<Go>,
+    kept: Option<Kept>,
+    now: f64,
+    pointer: Option<(f32, f32)>,
+    pressed: Option<Hit>,
+    held: Option<Held>,
+    /// What the pointer is on that has a tip, and since when. Infinite after a press: no more tips of this kind until the
+    /// pointer has been elsewhere.
+    rest: Option<((Rect, &'static str), f64)>,
+    ops: Vec<Op>,
+    /// The height last asked for: the window is as tall as what is on show, until the user sizes it.
+    asked: f32,
+    // what the last scene came out as
+    hits: RefCell<Vec<(Rect, Hit)>>,
+    tips: RefCell<Vec<(Rect, &'static str)>>,
+    bars: Cell<[Option<Bar>; 4]>,
+    heights: Cell<[f32; 2]>,
+    wanted: Cell<f32>,
+    spinning: Cell<bool>,
+}
+
+impl Radar {
+    pub fn new(port: u16, own: bool, start: Start) -> Self {
+        let (sender, news) = channel();
+        let want = Arc::new(AtomicBool::new(false));
+        let (post, waker, wanted) = (sender.clone(), start.waker, want.clone());
+        std::thread::spawn(move || {
+            follow(port, &wanted, |n| {
+                let heard = post.send(n).is_ok();
+                waker.wake();
+                heard
+            })
+        });
+        let saved: Saved = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok()).unwrap_or_default();
+        let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
+        radar.want_recent = want;
+        radar.own = own;
+        radar.relist();
+        if own {
+            crate::serve(port, radar.chosen().map(|i| radar.games[i].path.as_path()), radar.view.prefs);
+        }
+        if radar.view.prefs.update {
+            radar.check();
+        }
+        radar
+    }
+
+    /// Looks for the installs again, and words their rows.
+    fn relist(&mut self) {
+        self.games = radar_core::game::found_games();
+        self.word_games();
+    }
+
+    fn word_games(&mut self) {
+        let (auto, now) = (self.chosen().is_none(), std::time::SystemTime::now());
+        self.game_rows = self.games.iter().enumerate().map(|(i, g)| GameRow { path: g.path.display().to_string(), note: game_note(g, now, auto && i == 0) }).collect();
+    }
+
+    /// Which of `games` the user chose, if it is still there.
+    fn chosen(&self) -> Option<usize> {
+        let want = self.saved.game.as_ref()?;
+        self.games.iter().position(|g| g.path.as_os_str().eq_ignore_ascii_case(want.as_os_str()))
+    }
+
+    /// The install the server follows.
+    fn in_use(&self) -> Option<usize> {
+        self.chosen().or((!self.games.is_empty()).then_some(0))
+    }
+
+    fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, saved: Saved) -> Self {
+        Self {
+            port,
+            news,
+            post,
+            want_recent: Arc::default(),
+            measure,
+            live: Model::default(),
+            history: None,
+            recent: None,
+            opened: None,
+            playback: None,
+            replay: String::new(),
+            replaying: Arc::default(),
+            scrubbing: false,
+            release: None,
+            owed: false,
+            view: View { prefs: saved.prefs, locked: saved.locked, size: SIZE, scale: 1.0, ..Default::default() },
+            own: false,
+            games: Vec::new(),
+            game_rows: Vec::new(),
+            backup: Default::default(),
+            backing: Arc::default(),
+            marks: Marks::default(),
+            pending: None,
+            kept: None,
+            now: 0.0,
+            pointer: None,
+            pressed: None,
+            held: None,
+            rest: None,
+            ops: if saved.mini { vec![Op::Panel(MINI.0, MINI.1), Op::Through(saved.locked)] } else { vec![Op::Framed(saved.width.max(MIN.0), SIZE.1)] },
+            asked: SIZE.1,
+            hits: RefCell::default(),
+            tips: RefCell::default(),
+            bars: Cell::default(),
+            heights: Cell::default(),
+            wanted: Cell::new(SIZE.1),
+            spinning: Cell::new(false),
+            saved,
+        }
+    }
+
+    /// Asks the server for something once, on a thread of its own.
+    fn fetch(&self, what: impl FnOnce(u16) -> Option<News> + Send + 'static) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let port = self.port;
+        std::thread::spawn(move || {
+            if let Some(news) = what(port) {
+                let _ = post.send(news);
+                waker.wake();
+            }
+        });
+    }
+
+    /// Looks for a newer release, unless that or an update is under way.
+    fn check(&mut self) {
+        if matches!(self.view.update, Update::Checking | Update::Asking | Update::Loading(_)) || self.post.is_none() {
+            return;
+        }
+        self.view.update = Update::Checking;
+        self.fetch(|_| Some(News::Checked(update::check())));
+    }
+
+    /// 现在更新: the new exe is fetched, checked and put in this one's place on a thread of its own.
+    fn take(&mut self) {
+        let (Some((order, r)), Some((post, waker))) = (self.release.clone(), self.post.clone()) else { return };
+        self.view.update = Update::Loading(0);
+        std::thread::spawn(move || {
+            let tell = |news| {
+                let _ = post.send(news);
+                waker.wake();
+            };
+            // a frame for every hundredth of it, not for every packet
+            let (step, told) = (r.bytes() / 100, Cell::new(0));
+            let taken = update::take(&order, &r, &|got| {
+                if got < told.get() || got - told.get() >= step {
+                    told.set(got);
+                    tell(News::Loaded(got));
+                }
+            });
+            tell(News::Taken(taken));
+        });
+    }
+
+    /// The new exe is in place: this program makes way for it. Its server goes first, the new one needs the port.
+    fn restart(&mut self) {
+        crate::stop();
+        if update::restart().is_ok() {
+            return self.ops.push(Op::Quit);
+        }
+        if self.own {
+            crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
+        }
+        self.view.update = Update::Broken(update::STUCK);
+    }
+
+    /// A battle is being played: no window about an update comes up over it.
+    fn fighting(&self) -> bool {
+        self.live.battle.is_some() && !self.live.ended
+    }
+
+    fn save(&mut self) {
+        self.saved.prefs = self.view.prefs;
+        // a setting that cannot be written is only forgotten
+        if let (Ok(text), true) = (serde_json::to_string(&self.saved), self.post.is_some()) {
+            let _ = kit::platform::write_atomic(&radar_core::data::dir(), "ui", &text);
+        }
+    }
+
+    /// 导出数据 or 导入数据: the user picks the zip, the server writes it or takes it in, and the row says how it went.
+    /// One at a time, on a thread of its own from the dialog on (`dialog::pick`).
+    fn back_up(&mut self, import: bool) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        if self.backing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (port, owner, backing) = (self.port, dialog::owner(), self.backing.clone());
+        std::thread::spawn(move || {
+            let tell = |news: News| {
+                let _ = post.send(news);
+                waker.wake();
+            };
+            if let Some(zip) = dialog::pick(import, owner) {
+                tell(News::Backup(import, if import { "正在导入…" } else { "正在导出…" }.into(), false));
+                tell(backup(port, import, &zip));
+            }
+            backing.store(false, Ordering::Release);
+        });
+    }
+
+    /// 设置 as an imported backup left them on a machine that had none: in use at once, as if read at the start. The
+    /// window stays as it is (its width, the mini panel).
+    fn adopt_settings(&mut self) {
+        let Some(theirs) = kit::platform::read::<Saved>(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok()) else { return };
+        let (was, used) = (self.view.prefs, self.in_use());
+        (self.view.prefs, self.saved.prefs, self.saved.game) = (theirs.prefs, theirs.prefs, theirs.game);
+        self.word_games();
+        // the server runs one model and follows one install
+        if self.own && ((was.model, was.personal) != (theirs.prefs.model, theirs.prefs.personal) || self.in_use() != used) {
+            crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
+            self.live = Model::default();
+        }
+    }
+
+    /// The battle on show: the live one, or one opened from 战绩 or 历史.
+    fn model(&self) -> &Model {
+        self.opened.as_ref().map_or(&self.live, |o| &o.1)
+    }
+
+    fn go(&mut self, tab: Tab) {
+        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
+            (self.opened, self.playback) = (None, None);
+        }
+        if tab == Tab::Settings && self.post.is_some() {
+            self.relist(); // an install added or removed while the window was open
+        }
+        if matches!(tab, Tab::Stats | Tab::History) {
+            // what was read before stays on show until the new answers are here
+            self.fetch(|port| Some(News::History(get::<Vec<Past>>(port, "/history").unwrap_or_default().into_iter().map(Past::settled).collect())));
+            self.marks.grow = Some(self.now);
+        }
+        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
+            self.fetch(|port| Some(get_recent(port)));
+        }
+        self.want_recent.store(matches!(tab, Tab::Stats | Tab::History | Tab::Settings), Ordering::Relaxed);
+        let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
+        self.view = View { tab, open: None, pane: Scroll::default(), list: Scroll::default(), stats, ..self.view };
+    }
+
+    /// A change of page: the old one leaves first, then `go` happens.
+    fn leave(&mut self, go: Go, dir: f32) {
+        self.view.fx.dir = dir;
+        self.marks.leave = Some(self.now);
+        self.pending = Some(go);
+    }
+    fn arrive(&mut self, go: Go) {
+        let side = view::side_color(self.model());
+        match go {
+            Go::Tab(tab) => self.go(tab),
+            Go::Open(id) => self.open(id),
+            Go::Back => self.back(),
+        }
+        if view::side_color(self.model()) != side {
+            (self.view.fx.side_from, self.marks.side) = (side, Some(self.now));
+        }
+        self.marks.arrive = Some(self.now);
+    }
+
+    fn open(&mut self, id: Id) {
+        let Some(past) = self.history.as_ref().and_then(|h| h.iter().find(|p| p.id == id.as_str())) else { return };
+        let id = past.id.clone();
+        let mut m = Model::of_past(past);
+        m.brief = self.recent.as_ref().and_then(|g| g.answer.battles.get(&id)).cloned();
+        let from = self.view.tab;
+        self.kept = Some(Kept { pane: self.view.pane, list: self.view.list, rows: self.view.stats.rows, ships: self.view.stats.ships });
+        self.go(Tab::Focus);
+        self.want_recent.store(true, Ordering::Relaxed);
+        (self.view.from, self.view.stats.flash) = (from, Some(Id::of(&id)));
+        self.fetch_of(&id, "curve", News::Curve);
+        self.fetch_of(&id, "players", News::Did);
+        self.fetch_of(&id, "swings", |id, s| News::Swings(Some(id), s));
+        self.fetch_of(&id, "review", News::Review);
+        self.opened = Some((id, m));
+    }
+
+    /// 录像回放: the user picks a replay, the server finds or makes its log, and it opens at its first swing. One at a
+    /// time, on a thread of its own from the dialog on.
+    fn pick_replay(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        if self.replaying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (port, owner, replaying) = (self.port, dialog::owner(), self.replaying.clone());
+        let folder = self.in_use().map(|i| self.games[i].path.join("replays"));
+        std::thread::spawn(move || {
+            let tell = |news: News| {
+                let _ = post.send(news);
+                waker.wake();
+            };
+            if let Some(file) = dialog::pick_replay(owner, folder) {
+                tell(News::Replay(Err("正在准备，没记录过的要重跑几十秒…".into())));
+                tell(replay(port, &file));
+            }
+            replaying.store(false, Ordering::Release);
+        });
+    }
+
+    /// A replayed battle comes in: on show at once, with the way back to 设置.
+    fn show_replay(&mut self, p: Playback) {
+        self.kept = Some(Kept { pane: self.view.pane, list: self.view.list, rows: self.view.stats.rows, ships: self.view.stats.ships });
+        self.go(Tab::Focus);
+        self.view.from = Tab::Settings;
+        self.opened = Some((REPLAY.into(), p.model()));
+        self.playback = Some(p);
+    }
+
+    /// The replayed battle at second `sec`, to the second.
+    fn seek(&mut self, sec: f64) {
+        let Some(p) = self.playback.as_mut() else { return };
+        let at = sec.clamp(0.0, p.end).round();
+        if at != p.at {
+            p.at = at;
+            self.opened = Some((REPLAY.into(), p.model()));
+        }
+    }
+
+    /// The curve of the replay strip under the pointer at `x`: its hit area is 8 wider than the curve at each side.
+    fn scrub(&mut self, x: f32) {
+        let area = self.hits.borrow().iter().find(|h| h.1 == Hit::Scrub).map(|h| h.0);
+        if let (Some(r), Some(end)) = (area, self.playback.as_ref().map(|p| p.end)) {
+            self.seek(f64::from((x - r.x - 8.0) / (r.w - 16.0).max(1.0)) * end);
+        }
+    }
+
+    /// Asks for `/history/{id}/{what}` once; `news` says what it is when it comes.
+    fn fetch_of<T: DeserializeOwned + 'static>(&self, id: &str, what: &'static str, news: fn(String, T) -> News) {
+        let id = id.to_string();
+        self.fetch(move |port| get(port, &format!("/history/{id}/{what}")).map(|t| news(id, t)));
+    }
+
+    /// Asks for the review of the live battle if it is over and `news` says there is something new to tell it by.
+    fn review_live(&self, news: bool) {
+        if let Some(id) = self.live.battle.as_ref().filter(|_| news && self.live.ended).and_then(Battle::id) {
+            self.fetch_of(&id, "review", News::Review);
+        }
+    }
+
+    /// The battle opened, if it is still the one with this id: a slow answer must not land on the battle opened after it.
+    fn opened_as(&mut self, id: &str) -> Option<&mut Model> {
+        self.opened.as_mut().filter(|o| o.0 == id).map(|o| &mut o.1)
+    }
+
+    /// Back to where the battle was opened from, scrolled as it was; its row lights up.
+    fn back(&mut self) {
+        let flash = self.view.stats.flash;
+        self.go(self.view.from);
+        if let Some(k) = self.kept.take() {
+            (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = (k.pane, k.list, k.rows, k.ships);
+        }
+        self.view.stats.flash = flash;
+        self.marks.flash = Some(self.now);
+    }
+
+    /// The rows of the day list, top down: the total, then the days newest first.
+    fn day_index(&self, day: Option<Day>) -> f32 {
+        let days = self.recent.as_ref().map(|g| g.answer.summary.days.keys().rev().map(|k| Day::of(k)).collect::<Vec<_>>()).unwrap_or_default();
+        day.and_then(|d| days.iter().position(|k| *k == d)).map_or(0.0, |i| i as f32 + 1.0)
+    }
+
+    fn pick_day(&mut self, day: Option<Day>) {
+        if self.view.stats.day == day {
+            return;
+        }
+        self.view.fx.marker_from = self.day_index(self.view.stats.day);
+        self.view.stats.day = day;
+        self.view.stats.pick = None;
+        self.marks.marker = Some(self.now);
+        self.marks.out = Some(self.now);
+    }
+
+    fn mini(&mut self, on: bool) {
+        if on {
+            self.saved.width = self.view.size.0;
+            self.ops.push(Op::Panel(MINI.0, MINI.1));
+        } else {
+            self.ops.push(Op::Framed(self.saved.width.max(MIN.0), self.asked));
+        }
+        self.saved.mini = on;
+        (self.pointer, self.pressed, self.held) = (None, None, None);
+        self.save();
+    }
+
+    fn click(&mut self, hit: Hit) {
+        match hit {
+            Hit::Tab(tab @ (Tab::Stats | Tab::History)) if tab != self.view.tab || self.opened.is_some() => self.leave(Go::Tab(tab), if self.opened.is_some() { -1.0 } else { 1.0 }),
+            Hit::Tab(tab) => self.go(tab),
+            Hit::Player(enemy, row) => {
+                let this = Some((enemy, row));
+                self.view.open = if self.view.open == this { None } else { this };
+            }
+            Hit::Retry => self.fetch(|port| {
+                ask(port, "POST /refresh");
+                None
+            }),
+            Hit::Open(id) => {
+                if self.history.as_ref().is_some_and(|h| h.iter().any(|p| p.id == id.as_str())) {
+                    self.leave(Go::Open(id), 1.0);
+                }
+            }
+            Hit::Back => self.leave(Go::Back, -1.0),
+            Hit::Day(day) => self.pick_day(day),
+            Hit::DayLink(day) => {
+                let s = &mut self.view.stats;
+                (s.day, s.shown, s.pick) = (Some(day), Some(day), None);
+                self.leave(Go::Tab(Tab::Stats), 1.0);
+            }
+            Hit::Pick(id) => {
+                let s = &mut self.view.stats;
+                s.pick = if s.pick == Some(id) { None } else { Some(id) };
+                self.marks.pick = Some(self.now);
+            }
+            Hit::Fold(table) => {
+                let i = usize::from(table == Table::Ships);
+                self.view.fx.fold[i].1 = self.heights.get()[i];
+                self.view.stats.open[i] = !self.view.stats.open[i];
+                self.marks.fold[i] = Some(self.now);
+                if !self.view.stats.open[i] {
+                    let s = &mut self.view.stats;
+                    *if table == Table::Rows { &mut s.rows } else { &mut s.ships } = Scroll::default();
+                }
+            }
+            Hit::Sort(by) => self.view.stats.sort = recent::next_sort(self.view.stats.sort, by),
+            Hit::Reload => self.fetch(|port| Some(get_recent(port))),
+            Hit::Toggle(which) => {
+                let p = &mut self.view.prefs;
+                match which {
+                    Toggle::Zh => p.zh = !p.zh,
+                    Toggle::Karma => p.karma = !p.karma,
+                    Toggle::Yuyuko => p.yuyuko = !p.yuyuko,
+                    Toggle::Personal => p.personal = !p.personal,
+                    Toggle::Update => p.update = !p.update,
+                    Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
+                }
+                self.save();
+                // the server runs one model; the battle on show is followed again from its start by the new one
+                if matches!(which, Toggle::Full | Toggle::Personal) && self.own {
+                    crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
+                    self.live = Model::default();
+                }
+            }
+            Hit::Maps(which) => {
+                self.view.prefs.maps = which;
+                self.save();
+            }
+            // explorer hands a URL to the default browser, and opens no console as `cmd /c start` would
+            Hit::GitHub => drop(std::process::Command::new("explorer").arg("https://github.com/Simohara/potato-radar").spawn()),
+            // the newest exe over the first mirror, for whoever the program could not update
+            Hit::Manual => drop(std::process::Command::new("explorer").arg(update::manual()).spawn()),
+            Hit::Import => self.fetch(|port| {
+                ask(port, "POST /import");
+                Some(get_recent(port))
+            }),
+            Hit::Export => self.back_up(false),
+            Hit::ImportData => self.back_up(true),
+            Hit::Check if self.view.update == Update::Found => self.view.update = Update::Asking,
+            Hit::Check => self.check(),
+            Hit::UpdateNow => self.take(),
+            // asked again at the next start; until then 设置 still has it
+            Hit::UpdateLater => self.view.update = Update::Found,
+            Hit::Game(i) if i < self.games.len() && self.chosen() != Some(i) => {
+                let moved = self.in_use() != Some(i);
+                self.saved.game = Some(self.games[i].path.clone());
+                self.save();
+                if moved && self.own {
+                    crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
+                    self.live = Model::default();
+                }
+                self.word_games();
+            }
+            Hit::Game(_) => {}
+            Hit::Mini => self.mini(true),
+            Hit::Restore => self.mini(false),
+            Hit::Lock => {
+                self.saved.locked = !self.saved.locked;
+                self.view.locked = self.saved.locked;
+                self.ops.push(Op::Through(self.saved.locked));
+                self.save();
+            }
+            Hit::Replay => self.pick_replay(),
+            Hit::Node(i) => {
+                if let Some(to) = self.playback.as_ref().and_then(|p| p.swings.get(i)).map(|s| s.to) {
+                    self.seek(to);
+                }
+            }
+            Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar => {}
+        }
+    }
+
+    /// What a scroll bar moves.
+    fn scroll(&mut self, bar: Hit) -> Option<(&mut Scroll, Bar)> {
+        let [pane, list, rows, ships] = self.bars.get();
+        match bar {
+            Hit::PaneBar => Some((&mut self.view.pane, pane?)),
+            Hit::ListBar => Some((&mut self.view.list, list?)),
+            Hit::RowsBar => Some((&mut self.view.stats.rows, rows?)),
+            Hit::ShipsBar => Some((&mut self.view.stats.ships, ships?)),
+            _ => None,
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
+    }
+
+    /// What there has a tip.
+    fn told(&self, x: f32, y: f32) -> Option<(Rect, &'static str)> {
+        self.tips.borrow().iter().rev().find(|(r, _)| r.contains(x, y)).copied()
+    }
+
+    /// The motions as seconds since they started, for the view.
+    fn sample(&mut self, now: f64) {
+        let since = |m: Option<f64>| m.map_or(f32::INFINITY, |t| (now - t) as f32);
+        let m = &self.marks;
+        let fx = Fx {
+            out: since(m.out),
+            enter: since(m.enter),
+            grow: since(m.grow),
+            marker: since(m.marker),
+            fold: [(since(m.fold[0]), self.view.fx.fold[0].1), (since(m.fold[1]), self.view.fx.fold[1].1)],
+            pick: since(m.pick),
+            leave: since(m.leave),
+            arrive: since(m.arrive),
+            side: since(m.side),
+            flash: since(m.flash),
+            tip: since(m.tip),
+            ..self.view.fx
+        };
+        self.view.fx = fx;
+    }
+
+    /// The old day has faded: the new one comes in, its numbers counting from the old ones.
+    fn swap_day(&mut self, now: f64) {
+        let s = self.view.stats;
+        if s.shown == s.day || self.marks.out.is_some_and(|t| now - t < FADE) {
+            return;
+        }
+        if let Some(g) = &self.recent {
+            let card = |d: Option<Day>| d.and_then(|d| g.answer.summary.days.get(d.as_str())).or(g.answer.summary.periods.get("7d").and_then(Option::as_ref));
+            if let Some(old) = card(s.shown) {
+                self.view.fx.from = view::stats::numbers(&old.total);
+            }
+        }
+        self.view.stats.shown = s.day;
+        (self.marks.enter, self.marks.grow) = (Some(now), Some(now));
+    }
+
+    fn lists(&self) -> Lists<'_> {
+        let me = self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str());
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, games: &self.game_rows, game: self.in_use(), backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay }
+    }
+}
+
+/// Where an install was found and when it was last played; `auto` when the server follows it without being told to.
+fn game_note(g: &Found, now: std::time::SystemTime, auto: bool) -> String {
+    let source = match g.source {
+        Source::GameCenter => "WG 游戏中心",
+        Source::Steam => "Steam",
+    };
+    let days = g.played.and_then(|t| now.duration_since(t).ok()).map(|d| d.as_secs() / 86_400);
+    let when = match days {
+        None if g.played.is_some() => "最近一局：今天".into(), // a clock set back
+        None => "没有对局".into(),
+        Some(0) => "最近一局：今天".into(),
+        Some(d @ 1..=29) => format!("最近一局：{d} 天前"),
+        Some(d @ 30..=364) => format!("最近一局：{} 个月前", d / 30),
+        Some(d) => format!("最近一局：{} 年前", d / 365),
+    };
+    if auto { format!("{source} · {when} · 自动选的") } else { format!("{source} · {when}") }
+}
+
+impl App for Radar {
+    type Look = Style;
+
+    fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
+        self.now = now;
+        (self.view.size, self.view.scale) = (size, scale);
+        self.view.turn = (now / 0.8).fract() as f32;
+        let [pane, list, rows, ships] = self.bars.get();
+        let s = &mut self.view.stats;
+        for (scroll, bar) in [(&mut self.view.pane, pane), (&mut self.view.list, list), (&mut s.rows, rows), (&mut s.ships, ships)] {
+            Bar::fit(bar, scroll);
+            scroll.tick(now);
+        }
+        if let (Some(go), Some(t)) = (self.pending, self.marks.leave)
+            && now - t >= LEAVE
+        {
+            (self.pending, self.marks.leave) = (None, None);
+            self.arrive(go);
+        }
+        self.swap_day(now);
+        if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
+            (self.owed, self.view.update) = (false, Update::Asking);
+        }
+        let on = self.pointer.filter(|_| self.held.is_none()).and_then(|(x, y)| self.told(x, y));
+        if on != self.rest.map(|r| r.0) {
+            let quiet = self.rest.filter(|r| r.1.is_infinite()).map(|r| r.0.1);
+            self.rest = on.map(|t| (t, if quiet == Some(t.1) { f64::INFINITY } else { now }));
+        }
+        let tip = self.pointer.filter(|_| self.rest.is_some_and(|(_, since)| now - since >= REST));
+        self.marks.tip = match (tip, self.view.tip) {
+            (Some(_), None) => Some(now),
+            (Some(_), Some(_)) => self.marks.tip,
+            (None, _) => None,
+        };
+        self.view.tip = tip;
+        self.sample(now);
+        self.view.hover = self.held.map(|h| h.bar).or_else(|| self.pointer.and_then(|(x, y)| self.hit(x, y)));
+    }
+
+    fn scene(&self) -> Scene<Style> {
+        let model = self.model();
+        let page = if self.saved.mini {
+            view::mini(model, &self.view, self.measure.as_ref())
+        } else {
+            let page = view::page(model, &self.lists(), &self.view, self.measure.as_ref());
+            self.wanted.set(page.wanted.ceil()); // a window half a pixel too low would get a scroll bar
+            page
+        };
+        self.hits.replace(page.hits);
+        self.tips.replace(page.tips);
+        self.bars.set([page.pane, page.list, page.rows, page.ships]);
+        self.heights.set(page.heights);
+        self.spinning.set(page.spinning);
+        page.scene
+    }
+
+    fn animating(&self) -> bool {
+        let waits = self.view.tip.is_none() && self.rest.is_some_and(|r| r.1.is_finite());
+        let s = &self.view.stats;
+        let scrolls = [self.view.pane, self.view.list, s.rows, s.ships].iter().any(Scroll::moving);
+        waits || self.spinning.get() || scrolls || self.view.fx.moving() || self.pending.is_some() || s.shown != s.day
+    }
+
+    fn woken(&mut self) {
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                News::Battle(b, frames) => {
+                    self.live = Model { battle: Some(b), ..Default::default() };
+                    frames.into_iter().for_each(|f| self.live.add(f));
+                    self.review_live(true);
+                    if self.opened.is_none() {
+                        self.view.open = None;
+                    }
+                }
+                News::Update(b) => self.live.battle = Some(b),
+                News::Frame(f) if f.clock != self.live.clock => {
+                    // once when the battle ends, and again when its results are in
+                    let news = !self.live.ended || !f.live.players.is_empty();
+                    self.live.add(f);
+                    self.review_live(news);
+                }
+                News::Frame(_) => {}
+                News::History(list) => self.history = Some(list),
+                // a failed ask keeps what was read before, and says so
+                News::Recent(None) => {
+                    if let Some(g) = self.recent.as_mut() {
+                        g.down = true;
+                    }
+                }
+                News::Recent(Some(answer)) => {
+                    if let Some((id, m)) = self.opened.as_mut().filter(|o| o.1.brief.is_none()) {
+                        m.brief = answer.battles.get(id).cloned();
+                    }
+                    self.recent = Some(Got { answer, down: false });
+                }
+                News::Curve(id, curve) => {
+                    if let Some(m) = self.opened_as(&id) {
+                        m.curve = curve;
+                    }
+                }
+                News::Did(id, did) => {
+                    if let Some(m) = self.opened_as(&id) {
+                        m.did = did;
+                    }
+                }
+                News::Swings(None, swings) => self.live.swings = swings,
+                News::Backup(import, note, settings) => {
+                    self.backup[usize::from(import)] = note;
+                    if settings {
+                        self.adopt_settings();
+                    }
+                }
+                News::Checked(Ok(Some(found))) => (self.release, self.owed, self.view.update) = (Some(found), true, Update::Found),
+                News::Checked(Ok(None)) => self.view.update = Update::Latest,
+                News::Checked(Err(why)) => self.view.update = Update::Failed(why),
+                News::Loaded(got) => self.view.update = Update::Loading(got),
+                News::Taken(Ok(())) => self.restart(),
+                News::Taken(Err(why)) => self.view.update = Update::Broken(why),
+                News::Review(id, review) => {
+                    if self.live.battle.as_ref().and_then(Battle::id).is_some_and(|live| live == id) {
+                        self.live.review = Some(review.clone());
+                    }
+                    if let Some(m) = self.opened_as(&id) {
+                        m.review = Some(review);
+                    }
+                }
+                News::Replay(Ok(p)) => {
+                    self.replay.clear();
+                    self.show_replay(p);
+                }
+                News::Replay(Err(why)) => self.replay = why,
+                News::Swings(Some(id), swings) => {
+                    if let Some(m) = self.opened_as(&id) {
+                        m.swings = swings;
+                    }
+                }
+            }
+        }
+    }
+
+    fn pointer(&mut self, kind: Pointer, x: f32, y: f32) {
+        let hit = if kind == Pointer::Leave { None } else { self.hit(x, y) };
+        self.pointer = (kind != Pointer::Leave).then_some((x, y));
+        match kind {
+            Pointer::Down => {
+                self.pressed = hit;
+                self.rest = self.told(x, y).map(|t| (t, f64::INFINITY));
+                self.held = hit.and_then(|bar| {
+                    let (scroll, b) = self.scroll(bar)?;
+                    Some(Held { bar, below: y - scroll.thumb(b.track())?.y })
+                });
+                self.scrubbing = hit == Some(Hit::Scrub);
+                if self.scrubbing {
+                    self.scrub(x);
+                }
+            }
+            Pointer::Move if self.scrubbing => self.scrub(x),
+            Pointer::Move => {
+                if let Some(held) = self.held
+                    && let Some((scroll, b)) = self.scroll(held.bar)
+                {
+                    scroll.drag(b.track(), y - held.below);
+                }
+            }
+            Pointer::Up => {
+                (self.held, self.scrubbing) = (None, false);
+                if let Some(hit) = self.pressed.take().filter(|p| Some(*p) == hit) {
+                    self.click(hit);
+                }
+            }
+            Pointer::Leave => {}
+        }
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        let [pane, list, rows, ships] = self.bars.get();
+        let h = self.view.size.1;
+        let on = |b: Option<Bar>| b.is_some_and(|b| b.area.contains(x, y));
+        // a folded table takes the wheel only while all of it is in sight, and gives it to the page at its end
+        let whole = |b: Option<Bar>| b.is_some_and(|b| b.area.y >= 52.5 && b.area.bottom() <= h + 0.5);
+        let s = &mut self.view.stats;
+        let taken = (on(rows) && whole(rows) && s.rows.wheel(notches)) || (on(ships) && whole(ships) && s.ships.wheel(notches)) || (on(list) && self.view.list.wheel(notches));
+        if !taken && on(pane) {
+            self.view.pane.wheel(notches);
+        }
+    }
+
+    fn hand(&self) -> bool {
+        self.view.hover.is_some_and(|h| !h.is_bar())
+    }
+
+    fn is_drag_area(&self, x: f32, y: f32) -> bool {
+        self.hit(x, y).is_none()
+    }
+
+    fn double_click(&mut self) {
+        self.mini(false);
+    }
+
+    fn take_ops(&mut self) -> Vec<Op> {
+        let mut ops = std::mem::take(&mut self.ops);
+        if !self.saved.mini && self.wanted.get() != self.asked {
+            self.asked = self.wanted.get();
+            ops.push(Op::Height(self.asked));
+        }
+        ops
+    }
+}

@@ -1,0 +1,142 @@
+//! tempArenaInfo.json / .wowsreplay header parsing (ported from ApeRadar arena.ts).
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::path::Path;
+
+const MAX_JSON: usize = 4 << 20;
+const MAGIC: [u8; 4] = [0x12, 0x32, 0x34, 0x11];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Arena {
+    pub vehicles: Vec<Vehicle>,
+    #[serde(default)]
+    pub match_group: Option<String>,
+    #[serde(default)]
+    pub players_per_team: Option<u64>,
+    #[serde(default)]
+    pub date_time: Option<String>,
+    #[serde(default)]
+    pub map_name: Option<String>,
+    #[serde(default)]
+    pub map_display_name: Option<String>,
+    #[serde(default)]
+    pub player_name: Option<String>,
+    /// "15,11,0,13699633": selects the entity definitions for live decoding.
+    #[serde(default)]
+    pub client_version_from_xml: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Vehicle {
+    pub id: i64,
+    pub name: String,
+    /// 0 = self, 1 = ally, 2 = enemy
+    pub relation: i64,
+    #[serde(deserialize_with = "id_string")]
+    pub ship_id: String,
+}
+
+fn id_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Number(n) if n.is_u64() => Ok(n.to_string()),
+        serde_json::Value::String(s) if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) => Ok(s),
+        _ => Err(serde::de::Error::custom("shipId 格式无效")),
+    }
+}
+
+impl Vehicle {
+    pub fn is_bot(&self) -> bool {
+        self.name.starts_with(':')
+    }
+    pub fn is_ally(&self) -> bool {
+        self.relation <= 1
+    }
+}
+
+pub fn random(group: Option<&str>, per_team: Option<u64>) -> bool {
+    group == Some("pvp") && per_team.is_none_or(|n| n == 12)
+}
+
+/// co-op, operations, events and brawls are not (user, 2026-12-14: "训练房不记录"; "人机的记录也不记录"; "排位可以记录").
+pub fn recorded(group: Option<&str>, per_team: Option<u64>) -> bool {
+    random(group, per_team) || group == Some("ranked")
+}
+
+/// `recorded` of an arena block as JSON (a replay's header).
+pub fn recorded_json(arena: &serde_json::Value) -> bool {
+    recorded(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64())
+}
+
+impl Arena {
+    pub fn recorded(&self) -> bool {
+        recorded(self.match_group.as_deref(), self.players_per_team)
+    }
+}
+
+/// Accepts raw arena JSON or a replay whose header holds it at offset 12.
+pub fn parse_arena_bytes(bytes: &[u8]) -> Result<Arena> {
+    let json = if bytes.len() >= 4 && bytes[..4] == MAGIC {
+        if bytes.len() < 12 {
+            bail!("回放文件尚未写入完成，请稍后重试");
+        }
+        let size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if !(2..=MAX_JSON).contains(&size) {
+            bail!("回放阵容块大小无效");
+        }
+        if bytes.len() < size + 12 {
+            bail!("回放文件的阵容块不完整，请稍后重试");
+        }
+        &bytes[12..12 + size]
+    } else {
+        if bytes.len() > MAX_JSON {
+            bail!("阵容 JSON 文件超过 4 MB 上限");
+        }
+        bytes
+    };
+    let text = String::from_utf8_lossy(json);
+    let arena: Arena = serde_json::from_str(text.trim_start_matches('\u{feff}').trim()).context("文件不是有效的阵容 JSON 或 .wowsreplay 回放")?;
+    if arena.vehicles.is_empty() || arena.vehicles.len() > 128 {
+        bail!("阵容格式不匹配：vehicles 列表为空或过长");
+    }
+    Ok(arena)
+}
+
+pub fn read_arena(path: &Path) -> Result<Arena> {
+    parse_arena_bytes(&std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_and_replay_header() {
+        let json = br#"{"vehicles":[{"id":1000,"name":"a","relation":0,"shipId":4279154384},{"id":1001,"name":":bot:","relation":2,"shipId":"123"}],"matchGroup":"pvp"}"#;
+        let a = parse_arena_bytes(json).unwrap();
+        assert_eq!(a.vehicles[0].ship_id, "4279154384");
+        assert!(a.vehicles[1].is_bot());
+        let mut replay = MAGIC.to_vec();
+        replay.extend_from_slice(&[1, 0, 0, 0]);
+        replay.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        replay.extend_from_slice(json);
+        replay.extend_from_slice(b"binary tail");
+        assert_eq!(parse_arena_bytes(&replay).unwrap().vehicles.len(), 2);
+    }
+
+    #[test]
+    fn only_random_and_ranked_battles_are_recorded() {
+        let kept = |group: &str, per_team: Option<u64>| {
+            let json = serde_json::json!({ "vehicles": [{ "id": 1, "name": "a", "relation": 0, "shipId": 1 }], "matchGroup": group, "playersPerTeam": per_team });
+            let typed = parse_arena_bytes(json.to_string().as_bytes()).unwrap().recorded();
+            assert_eq!(typed, recorded_json(&json), "{group} {per_team:?}");
+            typed
+        };
+        assert!(kept("pvp", Some(12)) && kept("pvp", None) && kept("ranked", Some(7)));
+        assert!(!kept("pvp", Some(1)) && !kept("pvp", Some(9)));
+        assert!(["cooperative", "pve", "event", "brawl"].iter().all(|g| !kept(g, Some(12))));
+        assert!(!random(Some("ranked"), Some(7)));
+    }
+}

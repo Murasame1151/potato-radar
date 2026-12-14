@@ -1,0 +1,212 @@
+//! start (the user, 2026-12-12: "游戏目录里本来就有玩家的随机replay可以用把"), after each battle it is that battle.
+use anyhow::{bail, Context, Result};
+use radar_core::live::{self, replay};
+use radar_core::plan_a::personal::{self, Adapter, Personal};
+use radar_core::plan_a::{seat, Mode, M5_S};
+use radar_model_sys::{call, op, LearnIn, LearnOut, StepIn};
+use radar_core::recent::{digest, store};
+use radar_core::{arena, battle, cache, expected, fetch, game, ships};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Runs `learn` on its own thread when asked, one run at a time.
+#[derive(Clone)]
+pub struct Learner {
+    game_dir: PathBuf,
+    data: PathBuf,
+    region: game::Region,
+    models: PathBuf,
+    running: Arc<AtomicBool>,
+    /// Asked for while a run was under way: that run goes round once more.
+    again: Arc<AtomicBool>,
+    /// Replays already settled in this process (taken, taken before, or not a random battle): not decrypted again.
+    looked: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Learner {
+    pub fn new(game_dir: &Path, data: &Path, region: game::Region, models: PathBuf) -> Self {
+        Self { game_dir: game_dir.into(), data: data.into(), region, models, running: Arc::default(), again: Arc::default(), looked: Arc::default() }
+    }
+
+    /// Starts a run, or has the one under way look again once it is done (a battle settled meanwhile).
+    pub fn kick(&self) {
+        self.again.store(true, Ordering::Release);
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            /// `running` goes back to false however the thread ends, a panic too: later kicks still start runs.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(me.running.clone());
+            while me.again.swap(false, Ordering::AcqRel) {
+                let mut looked = me.looked.lock().unwrap_or_else(|e| e.into_inner());
+                match learn(&me.game_dir, &me.data, me.region, &me.models, &mut looked) {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("个人修正学了 {n} 局"),
+                    Err(e) => eprintln!("个人修正没学成: {e:#}"),
+                }
+            }
+        });
+    }
+
+    /// After it every replay is looked at again, against whatever is on disk now.
+    pub fn swapping<T>(&self, swap: impl FnOnce() -> T) -> T {
+        let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
+        let out = swap();
+        looked.clear();
+        drop(looked);
+        self.kick();
+        out
+    }
+}
+
+/// Takes every finished random battle in `game_dir`'s replays that is not in `looked` and not yet taken by the
+pub fn learn(game_dir: &Path, data: &Path, region: game::Region, models: &Path, looked: &mut HashSet<String>) -> Result<usize> {
+    // one model for every battle, whatever 设置 runs: the full one needs clan data an old battle no longer has
+    if !Mode::NoApi.available() {
+        bail!("没有方案 A 模型");
+    }
+    let hyper = Mode::NoApi.hyper();
+    let mut files = Vec::new();
+    store::replays(&game_dir.join("replays"), &mut files);
+    // what every player on this machine has taken or passed over already: those replays are not decrypted again
+    let mut mine: HashMap<i64, Personal> = HashMap::new();
+    for path in std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.path()) {
+        let account = path.file_name().and_then(|n| n.to_str()?.strip_prefix("personal-")?.strip_suffix(".json")?.parse().ok());
+        if let Some(account) = account {
+            // one that is there but cannot be read now stops the run: going on would write a fresh one over it
+            mine.insert(account, personal::read(&path, hyper)?);
+        }
+    }
+    let known = |id: &str| looked.contains(id) || mine.values().any(|m| m.pre.seen.iter().any(|s| s == id));
+    let mut files: Vec<(String, PathBuf)> = files.into_iter().filter_map(|f| Some((store::replay_id(f.file_name()?.to_str()?)?.to_string(), f))).filter(|(id, _)| !known(id)).collect();
+    files.sort();
+    files.dedup_by(|a, b| a.0 == b.0);
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let catalog = ships::Catalog::load(Some(data.join("ships-extra.json")));
+    let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
+    let players = cache::PlayerCache::load(Some(data.join("players.json")));
+    let (log_dir, results) = (data.join("live-log"), data.join("history-results.json"));
+    let mut taken = 0;
+    for (id, file) in files {
+        match one(hyper, &file, &id, region, models, &catalog, &expected, &players, &log_dir, &results, data, &mut mine) {
+            Ok(Some(took)) => {
+                taken += usize::from(took);
+                looked.insert(id);
+            }
+            Ok(None) => {} // not over yet: looked at again next time
+            // also looked at again next time: the game may have been writing it, or the file was locked
+            Err(e) => eprintln!("个人修正这次跳过 {id}: {e:#}"),
+        }
+    }
+    Ok(taken)
+}
+
+/// One replay: Some(true) taken, Some(false) nothing to take (not a random battle, or taken before), None unfinished.
+#[allow(clippy::too_many_arguments)]
+fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, models: &Path, catalog: &ships::Catalog, expected: &expected::ExpectedMap, players: &cache::PlayerCache, log_dir: &Path, results_cache: &Path, data: &Path, mine: &mut HashMap<i64, Personal>) -> Result<Option<bool>> {
+    let (arena_json, stream) = replay::read(file)?;
+    let Some(results) = replay::results(&stream) else { return Ok(None) };
+    // only random battles teach it; the others have no row (`arena::recorded`) and are passed over below
+    let random = radar_core::arena::random(arena_json["matchGroup"].as_str(), arena_json["playersPerTeam"].as_u64());
+    let row = if random { Some(digest::row(&arena_json, &results, id).context("结算读不懂")?) } else { None };
+    let account = results["accountDBID"].as_i64().context("结算里没有本人")?;
+    let file_of = personal::file(data, account);
+    if !mine.contains_key(&account) {
+        mine.insert(account, personal::read(&file_of, hyper)?);
+    }
+    let kept = &mine[&account];
+    if kept.pre.seen.iter().any(|s| s == id) {
+        return Ok(Some(false));
+    }
+    // changed on a copy, kept only once on disk: a failed save leaves the battle to the next run
+    let mut me = kept.clone();
+    let Some(row) = row else {
+        // passed over, kept with the battles taken so that no later start opens it again
+        me.pre.pass(id);
+        personal::save(&me, &file_of)?;
+        mine.insert(account, me);
+        return Ok(Some(false));
+    };
+    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena_json)?)?;
+    // the players as the cache has them now (a battle long gone has no stats of its own any more), as the battle shows them
+    let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+    let raws = players.plan(region, &names, fetch::Options::default(), u64::MAX).players;
+    let view = battle::build(&arena, region, raws, catalog, expected);
+    let session = seat::Session::from_history(log_dir, results_cache, expected, &view.date_time);
+    // the roster and the battle up to 5:00 (no definitions for an older client: the pre-battle part alone)
+    let decoded = arena.client_version_from_xml.as_deref().and_then(|v| live::Defs::load(&models.join("defs"), v).ok()).map(|defs| {
+        let mut f = live::Follower::new(live::Decoder::new(defs));
+        f.feed(&stream);
+        f
+    });
+    // without the user's team from the stream the minute-5 part is left out: its sides would be a guess
+    let decoded = decoded.as_ref().and_then(|f| Some((f, f.decoder.me()?.team?)));
+    let my_team = decoded.map_or(0, |(_, team)| team);
+    let ask = LearnIn {
+        view: seat::plan_view(&view, &session),
+        roster: decoded.map(|(f, _)| live::model::frame_players(&f.decoder)).unwrap_or_default(),
+        my_team,
+        account,
+        m5: decoded.map(|(f, _)| f).filter(|_| row.duration > M5_S).and_then(|f| live::model::m5_in(&f.decoder, &f.snaps)),
+    };
+    let learned = call::<_, Option<LearnOut>>(op::LEARN, &ask).context("方案 A 模型没算出来")?.context("阵容里没有本人")?;
+    let (cls, div) = (learned.cls, learned.in_div);
+    me.pre = step(&me.pre, learned.z_pre, row.win, &cls, div, None, id)?;
+    if let Some((z, worth)) = learned.m5 {
+        me.m5 = step(&me.m5, z, row.win, &cls, div, worth, id)?;
+    }
+    personal::save(&me, &file_of)?;
+    mine.insert(account, me);
+    Ok(Some(true))
+}
+
+fn step(adapter: &Adapter, z: f64, won: bool, cls: &str, in_div: bool, worth: Option<f64>, id: &str) -> Result<Adapter> {
+    let ask = StepIn { adapter: adapter.clone(), z, won, cls: cls.into(), in_div, worth, id: id.into() };
+    Ok(call::<_, (bool, Adapter)>(op::STEP, &ask).context("个人修正没算出来")?.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The warm start over this machine's game folder, on a copy of the data folder: every random battle is taken once,
+    /// a second run takes none, and a fresh process (a new `looked`) takes none either.
+    #[test]
+    #[ignore = "reads the replays and the data folder of this machine"]
+    fn the_game_folders_replays_are_taken_once() {
+        let local = radar_core::data::dir();
+        let game = PathBuf::from(r"D:\World_of_Warships");
+        let data = std::env::temp_dir().join(format!("potato-radar-learn-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        for f in ["ships-extra.json", "expected.json", "players.json", "history-results.json"] {
+            let _ = std::fs::copy(local.join(f), data.join(f));
+        }
+        let models = local.join("model").join("export");
+        let started = std::time::Instant::now();
+        let mut looked = HashSet::new();
+        let taken = learn(&game, &data, game::Region::Asia, &models, &mut looked).unwrap();
+        let secs = started.elapsed().as_secs_f64();
+        let again = learn(&game, &data, game::Region::Asia, &models, &mut looked).unwrap();
+        let fresh = learn(&game, &data, game::Region::Asia, &models, &mut HashSet::new()).unwrap();
+        let files: Vec<_> = std::fs::read_dir(&data).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("personal-")).collect();
+        for f in &files {
+            let me: Personal = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+            eprintln!("{}: 赛前学了 {} 局，第 5 分钟 {} 局；个人 300 秒伤害 {:?}", f.display(), me.pre.n_battles, me.m5.n_battles, me.m5.usual_w);
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+        eprintln!("学了 {taken} 局，{secs:.1}s；再跑 {again}，新进程 {fresh}");
+        assert!(taken > 0);
+        assert_eq!((again, fresh), (0, 0));
+    }
+}

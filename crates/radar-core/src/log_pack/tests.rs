@@ -1,0 +1,318 @@
+use super::*;
+
+#[test]
+fn a_log_comes_back_frame_for_frame() {
+    let log = concat!(
+        r#"{"battle":{"map":"x","名字":"舰"}}"#, "\n",
+        r#"{"clock":5.405180931091309,"live":{"p":0.6426009287700893,"players":[],"score":[null,null],"sec":null}}"#, "\n",
+        r#"{"clock":6.5,"live":{"p":0.5,"players":[{"account":2,"damage":7,"sunk":null},{"account":1,"damage":0,"sunk":null}],"score":[10,12],"sec":3}}"#, "\n",
+        r#"{"clock":7.5,"live":{"p":0.5004,"players":[{"account":1,"damage":9,"sunk":41}],"score":[10,12],"sec":4}}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&back).unwrap().lines().collect();
+    assert_eq!(lines[0], log.lines().next().unwrap());
+    assert_eq!(lines[1], r#"{"clock":5.41,"live":{"p":0.642601,"players":[],"score":[null,null],"sec":null}}"#);
+    assert_eq!(lines[2..], log.lines().skip(2).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_models_numbers_as_the_windows_show_them_and_the_settled_frame_whole() {
+    let log = concat!(
+        r#"{"battle":{}}"#, "\n",
+        // 该打伤害 to 0.1 万, 发挥 to 1 %; a per_bar that is dp / max(hp, 0.1) is made again from the two as stored, any other is stored
+        r#"{"clock":1.5,"live":{"players":[{"account":1,"due":41499,"ratio":1.3045},{"account":2,"due":41500,"ratio":0.005}],"ship_weights":[{"account":1,"dp":0.0204,"hp":0.5,"per_bar":0.0408},{"account":2,"dp":-0.0301,"hp":0.05,"per_bar":-0.301},{"account":3,"dp":0.02,"hp":0.5,"per_bar":0.75}]}}"#, "\n",
+        r#"{"clock":2.123456,"live":{"players":[{"account":1,"due":72242.0,"due_xp":1119.0,"ratio":1.5105387620528048,"xp":1482},{"account":2,"due":41499,"ratio":1.3045}],"settled":true,"ship_weights":[{"account":1,"dp":0.0204,"hp":0.123456,"per_bar":0.1652}]}}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&back).unwrap().lines().collect();
+    assert_eq!(
+        lines[1],
+        r#"{"clock":1.5,"live":{"players":[{"account":1,"due":41000,"ratio":1.3},{"account":2,"due":42000,"ratio":0.01}],"ship_weights":[{"account":1,"dp":0.02,"hp":0.5,"per_bar":0.04},{"account":2,"dp":-0.03,"hp":0.05,"per_bar":-0.3},{"account":3,"dp":0.02,"hp":0.5,"per_bar":0.75}]}}"#
+    );
+    assert_eq!(lines[2], log.lines().nth(2).unwrap());
+}
+
+#[test]
+fn every_kind_of_value_round_trips() {
+    let log = concat!(
+        r#"{"battle":{"id":1}}"#, "\n",
+        r#"{"clock":12.346,"live":{"p":0.6426009,"ship_weights":[{"account":1,"hp":0.123456}],"zone_weights":[{"points":3.16,"zone":0}],"zones":[[0,-1,0.49996]]},"vals":{"big":18446744073709551615,"empty_arr":[],"empty_obj":{},"exact_f":3.141592653589793,"flags":[true,false,null],"neg":-42,"nested":[[1,[2,3]],[]],"pos":99,"text":"舰\"a\\b"}}"#, "\n",
+        r#"{"clock":13,"live":{"p":1}}"#, "\n",
+        "0\n",
+        "[]\n",
+        "\"x\"\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&back).unwrap().lines().collect();
+    assert_eq!(lines[0], r#"{"battle":{"id":1}}"#);
+    assert_eq!(
+        lines[1],
+        r#"{"clock":12.35,"live":{"p":0.642601,"ship_weights":[{"account":1,"hp":0.1235}],"zone_weights":[{"points":3.2,"zone":0}],"zones":[[0,-1,0.5]]},"vals":{"big":18446744073709551615,"empty_arr":[],"empty_obj":{},"exact_f":3.141592653589793,"flags":[true,false,null],"neg":-42,"nested":[[1,[2,3]],[]],"pos":99,"text":"舰\"a\\b"}}"#,
+    );
+    // integers at SCALES paths stay integers, not 1.0
+    assert_eq!(lines[2], r#"{"clock":13,"live":{"p":1}}"#);
+    assert_eq!(&lines[3..], ["0", "[]", "\"x\""]);
+}
+
+#[test]
+fn player_arrays_handle_churn_order_duplicates_and_missing_accounts() {
+    let log = concat!(
+        r#"{"battle":{}}"#, "\n",
+        r#"{"clock":1,"live":{"players":[{"account":1,"damage":10},{"account":2,"damage":20},{"account":3,"damage":30}]}}"#, "\n",
+        r#"{"clock":2,"live":{"players":[{"account":3,"damage":35},{"account":1,"damage":15}]}}"#, "\n",
+        r#"{"clock":3,"live":{"players":[{"account":2,"damage":25},{"account":1,"damage":15}]}}"#, "\n",
+        r#"{"clock":4,"live":{"players":[]}}"#, "\n",
+        // duplicate, null, or missing accounts fall back to positional columns
+        r#"{"clock":5,"live":{"players":[{"account":1,"damage":1},{"account":1,"damage":2}]}}"#, "\n",
+        r#"{"clock":6,"live":{"players":[{"account":null,"damage":3},{"damage":4}]}}"#, "\n",
+        r#"{"clock":7,"live":{"players":[{"account":2,"damage":40},{"account":3,"damage":50}]}}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    assert_eq!(back, log.as_bytes());
+}
+
+#[test]
+fn fields_changing_type_between_frames_round_trip() {
+    let log = concat!(
+        r#"{"battle":{}}"#, "\n",
+        r#"{"blame":null,"clock":1,"shape":{"a":1},"val":42}"#, "\n",
+        r#"{"blame":[400.0,30000.0],"clock":2,"shape":[1,2],"val":"hi"}"#, "\n",
+        r#"{"blame":null,"clock":3,"shape":{"b":3},"val":3.5}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    assert_eq!(back, log.as_bytes());
+}
+
+#[test]
+fn unknown_fields_and_unusual_keys_survive() {
+    let log = concat!(
+        r#"{"battle":{}}"#, "\n",
+        r#"{"clock":1,"extra":{"a.b":1,"c\"d":2,"e f":3,"中文键":4},"live":{"brand_new":{"deep":{"flag":true,"n":1.23456789}},"players":[{"account":1,"custom":"ok","damage":5}]}}"#, "\n",
+        r#"{"clock":2,"extra":{"a.b":2,"c\"d":2,"e f":3,"中文键":5},"live":{"brand_new":{"deep":{"flag":false,"n":9.87654321}},"players":[{"account":1,"custom":"done","damage":9}]}}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    assert_eq!(back, log.as_bytes());
+}
+
+#[test]
+fn non_frame_lines_and_degenerate_inputs() {
+    let mut dirty = concat!(
+        r#"{"battle":{"id":1}}"#, "\n",
+        "\n",
+        r#"{"clock":1}"#, "\n",
+        "not json\n",
+        r#"{"clock":2}"#, "\n",
+    )
+    .as_bytes()
+    .to_vec();
+    // simulate a crash mid-UTF-8 character on the final line
+    dirty.extend_from_slice("{\"clock\":3,\"x\":\"舰".as_bytes().split_last().unwrap().1);
+    let back = unpack(&pack(&dirty).unwrap()).unwrap();
+    same(&dirty, &back).unwrap();
+    assert_eq!(back, b"{\"battle\":{\"id\":1}}\n{\"clock\":1}\n{\"clock\":2}\n");
+
+    // first line is kept verbatim even when it is not valid JSON
+    let non_json_head = b"not json first line\n{\"clock\":1}\n";
+    let packed = pack(non_json_head).unwrap();
+    assert_eq!(head(packed.as_slice()).unwrap(), b"not json first line");
+    assert_eq!(unpack(&packed).unwrap(), non_json_head);
+
+    // first line only, with and without a trailing newline
+    let head_nl = b"{\"battle\":{\"id\":1}}\n";
+    let back_nl = unpack(&pack(head_nl).unwrap()).unwrap();
+    same(head_nl, &back_nl).unwrap();
+    assert_eq!(back_nl, head_nl);
+
+    let head_no_nl = b"{\"battle\":{\"id\":1}}";
+    let packed_no_nl = pack(head_no_nl).unwrap();
+    assert_eq!(head(packed_no_nl.as_slice()).unwrap(), head_no_nl);
+    let back_no_nl = unpack(&packed_no_nl).unwrap();
+    same(head_no_nl, &back_no_nl).unwrap();
+    assert_eq!(back_no_nl, head_nl);
+
+    // empty input must not panic
+    let packed_empty = pack(b"").unwrap();
+    assert_eq!(head(packed_empty.as_slice()).unwrap(), b"");
+    let back_empty = unpack(&packed_empty).unwrap();
+    assert_eq!(back_empty, b"\n");
+    same(b"", &back_empty).unwrap();
+}
+
+#[test]
+fn damaged_or_invalid_packed_data_is_rejected() {
+    let log = concat!(
+        r#"{"battle":{"id":7}}"#, "\n",
+        r#"{"clock":1.5,"live":{"p":0.5}}"#, "\n",
+        r#"{"clock":2.5,"live":{"p":0.55}}"#, "\n",
+    );
+    let packed = pack(log.as_bytes()).unwrap();
+    assert!(packed.len() > 20);
+    assert_eq!(head(packed.as_slice()).unwrap(), br#"{"battle":{"id":7}}"#);
+
+    for cut in [0, 1, packed.len() / 2, packed.len() - 1] {
+        assert!(unpack(&packed[..cut]).is_err(), "prefix len {cut} should fail");
+    }
+    for pos in [10, packed.len() / 3, packed.len() / 2, packed.len() - 5, packed.len() - 1] {
+        let mut flipped = packed.clone();
+        flipped[pos] ^= 0xff;
+        assert!(unpack(&flipped).is_err(), "flipped byte at {pos} should fail");
+    }
+    assert!(unpack(b"not a gzip stream").is_err());
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"not a radar log").unwrap();
+    let other_gz = gz.finish().unwrap();
+    assert!(unpack(&other_gz).is_err());
+    assert!(head(other_gz.as_slice()).is_err());
+    assert!(head(&b""[..]).is_err());
+    assert!(head(&b"not gzip"[..]).is_err());
+}
+
+#[test]
+fn same_reports_differences() {
+    let log = concat!(
+        r#"{"battle":{"id":1}}"#, "\n",
+        r#"{"clock":1,"live":{"players":[{"account":1,"damage":9}]}}"#, "\n",
+        r#"{"clock":2,"live":{"players":[{"account":1,"damage":15}]}}"#, "\n",
+    );
+    let unpacked = String::from_utf8(unpack(&pack(log.as_bytes()).unwrap()).unwrap()).unwrap();
+    same(unpacked.as_bytes(), unpacked.as_bytes()).unwrap();
+
+    let mut lines: Vec<&str> = unpacked.lines().collect();
+    assert!(same(unpacked.as_bytes(), unpacked.replacen(r#""damage":9"#, r#""damage":10"#, 1).as_bytes()).is_err());
+
+    let removed = format!("{}\n{}\n", lines[0], lines[1]);
+    assert!(same(unpacked.as_bytes(), removed.as_bytes()).is_err());
+
+    let added = format!("{unpacked}{}\n", lines[2]);
+    assert!(same(unpacked.as_bytes(), added.as_bytes()).is_err());
+
+    lines[0] = r#"{"battle":{"id":2}}"#;
+    let diff_head = format!("{}\n", lines.join("\n"));
+    assert!(same(unpacked.as_bytes(), diff_head.as_bytes()).is_err());
+}
+
+#[test]
+fn large_synthetic_log_round_trips_and_packs_under_three_percent() {
+    use std::fmt::Write as _;
+
+    // deterministic xorshift64 PRNG without external crates
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let mut log = String::with_capacity(1 << 20);
+    log.push_str(r#"{"battle":{"id":42,"map":"14_Atlantic"}}"#);
+    log.push('\n');
+
+    let mut hp = [1.0f64; 24];
+    let mut damage = [0i64; 24];
+    let mut sunk = [None::<i64>; 24];
+    let mut blame = [false; 24];
+    let mut seen = [true; 24];
+    let mut dp = [0.02f64; 24];
+    let mut zone_owner = [-1i64; 3];
+    let mut zone_prog = [0.0f64; 3];
+
+    for f in 0..400usize {
+        let clock = 10.0 + f as f64 * 1.5;
+        let sec = f as i64 * 2;
+        // each frame only a couple of ships take damage or move so column deltas stay small
+        for _ in 0..2 {
+            let idx = (next_u64() % 24) as usize;
+            if sunk[idx].is_none() {
+                let hit = 0.04 + (next_u64() % 8) as f64 * 0.02;
+                hp[idx] = (hp[idx] - hit).max(0.0);
+                if hp[idx] <= 0.0 {
+                    sunk[idx] = Some(sec);
+                    blame[idx] = sec < 240 && damage[idx] < 15_000;
+                }
+            }
+            let shooter = (next_u64() % 24) as usize;
+            if sunk[shooter].is_none() {
+                damage[shooter] += 1200 + (next_u64() % 3000) as i64;
+                dp[shooter] = if shooter < 12 { -0.02 } else { 0.02 } * (1.0 + (next_u64() % 5) as f64 * 0.1);
+            }
+        }
+        if f % 10 == 0 {
+            let toggle = (next_u64() % 24) as usize;
+            seen[toggle] = !seen[toggle];
+            let z = (next_u64() % 3) as usize;
+            zone_prog[z] = (zone_prog[z] + 0.125).min(1.0);
+            if zone_prog[z] >= 1.0 && zone_owner[z] == -1 {
+                zone_owner[z] = (next_u64() % 2) as i64;
+            }
+        }
+        let alive_diff: f64 = (0..24).filter(|&i| sunk[i].is_none()).map(|i| if i < 12 { 1.0 } else { -1.0 }).sum();
+        let p = (0.5 + alive_diff * 0.03).clamp(0.05, 0.95);
+
+        write!(log, r#"{{"clock":{clock},"live":{{"p":{p},"players":["#).unwrap();
+        for i in 0..24 {
+            if i > 0 {
+                log.push(',');
+            }
+            let account = 1000 + i as i64;
+            let due = (sec * 120 + (i as i64 * 50)).max(1000);
+            let ratio = (damage[i] as f64 + 5000.0) / (due as f64 + 5000.0);
+            let band = ((ratio * 3.0) as u8).min(7);
+            let credit = if i == 0 { 0 } else { (damage[i] / 20_000) * 2000 };
+            let exact = i == 0;
+            write!(log, r#"{{"account":{account},"band":{band},"blame":"#).unwrap();
+            if blame[i] {
+                log.push_str("[400.0,30000.0]");
+            } else {
+                log.push_str("null");
+            }
+            write!(log, r#","credit":{credit},"damage":{},"due":{due},"exact":{exact},"ratio":{ratio:.4},"sunk":"#, damage[i]).unwrap();
+            match sunk[i] {
+                Some(s) => write!(log, "{s}").unwrap(),
+                None => log.push_str("null"),
+            }
+            log.push('}');
+        }
+        log.push_str(r#"],"ship_weights":["#);
+        let mut first = true;
+        for i in 0..24 {
+            if sunk[i].is_some() {
+                continue;
+            }
+            if !first {
+                log.push(',');
+            }
+            first = false;
+            let account = 1000 + i as i64;
+            let ally = i < 12;
+            let ship = 4_000_000 + i as i64;
+            let per_bar = dp[i] / hp[i].max(0.1);
+            write!(
+                log,
+                r#"{{"account":{account},"ally":{ally},"dp":{:.4},"hp":{:.5},"per_bar":{per_bar:.4},"seen":{},"ship":{ship}}}"#,
+                dp[i], hp[i], seen[i]
+            )
+            .unwrap();
+        }
+        write!(
+            log,
+            r#"],"zones":[[0,{},{:.5}],[1,{},{:.5}],[2,{},{:.5}]]}}}}"#,
+            zone_owner[0], zone_prog[0], zone_owner[1], zone_prog[1], zone_owner[2], zone_prog[2]
+        )
+        .unwrap();
+        log.push('\n');
+    }
+
+    let packed = pack(log.as_bytes()).unwrap();
+    let back = unpack(&packed).unwrap();
+    same(log.as_bytes(), &back).unwrap();
+    let pct = packed.len() as f64 * 100.0 / log.len() as f64;
+    assert!(packed.len() * 100 < log.len() * 3, "packed {} bytes / {} bytes ({pct:.2}%)", packed.len(), log.len());
+}

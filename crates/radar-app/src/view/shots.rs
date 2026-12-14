@@ -1,0 +1,200 @@
+//! Off-screen renders of 战绩, 历史 and an opened battle from the saved /recent, to set beside the prototype's
+//! screenshots. `cargo test -p radar-app -- --ignored`; the PNGs go to `RADAR_SHOTS` (default: target/shots).
+use super::tests::{answer, fixture, logged, long_day, play};
+use super::*;
+
+/// The pinned kit cannot measure text without a window: Chinese one em, brackets 0.3, the rest 0.54
+struct Approx;
+impl TextMeasure for Approx {
+    fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
+        text.chars().map(|c| if "()（）·".contains(c) { 0.3 } else if c >= '\u{2e80}' { 1.0 } else if c == ' ' { 0.25 } else { 0.54 } * size).sum()
+    }
+}
+
+/// As the app does: as tall as the content (at least 440) unless `h` is given.
+fn shoot(dir: &std::path::Path, name: &str, m: &Model, d: &Lists, v: View, h: Option<f32>) {
+    // a window taller than 440 folds the tables less tightly, so ask from a tall one
+    let first = page(m, d, &View { size: (v.size.0, 3000.0), ..v }, &Approx);
+    // all of the page, to set beside the prototype: 战绩 itself asks for less and scrolls
+    let whole = page(m, d, &View { size: (v.size.0, 441.0), ..v }, &Approx).pane.map(|b| b.content + super::NAV);
+    let height = h.unwrap_or(whole.unwrap_or(first.wanted).ceil());
+    let p = page(m, d, &View { size: (v.size.0, height), ..v }, &Approx);
+    let png = kit::offscreen::png(&p.scene, v.size.0, 1.0, false).unwrap();
+    std::fs::write(dir.join(format!("{name}-native.png")), png).unwrap();
+}
+
+/// `RADAR_SHOTS`, or target/shots; made if missing.
+fn shots_dir() -> std::path::PathBuf {
+    let dir = std::env::var_os("RADAR_SHOTS").map_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots"), std::path::PathBuf::from);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+#[ignore = "writes PNGs; run by hand to compare with the prototype"]
+fn render_the_recent_pages() {
+    let dir = shots_dir();
+    let got = answer();
+    let history = logged(&got);
+    let d = Lists { history: Some(&history), recent: Some(&got), me: Some("Player_02"), ..Lists::default() };
+    let days: Vec<Day> = got.answer.summary.days.keys().map(|k| Day::of(k)).collect();
+    let latest = days.last().copied();
+    let card = &got.answer.summary.days[latest.unwrap().as_str()];
+    // the prototype's "pick" clicks the second bar: the second newest battle
+    let pick = card.rows.iter().rev().nth(1).map(|r| Id::of(&r.id));
+    let base = View { tab: Tab::Stats, scale: 1.0, ..Default::default() };
+    let day = |open: bool, pick: Option<Id>| View { stats: Stats { day: latest, shown: latest, open: [open; 2], pick, ..Default::default() }, ..base };
+    let opened = card.rows.iter().rev().find(|r| recent::openable(r)).unwrap().clone();
+    let battle = Model { battle: Some(history[0].battle.clone()), past: Some((Some(Outcome::Win), opened.duration)), brief: Some(opened), ..Default::default() };
+    let none = Model::default();
+    let syncing = Got { answer: recent::Answer { syncing: true, sync: Some(recent::Sync { done: 312, total: 1024 }), ..got.answer.clone() }, down: false };
+    let down = Got { answer: got.answer.clone(), down: true };
+    let empty = Got { answer: recent::Answer { now: got.answer.now.clone(), ..Default::default() }, down: false };
+    let with = |g| Lists { recent: Some(g), ..d };
+    for w in [720.0, 840.0, 1000.0] {
+        let at = |v: View| View { size: (w, 440.0), ..v };
+        shoot(&dir, &format!("total-{w}"), &none, &d, at(base), None);
+        shoot(&dir, &format!("day-{w}"), &none, &d, at(day(false, None)), None);
+        shoot(&dir, &format!("open-{w}"), &none, &d, at(day(true, None)), None);
+        shoot(&dir, &format!("pick-{w}"), &none, &d, at(day(false, pick)), None);
+        shoot(&dir, &format!("hist-{w}"), &none, &d, at(View { tab: Tab::History, ..base }), None);
+        shoot(&dir, &format!("battle-{w}"), &battle, &d, at(View { tab: Tab::Focus, from: Tab::Stats, ..base }), None);
+        shoot(&dir, &format!("sync-{w}"), &none, &with(&syncing), at(day(false, None)), None);
+        shoot(&dir, &format!("down-{w}"), &none, &with(&down), at(day(false, None)), None);
+        shoot(&dir, &format!("empty-{w}"), &none, &with(&empty), at(base), None);
+    }
+    // the day chart: a short day on one line of tiles, a long one wrapped; every seventh battle has no WG偏心率
+    for n in [11, 33] {
+        let long = long_day(n);
+        for w in [720.0, 840.0] {
+            shoot(&dir, &format!("tiles-{n}-{w}"), &none, &Lists { recent: Some(&long), ..d }, View { size: (w, 440.0), ..day(false, None) }, None);
+        }
+    }
+    let games = [
+        GameRow { path: r"D:\World_of_Warships".into(), note: "WG 游戏中心 · 最近一局：今天 · 自动选的".into() },
+        GameRow { path: r"D:\SteamLibrary\steamapps\common\World of Warships".into(), note: "Steam · 最近一局：1 年前".into() },
+    ];
+    for (n, w) in [(2, 720.0), (2, 840.0), (1, 840.0), (0, 840.0)] {
+        let d = Lists { games: &games[..n], game: (n > 0).then_some(0), ..Lists::default() };
+        shoot(&dir, &format!("settings-{n}-{w}"), &none, &d, View { size: (w, 440.0), tab: Tab::Settings, ..base }, None);
+    }
+    for w in [800.0, 1100.0] {
+        shoot(&dir, &format!("hist-{w}"), &none, &d, View { size: (w, 440.0), tab: Tab::History, ..base }, None);
+    }
+    shoot(&dir, "day-720x440", &none, &d, View { size: (720.0, 440.0), ..day(false, None) }, Some(440.0));
+    shoot(&dir, "hist-720x440", &none, &d, View { size: (720.0, 440.0), tab: Tab::History, ..base }, Some(440.0));
+    let waiting: Vec<String> = got.answer.battles.values().rev().filter(|b| !recent::openable(b)).take(3).map(|b| b.id.clone()).collect();
+    let importing = Got { answer: recent::Answer { import: Some(recent::Import { phase: "fill".into(), done: 3, total: 42, waiting }), ..got.answer.clone() }, down: false };
+    shoot(&dir, "settings-import-840", &none, &Lists { recent: Some(&importing), games: &games[..2], game: Some(0), ..Lists::default() }, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
+    let mut history_imp = history.clone();
+    history_imp.last_mut().unwrap().battle.imported = true;
+    history_imp[0].battle.imported = true;
+    let mut bottom = Scroll::default();
+    bottom.fit(0.0, 1e6);
+    bottom.jump(1e5);
+    shoot(&dir, "hist-waiting-840", &none, &Lists { history: Some(&history_imp), recent: Some(&importing), ..d }, View { size: (840.0, 440.0), tab: Tab::History, list: bottom, ..base }, None);
+}
+
+/// Not a check: 重点 of finished battles as pictures, from what a server answered about them, saved in a folder
+/// RADAR_REVIEW="<folder>|<id>,<id>" cargo test -p radar-app -- --ignored a_finished_battle
+#[test]
+#[ignore = "writes PNGs from answers saved by hand"]
+fn a_finished_battle_as_a_picture() {
+    let Ok(arg) = std::env::var("RADAR_REVIEW") else { return };
+    let (folder, ids) = arg.split_once('|').expect("RADAR_REVIEW=folder|id,id");
+    let read = |name: &str| std::fs::read_to_string(std::path::Path::new(folder).join(name)).ok();
+    let history: Vec<Past> = serde_json::from_str(&read("history.json").unwrap()).unwrap();
+    let got = Got { answer: recent::parse(&read("recent.json").unwrap()).unwrap(), down: false };
+    let d = Lists { history: Some(&history), recent: Some(&got), ..Lists::default() };
+    let dir = shots_dir();
+    // 战绩 of the same answer, whole: 长期画像 is at its foot
+    let v = View { size: (840.0, 720.0), scale: 1.5, tab: Tab::Stats, ..Default::default() };
+    let tall = page(&Model::default(), &d, &v, &Approx).pane.map_or(720.0, |b| b.content + super::NAV).ceil();
+    let p = page(&Model::default(), &d, &View { size: (840.0, tall), ..v }, &Approx);
+    std::fs::write(dir.join("stats-840.png"), kit::offscreen::png(&p.scene, 840.0, v.scale, false).unwrap()).unwrap();
+    for id in ids.split(',') {
+        fn part<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
+            serde_json::from_str(&text?).ok()
+        }
+        let past = history.iter().find(|p| p.id == id).unwrap().clone().settled();
+        let mut m = Model { brief: got.answer.battles.get(id).cloned(), review: part(read(&format!("{id}.review.json"))), ..Model::of_past(&past) };
+        m.curve = part(read(&format!("{id}.curve.json"))).unwrap_or_default();
+        m.did = part(read(&format!("{id}.players.json"))).unwrap_or_default();
+        m.swings = part(read(&format!("{id}.swings.json"))).unwrap_or_default();
+        for w in [840.0, 1000.0] {
+            let v = View { size: (w, 440.0), scale: 1.5, from: Tab::History, ..Default::default() };
+            let tall = page(&m, &d, &View { size: (w, 441.0), ..v }, &Approx).pane.map_or(440.0, |b| b.content + super::NAV).ceil();
+            let p = page(&m, &d, &View { size: (w, tall), ..v }, &Approx);
+            std::fs::write(dir.join(format!("{id}-{w}.png")), kit::offscreen::png(&p.scene, w, v.scale, false).unwrap()).unwrap();
+            // and what it says, to read against the battle
+            let said: Vec<&str> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect();
+            std::fs::write(dir.join(format!("{id}.txt")), said.join("\n")).unwrap();
+        }
+    }
+}
+
+/// The pages of a battle, to look for text that is cut off or runs into its neighbour: waiting, before the first
+/// frame, and the sample battle's last moment on 重点, 阵容 with a player opened, 数据; then 设置 and the small window.
+#[test]
+#[ignore = "writes PNGs; run by hand after a change of copy"]
+fn render_the_battle_pages() {
+    let dir = shots_dir();
+    let d = Lists::default();
+    let before = Model { battle: Some(fixture()), ..Default::default() };
+    let mut live = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut live);
+    let base = View { scale: 1.0, ..Default::default() };
+    for w in [720.0, 840.0, 1000.0] {
+        let at = |tab: Tab| View { size: (w, 440.0), tab, ..base };
+        shoot(&dir, &format!("wait-{w}"), &Model::default(), &d, at(Tab::Focus), None);
+        shoot(&dir, &format!("before-{w}"), &before, &d, at(Tab::Focus), None);
+        shoot(&dir, &format!("focus-{w}"), &live, &d, at(Tab::Focus), None);
+        shoot(&dir, &format!("roster-{w}"), &live, &d, View { open: Some((true, 0)), ..at(Tab::Roster) }, None);
+        shoot(&dir, &format!("numbers-{w}"), &live, &d, at(Tab::Numbers), None);
+        shoot(&dir, &format!("settings-{w}"), &live, &d, at(Tab::Settings), None);
+    }
+    let backed = Lists { backup: ["导出了 115 局 · 38.2 MB", "没导入成：不是海猴通鉴的备份"], ..Lists::default() };
+    shoot(&dir, "settings-backup", &live, &backed, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
+    // the map under its other two names, beside the clock as in a low window
+    for (which, name) in [(Maps::China, "cn"), (Maps::English, "en")] {
+        shoot(&dir, &format!("focus-{name}"), &live, &d, View { size: (840.0, 440.0), prefs: Prefs { maps: which, ..Default::default() }, ..base }, None);
+    }
+    // the first two minutes: WG偏心率 as the big figure, the forecast under it
+    let mut opening = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut opening);
+    let frame = opening.frame.as_mut().unwrap();
+    (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true }));
+    shoot(&dir, "opening", &opening, &d, View { size: (840.0, 440.0), ..base }, None);
+    let p = mini(&live, &View { size: MINI, ..base }, &Approx);
+    std::fs::write(dir.join("mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "writes PNG; run by hand to inspect a seen hidden player"]
+fn render_a_seen_hidden_player() {
+    let dir = shots_dir();
+    let mut b = fixture();
+    b.enemies.players[2].seen = Some(Seen { n: 3, pct: 0.3, pr: Some(SeenPr { estimate: 1184.6, low: 701.0, high: 1546.0 }) });
+    let mut live = Model { battle: Some(b), ..Default::default() };
+    play(&mut live);
+    let v = View { size: (840.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 2)), ..Default::default() };
+    shoot(&dir, "roster-seen", &live, &Lists::default(), v, None);
+}
+/// 设置 with its two update rows, and the window about a newer release: asking, fetching, and refused.
+#[test]
+#[ignore = "writes PNGs; run by hand after a change of the update window"]
+fn render_the_update_window() {
+    let dir = shots_dir();
+    let notes = ["修了对局结束后伤害不更新的问题", "设置里新增自动更新", "启动更快"];
+    let r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "0.1.1", "exe": "radar-app.exe", "size": 8_252_416, "sha256": "", "notes": notes, "sig": ""})).unwrap();
+    let (none, found) = (Lists::default(), Lists { release: Some(&r), ..Lists::default() });
+    let base = View { scale: 1.0, size: (840.0, 440.0), ..Default::default() };
+    let m = Model::default();
+    shoot(&dir, "update-settings-latest", &m, &none, View { tab: Tab::Settings, update: Update::Latest, ..base }, None);
+    shoot(&dir, "update-settings-found", &m, &found, View { tab: Tab::Settings, update: Update::Found, ..base }, None);
+    for (name, update) in [("asking", Update::Asking), ("loading", Update::Loading(3_400_000)), ("broken", Update::Broken(crate::update::BROKEN))] {
+        shoot(&dir, &format!("update-{name}"), &m, &found, View { update, ..base }, Some(440.0));
+    }
+    let p = mini(&m, &View { size: MINI, update: Update::Found, ..base }, &Approx);
+    std::fs::write(dir.join("update-mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+}

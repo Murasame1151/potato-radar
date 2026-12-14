@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" rx="205" fill="#d9762b"/>
+
+  <!-- Large flat pale cream sun disc behind monkey & curled tail -->
+  <circle cx="512" cy="354" r="256" fill="#f4e7cf"/>
+
+  <!-- Single connected near-black navy silhouette -->
+  <g fill="#101c28">
+    <!-- Asymmetric plump lumpy potato hull (smaller aft/left, fatter bow/right, smooth organic dent) -->
+    <path d="M 116 610
+             C 116 564, 144 538, 190 536
+             C 246 534, 304 536, 356 530
+             C 404 524, 438 506, 492 508
+             C 564 510, 660 518, 756 528
+             C 818 534, 864 550, 886 584
+             C 906 614, 904 656, 888 696
+             C 868 746, 814 776, 740 782
+             C 684 786, 624 770, 558 748
+             C 504 730, 464 716, 414 716
+             C 364 716, 312 726, 244 714
+             C 164 700, 116 662, 116 610 Z"/>
+
+    <!-- Superstructure: stepped bridge, thin mast, two yards -->
+    <path d="M 140 572 V 468 H 158 V 426 H 146 V 408 H 172 V 352 H 158 V 334 H 184 V 306 H 170 V 292
+             H 184 V 262 H 198 V 292 H 212 V 306 H 198 V 334 H 224 V 352 H 210 V 408 H 236 V 426
+             H 224 V 468 H 246 V 572 Z"/>
+
+    <!-- Stoic seated monkey facing right -->
+    <path d="M 384 530
+             C 374 470, 378 402, 406 350
+             C 420 324, 428 302, 430 278
+             C 412 276, 398 260, 398 238
+             C 398 214, 416 198, 438 202
+             C 448 176, 476 160, 514 164
+             C 548 168, 564 186, 568 206
+             C 574 212, 574 220, 558 226
+             C 554 232, 556 238, 562 242
+             C 582 246, 598 256, 598 274
+             C 598 290, 584 298, 564 298
+             C 550 308, 532 314, 510 314
+             C 502 328, 506 346, 518 364
+             C 544 398, 566 436, 576 456
+             C 586 474, 586 508, 574 526
+             L 384 530 Z"/>
+
+    <!-- Monkey's long curled tail -->
+    <path d="M 400 522
+             C 334 526, 272 496, 260 426
+             C 248 358, 280 298, 332 300
+             C 366 302, 382 332, 368 366
+             C 358 388, 334 392, 322 380
+             C 312 370, 316 352, 330 348
+             C 340 346, 342 332, 328 328
+             C 302 322, 286 364, 296 416
+             C 306 468, 350 492, 404 492 Z"/>
+
+    <!-- Heavy twin-gun naval turret in front of monkey -->
+    <path d="M 616 534
+             L 628 434
+             L 724 426
+             L 764 456
+             L 768 536 Z"/>
+
+    <!-- Upper thick gun barrel (kept inside central 80% <= 912) -->
+    <path d="M 740 432 L 896 400 L 902 432 L 746 464 Z"/>
+    <!-- Lower thick gun barrel (kept inside central 80% <= 912) -->
+    <path d="M 748 498 L 904 466 L 910 498 L 754 530 Z"/>
+  </g>
+
+  <!-- Negative-space cutouts -->
+  <!-- 1. Anatomical arm-to-chest window inside sun disc -->
+  <path d="M 504 422
+           C 518 432, 534 452, 538 474
+           C 522 480, 502 478, 492 466
+           C 488 450, 492 432, 504 422 Z" fill="#f4e7cf"/>
+
+  <!-- 2. Clean irregular potato eyes in background orange (#d9762b), varied sizes -->
+  <g fill="#d9762b">
+    <!-- Eye 1: left-upper-mid, medium curved dimple -->
+    <path d="M 206 629
+             C 210 615, 234 612, 247 620
+             C 254 624, 250 636, 236 635
+             C 225 634, 217 639, 210 636
+             C 206 634, 205 632, 206 629 Z"/>
+    <!-- Eye 2: center-lower, small subtle bud -->
+    <path d="M 410 672
+             C 415 662, 434 663, 443 672
+             C 447 677, 438 685, 424 683
+             C 414 682, 408 677, 410 672 Z"/>
+    <!-- Eye 3: right-belly, largest organic kidney dimple -->
+    <path d="M 618 696
+             C 624 679, 654 676, 670 688
+             C 678 694, 670 708, 652 706
+             C 640 704, 632 710, 622 705
+             C 617 702, 616 699, 618 696 Z"/>
+    <!-- Eye 4: far-right-cheek, small-medium tilted dimple -->
+    <path d="M 780 644
+             C 783 632, 802 628, 814 635
+             C 820 639, 814 650, 798 651
+             C 786 652, 778 649, 780 644 Z"/>
+  </g>
+
+  <!-- Two bold, broad wave lines with wide vertical gap -->
+  <g fill="none" stroke="#101c28" stroke-width="30" stroke-linecap="round">
+    <path d="M 152 812 Q 320 782, 500 812 T 876 806"/>
+    <path d="M 252 886 Q 410 858, 570 886 T 808 882"/>
+  </g>
+</svg>

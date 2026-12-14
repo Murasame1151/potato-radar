@@ -1,0 +1,208 @@
+//! radar-cli [ARENA_OR_REPLAY] [--game DIR] [--region ASIA|NA|EU] [--karma] [--yuyuko] [--force] [--pretty]
+//! Without a file, uses the newest tempArenaInfo.json of the detected game.
+//! Players looked up in the last 6 hours come from the cache; `--force` ignores it.
+//!
+//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal]
+//! Stays running for the UI: whenever the game starts a battle it builds the battle view (with the
+//!   GET /battle -> the current (or last) battle view, 204 before the first battle
+//!   GET /live   -> the latest live line (same shape as `watch`), 204 until the battle has started
+//!   GET /frames -> every live line of this battle so far, as a JSON array (for a UI opened mid-battle)
+//!   GET /history -> every battle in live-log, newest first: {id, battle, result, duration}; result
+//!                   ("win"/"loss"/"draw") and duration (s) are null until the finished replay has them
+//!   GET /history/<id>/curve -> [[sec, p], ...]; /history/<id>/players -> every player's damage, sinking and
+//!                   战犯 mark at the end (204 when the log has none). Damage is what the client saw, then the
+//!                   real one (`exact`) as soon as the finished replay is there; /live gets that as a last line
+//!   GET /recent -> the player's recent random battles, from recent.jsonl after taking in new replays:
+//!                   {summary: {periods, days, verdicts}, battles: {id: the card row with its verdict},
+//!                   ships: {id: {name, tier, kind, nation}}, now, syncing} (local time; empty battles before the
+//!                   first). Never waits for a sync: while one runs it answers from the rows so far, `syncing: true`
+//!                   then has `import: {phase: "parse"|"fill", done, total, waiting: [id]}` until it is done
+//!   POST /backup/export, /backup/import (body: the zip's path) -> the user's own records to a zip, and one merged in
+//!   POST /refresh -> asks again, at once, for the players of this battle whose lookup failed (202; they show
+//!                   as pending in /battle). Only for the app's own page: any other Origin gets 403
+//! Players whose lookup failed for a passing reason are also asked for again by themselves, 10 s after the
+//! last round ended and at most three times.
+//! Every battle is also kept as %LOCALAPPDATA%\potato-radar\live-log\<yyyymmdd_hhmmss>.jsonl: the battle
+//! view first, then every live line. The name is the finished replay's prefix, so predictions can be
+//! compared with results later. Once the battle is over the log is packed into <yyyymmdd_hhmmss>.pack
+//!
+//! radar-cli unpack LIVE_LOG_DIR_OR_PACK OUT_DIR
+//! Packed logs as the JSONL they were made from, into OUT_DIR, for tools that read the lines themselves.
+//!
+//! radar-cli watch [ARENA_OR_REPLAY] [--stream FILE] [options above]
+//! Follows the battle being played: one JSON line per update of the game's temp.wowsreplay (`--stream`,
+//! by default the one beside the arena file) with the live state, the win probability and the weight of
+//! every ship and capture point. Ends when the game empties the file at battle end.
+//!
+//! radar-cli simulate REPLAY OUT [--speed N]
+//! Writes a finished replay's packet stream to OUT the way the game writes temp.wowsreplay, N times
+//! faster than it was played (default 30), then empties it. For trying `watch` without a battle:
+//! `radar-cli watch REPLAY --stream OUT`.
+mod backup;
+mod feed;
+mod http;
+mod import;
+mod learn;
+mod one_battle;
+mod serve;
+
+use anyhow::{bail, Context, Result};
+use feed::{LiveFeed, Plans, Poll};
+use radar_core::plan_a::{self, seat};
+use radar_core::{arena, battle, cache, expected, fetch, game, live, ships, win};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The whole command line, also run by radar-app: the window starts its own exe again with `serve`.
+#[tokio::main]
+pub async fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1).peekable();
+    let mode = args.next_if(|a| a == "watch" || a == "simulate" || a == "serve" || a == "unpack").unwrap_or_default();
+    let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, 5174u16);
+    let mut personal = false;
+    let mut opts = fetch::Options::default();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--game" => game_dir = args.next().map(PathBuf::from),
+            "--region" => region = Some(game::Region::parse(&args.next().unwrap_or_default()).context("区服只能是 ASIA/NA/EU/RU")?),
+            "--karma" => opts.karma = true,
+            "--yuyuko" => opts.yuyuko = true,
+            "--model" => opts.mode = args.next().as_deref().and_then(plan_a::Mode::parse).context("--model 只能是 noapi 或 full")?,
+            "--personal" => personal = true,
+            "--force" => force = true,
+            "--pretty" => pretty = true,
+            "--stream" => stream = args.next().map(PathBuf::from),
+            "--speed" => speed = args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).context("--speed 要一个正数")?,
+            "--port" => port = args.next().and_then(|v| v.parse().ok()).context("--port 要一个端口号")?,
+            s if s.starts_with("--") => bail!("未知参数 {s}"),
+            _ => files.push(PathBuf::from(a)),
+        }
+    }
+    if mode == "simulate" {
+        let [replay, out] = files.as_slice() else { bail!("用法: radar-cli simulate REPLAY OUT [--speed N]") };
+        return simulate(replay, out, speed);
+    }
+    if mode == "unpack" {
+        let [from, to] = files.as_slice() else { bail!("用法: radar-cli unpack <live-log 目录或 .pack 文件> <输出目录>") };
+        return unpack(from, to);
+    }
+    let game_dir = game_dir.or_else(|| game::discover_games().into_iter().next());
+    let data = radar_core::data::dir();
+    std::fs::create_dir_all(&data)?;
+    if mode == "serve" {
+        let game_dir = game_dir.context("找不到游戏目录，请用 --game 指定")?;
+        let region = match region {
+            Some(r) => r,
+            None => game::detect_region(&game_dir)?,
+        };
+        return serve::serve(&game_dir, region, &data, opts, port, personal).await;
+    }
+    let file = match files.into_iter().next() {
+        Some(f) => f,
+        None => game::latest_arena(game_dir.as_deref().context("找不到游戏目录，请用 --game 指定")?).context("replays 下没有 tempArenaInfo.json")?.0,
+    };
+    let region = match region {
+        Some(r) => r,
+        None => game::detect_region(game_dir.as_deref().context("找不到游戏目录，请用 --game 或 --region 指定")?)?,
+    };
+
+    let started = Instant::now();
+    let (arena, view) = load_battle(&file, region, &data, opts, force, mode != "watch").await?;
+    eprintln!("{} | {:?} | {} 人 | {:.1}s", file.display(), region, arena.vehicles.len(), started.elapsed().as_secs_f64());
+    if mode == "watch" {
+        let models = models_dir(&data);
+        let plan = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型: {e:#}")).ok();
+        let mut feed = LiveFeed::open(&arena, &view, &models, Some(&stream.unwrap_or_else(|| file.with_file_name("temp.wowsreplay"))), &data.join("expected.json"), plan.map(|p| (p, seat::Session::default(), None)))?;
+        loop {
+            match feed.poll()? {
+                Poll::Ended => {
+                    eprintln!("对局结束");
+                    return Ok(());
+                }
+                Poll::Line(line) => println!("{line}"),
+                Poll::Idle => {}
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    println!("{}", if pretty { serde_json::to_string_pretty(&view)? } else { serde_json::to_string(&view)? });
+    Ok(())
+}
+
+/// Every packed log in the folder `from`, or the one file, as the JSONL it was made from, into the folder `to`.
+fn unpack(from: &Path, to: &Path) -> Result<()> {
+    let packed = |p: &PathBuf| p.extension().is_some_and(|x| x == "pack");
+    let files: Vec<PathBuf> = if from.is_dir() { std::fs::read_dir(from)?.flatten().map(|e| e.path()).filter(packed).collect() } else { vec![from.into()] };
+    std::fs::create_dir_all(to)?;
+    for file in &files {
+        let jsonl = radar_core::log_pack::unpack(&std::fs::read(file)?).with_context(|| file.display().to_string())?;
+        std::fs::write(to.join(file.with_extension("jsonl").file_name().context("没有文件名")?), jsonl)?;
+    }
+    eprintln!("{} 份日志解到 {}", files.len(), to.display());
+    Ok(())
+}
+
+/// exported. The win models are in the win module.
+fn models_dir(data: &Path) -> PathBuf {
+    std::env::var_os("RADAR_MODELS").map(Into::into).unwrap_or_else(|| data.join("model").join("export"))
+}
+
+/// What completing the ship catalogue and downloading the expected values came to: failures are logged, and
+/// without expected values the rows go unscored.
+fn completed(filled: Result<()>, expected: Result<expected::ExpectedMap>) -> expected::ExpectedMap {
+    if let Err(e) = filled {
+        eprintln!("船表补全失败: {e:#}");
+    }
+    expected.unwrap_or_else(|e| {
+        eprintln!("{e:#}");
+        Default::default()
+    })
+}
+
+/// The arena's map name as the win models know it.
+fn map_id(arena: &arena::Arena) -> &str {
+    arena.map_name.as_deref().unwrap_or_default().trim_start_matches("spaces/")
+}
+
+/// Arena file -> battle view: ship catalogue, expected values and player stats (cached), then the scores.
+/// `with_win` adds the pre-battle win rate.
+async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch::Options, force: bool, with_win: bool) -> Result<(arena::Arena, battle::BattleView)> {
+    let arena = arena::read_arena(file)?;
+    let clients = fetch::Clients::new()?;
+    let mut catalog = ships::Catalog::load(Some(data.join("ships-extra.json")));
+    let mut players = cache::PlayerCache::load(Some(data.join("players.json")));
+    let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
+    let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+    let expected_file = data.join("expected.json");
+    let (filled, expected, raws) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file), cache::fetch_cached(&clients, region, &names, opts, &mut players, force));
+    let expected = completed(filled, expected);
+    if let Err(e) = players.save() {
+        eprintln!("玩家缓存保存失败: {e:#}");
+    }
+    let mut view = battle::build(&arena, region, raws, &catalog, &expected);
+    if with_win {
+        view.win = win::predict(&view, map_id(&arena));
+    }
+    Ok((arena, view))
+}
+
+fn simulate(replay: &Path, out: &Path, speed: f64) -> Result<()> {
+    const BURST_S: f32 = 2.0; // the game appends about every 2 s of play
+    let (_, stream) = live::replay::read(replay)?;
+    let mut file = std::fs::File::create(out)?;
+    let (mut pos, mut written, mut due) = (0, 0, BURST_S);
+    while let Some(p) = live::replay::next_packet(&stream, &mut pos) {
+        if p.time >= due {
+            // stop a few bytes short: the real file does not grow on packet boundaries either
+            let end = pos.saturating_sub(7).max(written);
+            file.write_all(&stream[written..end])?;
+            (written, due) = (end, p.time + BURST_S);
+            std::thread::sleep(Duration::from_secs_f64(BURST_S as f64 / speed));
+        }
+    }
+    file.write_all(&stream[written..])?;
+    std::thread::sleep(Duration::from_secs(2));
+    file.set_len(0)?;
+    Ok(())
+}

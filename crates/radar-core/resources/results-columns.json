@@ -1,0 +1,202 @@
+{
+ "13.10": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 412
+ },
+ "13.11": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 412
+ },
+ "14.0": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 412
+ },
+ "14.2": {
+  "len": 484,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 411
+ },
+ "14.3": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 411
+ },
+ "14.4": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 411
+ },
+ "14.5": {
+  "len": 485,
+  "hits_main_ap": 62,
+  "raw_exp": 388,
+  "killer_db_id": 393,
+  "killer_weapon": 395,
+  "damage": 411
+ },
+ "14.6": {
+  "len": 500,
+  "hits_main_ap": 65,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "14.7": {
+  "len": 498,
+  "hits_main_ap": 65,
+  "raw_exp": 401,
+  "killer_db_id": 406,
+  "killer_weapon": 408,
+  "damage": 424
+ },
+ "14.8": {
+  "len": 498,
+  "hits_main_ap": 65,
+  "raw_exp": 401,
+  "killer_db_id": 406,
+  "killer_weapon": 408,
+  "damage": 424
+ },
+ "14.9": {
+  "len": 498,
+  "hits_main_ap": 65,
+  "raw_exp": 401,
+  "killer_db_id": 406,
+  "killer_weapon": 408,
+  "damage": 424
+ },
+ "14.10": {
+  "len": 506,
+  "hits_main_ap": 66,
+  "raw_exp": 406,
+  "killer_db_id": 411,
+  "killer_weapon": 413,
+  "damage": 429
+ },
+ "14.11": {
+  "len": 506,
+  "hits_main_ap": 66,
+  "raw_exp": 406,
+  "killer_db_id": 411,
+  "killer_weapon": 413,
+  "damage": 429
+ },
+ "15.0": {
+  "len": 506,
+  "hits_main_ap": 66,
+  "raw_exp": 406,
+  "killer_db_id": 411,
+  "killer_weapon": 413,
+  "damage": 429
+ },
+ "15.1": {
+  "len": 503,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.2": {
+  "len": 503,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.3": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.4": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.5": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.6": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.7": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.8": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.9": {
+  "len": 538,
+  "hits_main_ap": 66,
+  "raw_exp": 403,
+  "killer_db_id": 408,
+  "killer_weapon": 410,
+  "damage": 426
+ },
+ "15.10": {
+  "len": 550,
+  "hits_main_ap": 68,
+  "raw_exp": 415,
+  "killer_db_id": 420,
+  "killer_weapon": 422,
+  "damage": 438
+ },
+ "15.11": {
+  "len": 550,
+  "hits_main_ap": 68,
+  "raw_exp": 415,
+  "killer_db_id": 420,
+  "killer_weapon": 422,
+  "damage": 438
+ }
+}

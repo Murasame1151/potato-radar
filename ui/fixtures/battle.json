@@ -1,0 +1,580 @@
+{
+  "region": "ASIA",
+  "map": "42_Neighbors",
+  "mode": "pvp",
+  "date_time": "10.12.2026 06:47:16",
+  "allies": {
+    "players": [
+      {
+        "name": "Player_04",
+        "clan_tag": "TAG07",
+        "account_id": "2900000241",
+        "is_self": false,
+        "ship": {
+          "id": "3321837392",
+          "name": "Nuit Polaire",
+          "tier": 8,
+          "kind": "Battleship",
+          "nation": "france"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 410,
+          "win_rate": 41.951219512195124,
+          "avg_damage": 8961.870731707317,
+          "survival": 7.317073170731708,
+          "pr": 97.52760333976673,
+          "solo_battles": 410,
+          "solo_win_rate": 41.951219512195124,
+          "avg_tier": 8.475609756097562,
+          "battles_band": 0,
+          "win_rate_band": 0,
+          "damage_band": 0,
+          "pr_band": 0
+        },
+        "ship_stats": {
+          "battles": 67,
+          "win_rate": 32.83582089552239,
+          "avg_damage": 10249.805970149253,
+          "avg_frags": 0.014925373134328358,
+          "survival": 1.492537313432836,
+          "win_rate_adj": 36.731290389826974,
+          "damage_ratio_adj": 0.1469650351022954,
+          "win_rate_band": 0,
+          "damage_band": 0
+        },
+        "score": 34.822319432446065,
+        "score_band": 0,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": true
+        }
+      },
+      {
+        "name": "Player_02",
+        "clan_tag": "TAG01",
+        "account_id": "2900000026",
+        "is_self": true,
+        "ship": {
+          "id": "3552524080",
+          "name": "Bismarck '41",
+          "tier": 8,
+          "kind": "Battleship",
+          "nation": "germany"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 309,
+        "recent": {
+          "days": 1,
+          "battles": 3,
+          "win_rate": 33.33,
+          "avg_damage": 151383.0,
+          "pr": 2952.0
+        },
+        "overall": {
+          "battles": 19390,
+          "win_rate": 61.0881897885508,
+          "avg_damage": 71306.8625580196,
+          "survival": 52.723053120165034,
+          "pr": 1889.7696431908223,
+          "solo_battles": 8815,
+          "solo_win_rate": 59.19455473624504,
+          "avg_tier": 7.678930851639433,
+          "battles_band": 4,
+          "win_rate_band": 6,
+          "damage_band": 4,
+          "pr_band": 5
+        },
+        "ship_stats": {
+          "battles": 2,
+          "win_rate": 0.0,
+          "avg_damage": 156777.0,
+          "avg_frags": 1.5,
+          "survival": 0.0,
+          "win_rate_adj": 56.917841092543306,
+          "damage_ratio_adj": 1.477995270857236,
+          "win_rate_band": 5,
+          "damage_band": 4
+        },
+        "score": 1927.9020072541334,
+        "score_band": 5,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_01",
+        "clan_tag": "TAG10",
+        "account_id": "2900000245",
+        "is_self": false,
+        "ship": {
+          "id": "4255037136",
+          "name": "Atago",
+          "tier": 8,
+          "kind": "Cruiser",
+          "nation": "japan"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 3101,
+          "win_rate": 38.95517574975814,
+          "avg_damage": 12052.80393421477,
+          "survival": 5.804579168010319,
+          "pr": 63.73066808293015,
+          "solo_battles": 3056,
+          "solo_win_rate": 39.16884816753927,
+          "avg_tier": 7.924217994195421,
+          "battles_band": 1,
+          "win_rate_band": 0,
+          "damage_band": 0,
+          "pr_band": 0
+        },
+        "ship_stats": {
+          "battles": 1720,
+          "win_rate": 38.48837209302326,
+          "avg_damage": 6940.035465116279,
+          "avg_frags": 0.0436046511627907,
+          "survival": 2.383720930232558,
+          "win_rate_adj": 38.507594581003936,
+          "damage_ratio_adj": 0.18445082998354992,
+          "win_rate_band": 0,
+          "damage_band": 0
+        },
+        "score": 42.903189615058785,
+        "score_band": 0,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": true
+        }
+      },
+      {
+        "name": "Player_07",
+        "clan_tag": "TAG03",
+        "account_id": "2900000190",
+        "is_self": false,
+        "ship": {
+          "id": "4277057328",
+          "name": "Admiral Scheer",
+          "tier": 7,
+          "kind": "Cruiser",
+          "nation": "germany"
+        },
+        "status": "hidden",
+        "error": null,
+        "karma": null,
+        "recent": null,
+        "overall": null,
+        "ship_stats": null,
+        "score": null,
+        "score_band": null,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_08",
+        "clan_tag": "TAG08",
+        "account_id": "2900000314",
+        "is_self": false,
+        "ship": {
+          "id": "4181604048",
+          "name": "Akizuki",
+          "tier": 8,
+          "kind": "Destroyer",
+          "nation": "japan"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 15,
+        "recent": {
+          "days": 8,
+          "battles": 121,
+          "win_rate": 51.24,
+          "avg_damage": 84976.0,
+          "pr": 1500.0
+        },
+        "overall": {
+          "battles": 8338,
+          "win_rate": 53.34612616934517,
+          "avg_damage": 86965.83821060206,
+          "survival": 43.91940513312545,
+          "pr": 1532.7966446892556,
+          "solo_battles": 7844,
+          "solo_win_rate": 53.12340642529322,
+          "avg_tier": 9.258579313654907,
+          "battles_band": 2,
+          "win_rate_band": 3,
+          "damage_band": 3,
+          "pr_band": 3
+        },
+        "ship_stats": {
+          "battles": 47,
+          "win_rate": 42.5531914893617,
+          "avg_damage": 38729.51063829787,
+          "avg_frags": 0.5319148936170213,
+          "survival": 21.27659574468085,
+          "win_rate_adj": 48.0017558893264,
+          "damage_ratio_adj": 1.079103467744082,
+          "win_rate_band": 1,
+          "damage_band": 2
+        },
+        "score": 1191.8622775333065,
+        "score_band": 2,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_10",
+        "clan_tag": "TAG04",
+        "account_id": "2900000238",
+        "is_self": false,
+        "ship": {
+          "id": "3667801296",
+          "name": "Loyang B",
+          "tier": 8,
+          "kind": "Destroyer",
+          "nation": "pan_asia"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 368,
+          "win_rate": 47.28260869565217,
+          "avg_damage": 25534.467391304348,
+          "survival": 32.608695652173914,
+          "pr": 751.7637276887067,
+          "solo_battles": 367,
+          "solo_win_rate": 47.13896457765667,
+          "avg_tier": 6.319559228650138,
+          "battles_band": 0,
+          "win_rate_band": 1,
+          "damage_band": 1,
+          "pr_band": 1
+        },
+        "ship_stats": {
+          "battles": 60,
+          "win_rate": 53.333333333333336,
+          "avg_damage": 15526.483333333334,
+          "avg_frags": 0.3333333333333333,
+          "survival": 30.0,
+          "win_rate_adj": 50.51771117166213,
+          "damage_ratio_adj": 0.616972185007082,
+          "win_rate_band": 2,
+          "damage_band": 0
+        },
+        "score": 579.5488939329741,
+        "score_band": 0,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      }
+    ],
+    "avg_score": 755.4077375535838,
+    "avg_win_rate": 48.524663983100275,
+    "avg_damage_ratio": 0.7010973577388491
+  },
+  "enemies": {
+    "players": [
+      {
+        "name": "Player_03",
+        "clan_tag": "TAG12",
+        "account_id": "2900000231",
+        "is_self": false,
+        "ship": {
+          "id": "3321837392",
+          "name": "Nuit Polaire",
+          "tier": 8,
+          "kind": "Battleship",
+          "nation": "france"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 4865,
+          "win_rate": 45.20041109969168,
+          "avg_damage": 37312.74450154162,
+          "survival": 33.54573484069887,
+          "pr": 640.5216323003915,
+          "solo_battles": 4859,
+          "solo_win_rate": 45.23564519448446,
+          "avg_tier": 8.148309479361128,
+          "battles_band": 1,
+          "win_rate_band": 0,
+          "damage_band": 1,
+          "pr_band": 0
+        },
+        "ship_stats": {
+          "battles": 1,
+          "win_rate": 100.0,
+          "avg_damage": 61430.0,
+          "avg_frags": 1.0,
+          "survival": 0.0,
+          "win_rate_adj": 46.30945607302398,
+          "damage_ratio_adj": 0.7116280455152202,
+          "win_rate_band": 0,
+          "damage_band": 1
+        },
+        "score": 694.6585715006926,
+        "score_band": 0,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_09",
+        "clan_tag": "TAG05",
+        "account_id": "2900000312",
+        "is_self": false,
+        "ship": {
+          "id": "3321837392",
+          "name": "Nuit Polaire",
+          "tier": 8,
+          "kind": "Battleship",
+          "nation": "france"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 841,
+          "win_rate": 50.059453032104635,
+          "avg_damage": 41575.161712247325,
+          "survival": 32.10463733650416,
+          "pr": 1359.1826669095185,
+          "solo_battles": 841,
+          "solo_win_rate": 50.059453032104635,
+          "avg_tier": 6.560047562425684,
+          "battles_band": 0,
+          "win_rate_band": 2,
+          "damage_band": 2,
+          "pr_band": 3
+        },
+        "ship_stats": {
+          "battles": 1,
+          "win_rate": 100.0,
+          "avg_damage": 45843.0,
+          "avg_frags": 1.0,
+          "survival": 0.0,
+          "win_rate_adj": 51.03867944323984,
+          "damage_ratio_adj": 1.057311429171032,
+          "win_rate_band": 2,
+          "damage_band": 2
+        },
+        "score": 1361.9108798279553,
+        "score_band": 3,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_11",
+        "clan_tag": "TAG06",
+        "account_id": "2900000427",
+        "is_self": false,
+        "ship": {
+          "id": "4276008720",
+          "name": "Jaarsveld",
+          "tier": 8,
+          "kind": "Cruiser",
+          "nation": "netherlands"
+        },
+        "status": "hidden",
+        "error": null,
+        "karma": null,
+        "recent": null,
+        "overall": null,
+        "ship_stats": null,
+        "score": null,
+        "score_band": null,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_05",
+        "clan_tag": "TAG02",
+        "account_id": "2900000040",
+        "is_self": false,
+        "ship": {
+          "id": "4288591856",
+          "name": "Atlanta",
+          "tier": 7,
+          "kind": "Cruiser",
+          "nation": "usa"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": null,
+        "overall": {
+          "battles": 15631,
+          "win_rate": 43.074659330816964,
+          "avg_damage": 25883.569509308425,
+          "survival": 26.588190134988164,
+          "pr": 358.65117458287114,
+          "solo_battles": 15631,
+          "solo_win_rate": 43.074659330816964,
+          "avg_tier": 8.164672765657988,
+          "battles_band": 4,
+          "win_rate_band": 0,
+          "damage_band": 0,
+          "pr_band": 0
+        },
+        "ship_stats": {
+          "battles": 2013,
+          "win_rate": 49.031296572280176,
+          "avg_damage": 22620.57128663686,
+          "avg_frags": 0.4267262791852956,
+          "survival": 29.11077993045206,
+          "win_rate_adj": 48.88692824359712,
+          "damage_ratio_adj": 0.7648219177191932,
+          "win_rate_band": 1,
+          "damage_band": 1
+        },
+        "score": 757.9628266612591,
+        "score_band": 1,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_06",
+        "clan_tag": "TAG11",
+        "account_id": "2900000103",
+        "is_self": false,
+        "ship": {
+          "id": "4181604048",
+          "name": "Akizuki",
+          "tier": 8,
+          "kind": "Destroyer",
+          "nation": "japan"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 0,
+        "recent": {
+          "days": 5,
+          "battles": 17,
+          "win_rate": 58.82,
+          "avg_damage": 53498.0,
+          "pr": 1874.0
+        },
+        "overall": {
+          "battles": 30777,
+          "win_rate": 52.471001072229264,
+          "avg_damage": 44241.489521395844,
+          "survival": 29.20687526399584,
+          "pr": 1187.882753686251,
+          "solo_battles": 27843,
+          "solo_win_rate": 52.5805408899903,
+          "avg_tier": 7.76638595116856,
+          "battles_band": 5,
+          "win_rate_band": 3,
+          "damage_band": 2,
+          "pr_band": 2
+        },
+        "ship_stats": {
+          "battles": 2563,
+          "win_rate": 54.70152165431136,
+          "avg_damage": 42674.31837690207,
+          "avg_frags": 0.925477955520874,
+          "survival": 30.74522044479126,
+          "win_rate_adj": 54.660936488518765,
+          "damage_ratio_adj": 1.1335333000628722,
+          "win_rate_band": 4,
+          "damage_band": 2
+        },
+        "score": 1440.5300453685738,
+        "score_band": 3,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      },
+      {
+        "name": "Player_12",
+        "clan_tag": "TAG09",
+        "account_id": "2900000404",
+        "is_self": false,
+        "ship": {
+          "id": "4275975504",
+          "name": "Cuauhtémoc",
+          "tier": 8,
+          "kind": "Destroyer",
+          "nation": "pan_america"
+        },
+        "status": "ready",
+        "error": null,
+        "karma": 1,
+        "recent": null,
+        "overall": {
+          "battles": 336,
+          "win_rate": 44.642857142857146,
+          "avg_damage": 24492.247023809523,
+          "survival": 38.98809523809524,
+          "pr": 708.5685965711444,
+          "solo_battles": 336,
+          "solo_win_rate": 44.642857142857146,
+          "avg_tier": 5.907738095238095,
+          "battles_band": 0,
+          "win_rate_band": 0,
+          "damage_band": 1,
+          "pr_band": 0
+        },
+        "ship_stats": {
+          "battles": 4,
+          "win_rate": 50.0,
+          "avg_damage": 10698.5,
+          "avg_frags": 0.25,
+          "survival": 25.0,
+          "win_rate_adj": 45.03968253968254,
+          "damage_ratio_adj": 0.6189195179846118,
+          "win_rate_band": 0,
+          "damage_band": 0
+        },
+        "score": 604.208379536885,
+        "score_band": 0,
+        "flags": {
+          "division_carried": false,
+          "seal_club": false,
+          "afk_bot": false
+        }
+      }
+    ],
+    "avg_score": 971.8541405790733,
+    "avg_win_rate": 47.089676335539934,
+    "avg_damage_ratio": 0.8572428420905858
+  }
+}

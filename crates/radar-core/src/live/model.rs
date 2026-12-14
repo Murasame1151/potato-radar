@@ -1,0 +1,227 @@
+use super::alerts::{Alert, Who};
+use super::decoder::{Decoder, RawSnap, Snap, Zone};
+use super::due;
+use crate::win::{Players, Token};
+use anyhow::{bail, Result};
+use radar_model_sys::{call, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, RichSnap, Thresholds};
+use serde::Serialize;
+use std::collections::HashMap;
+
+pub use radar_model_sys::{Own, Risk, ShipWeight, ZoneWeight};
+
+/// One player of the running battle, whether or not his stats are known.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlayerNow {
+    pub account: Option<i64>,
+    /// Damage dealt to the enemy. The client does not see every hit, so it is at least this much unless `exact`.
+    pub damage: i64,
+    /// The user's own, which the server reports in full, and everyone's once the battle is settled (`history::Settler`).
+    pub exact: bool,
+    /// Battle second he was sunk.
+    pub sunk: Option<i64>,
+    /// `Blame::judge`.
+    pub blame: Option<[f64; 2]>,
+    /// Damage on top of `damage` for the ships he sank: the blow that sinks a ship comes without a damage record
+    /// (`Decoder::credit`). 0 for the user, whose number is exact.
+    pub credit: i64,
+    /// What he should have dealt by now, as far as the client can see it; `damage + credit` over it, padded
+    /// (`due::live`); 0 red .. 7 rainbow (`due::band`). None for a ship the expected values do not know.
+    pub due: Option<i64>,
+    pub ratio: Option<f64>,
+    pub band: Option<u8>,
+}
+
+/// One line of the watch output.
+#[derive(Debug, Clone, Serialize)]
+pub struct Estimate {
+    /// battleStage: 2 = loading, 1 = countdown, 0 = running, 3 = over; None before the battle logic exists.
+    pub stage: Option<i64>,
+    /// Seconds since the battle started; None unless it is running.
+    pub sec: Option<i64>,
+    /// The user's win probability: the pre-battle number until two minutes in, then the live estimate;
+    /// None once the battle is over.
+    pub p: Option<f64>,
+    /// None while `p` is still the pre-battle number and once the battle is over.
+    pub risk: Option<Risk>,
+    pub my_team: Option<i64>,
+    /// Scores of team 0 and team 1.
+    pub score: [Option<i64>; 2],
+    pub zones: Vec<Zone>,
+    pub players: Vec<PlayerNow>,
+    /// Of the health [the enemy, the user's side] is known to have lost, the share dealt by a named attacker; the
+    /// rest fell on ships out of view, so the other side's damage is that much short (`Decoder::named`).
+    pub named: [Option<f64>; 2],
+    /// None until the roster is in.
+    pub own: Option<Own>,
+    pub ship_weights: Vec<ShipWeight>,
+    pub zone_weights: Vec<ZoneWeight>,
+    /// Who stands out against his own level right now (`LiveModel::alerts`), the most pressing first.
+    pub alerts: Vec<Alert>,
+}
+
+/// The 战犯 mark once the battle is settled (`history::Settler`).
+#[derive(Debug, Clone, Copy)]
+pub struct Blame {
+    /// The mark is judged again by experience once the replay has it.
+    pub after: bool,
+}
+
+impl Blame {
+    /// None without the live model.
+    pub fn load() -> Option<Self> {
+        call::<_, Info>(op::INFO, &()).filter(|i| i.live).map(|i| Self { after: i.blame_after })
+    }
+
+    /// (mark, usual experience) by the experience `xp` of a player sunk at `sunk`.
+    pub fn judge_after(&self, t: &Token, sunk: f64, xp: f64) -> Option<([f64; 2], f64)> {
+        call::<_, Vec<Option<([f64; 2], f64)>>>(op::BLAME_AFTER, &vec![(t.clone(), sunk, xp)])?.pop().flatten()
+    }
+
+    /// Without experience to go by: the settled `damage` clears the live mark (`usual` damage), he did his share after all.
+    pub fn cleared(&self, usual: f64, damage: f64) -> bool {
+        call::<_, bool>(op::BLAME_CLEARED, &(usual, damage)).unwrap_or(false)
+    }
+}
+
+/// One battle followed live: the win module's state for it, and what the frames are worked out from.
+pub struct LiveModel {
+    feed: Feed,
+    m5_done: bool,
+    alerts: Option<Thresholds>,
+}
+
+impl LiveModel {
+    pub fn new() -> Result<Self> {
+        let Some(feed) = Feed::new() else { bail!("没有实况模型") };
+        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten() })
+    }
+
+    /// Everyone's numbers: the estimates to come start from them.
+    pub fn players(&mut self, players: &Players, seats: &HashMap<i64, due::Seat>, who: &HashMap<i64, Who>) -> Result<()> {
+        let seats: Vec<(i64, due::Seat)> = seats.iter().map(|(a, s)| (*a, s.clone())).collect();
+        let who: Vec<(i64, Who)> = who.iter().map(|(a, w)| (*a, w.clone())).collect();
+        self.feed.call::<_, ()>(feed_op::PLAYERS, &(players.clone(), seats, who)).ok_or_else(|| anyhow::anyhow!("实况模型不收这份名单"))
+    }
+
+    pub fn plan(&mut self, mode: crate::plan_a::Mode, personal: bool) -> bool {
+        self.feed.call(feed_op::PLAN, &(mode.index(), personal)).unwrap_or(false)
+    }
+
+    pub fn plan_view(&mut self, view: PlanView) {
+        self.feed.call::<_, ()>(feed_op::PLAN_VIEW, &view);
+    }
+
+    /// The full mode's inputs have come in; `missing` pieces were still missing after every try.
+    pub fn full(&mut self, inputs: &crate::plan_a::seat::FullInputs, missing: usize) -> Vec<Event> {
+        self.feed.call(feed_op::FULL, &(inputs.wire(), missing as u32)).unwrap_or_default()
+    }
+
+    pub fn personal(&mut self, personal: Option<Personal>) {
+        self.feed.call::<_, ()>(feed_op::PERSONAL, &personal);
+    }
+
+    /// The minute-5 model has been worked out, or given up on.
+    pub fn m5_done(&self) -> bool {
+        self.m5_done
+    }
+
+    /// Everything to show for the battle `dec` is following, from its current state (`snaps` its snapshots so far),
+    /// and what to write in the log about it.
+    pub fn estimate(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<(Estimate, Vec<Event>)> {
+        let snap = dec.snapshot();
+        let my_team = dec.me().and_then(|p| p.team);
+        let stage = snap.as_ref().and_then(|s| s.stage);
+        let record = match (snap, my_team) {
+            (Some(snap), Some(_)) => Some(dec.record("", &[snap])?),
+            _ => None,
+        };
+        let sec = record.as_ref().and_then(|r| r.snaps.first()).map(|s| s.0);
+        let mut teams: Vec<i64> = dec.players().iter().filter_map(|p| p.team).collect();
+        teams.sort_unstable();
+        teams.dedup();
+        let fi = FrameIn {
+            stage,
+            my_team,
+            me: dec.me().map(|p| p.id),
+            group: dec.group(),
+            own_damage: dec.own_damage(),
+            named: teams.into_iter().map(|t| (t, dec.named(t))).collect(),
+            players: frame_players(dec),
+            record,
+            m5: (!self.m5_done && sec.is_some_and(|s| s as f64 >= crate::plan_a::M5_S)).then(|| m5_in(dec, snaps)).flatten(),
+        };
+        let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
+        self.m5_done = out.m5_done;
+        Ok((assemble(dec, &fi, &out), out.events.clone()))
+    }
+
+    pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<Vec<Alert>> {
+        let (Some(a), Some(0)) = (&self.alerts, snaps.last().and_then(|s| s.stage)) else { return Ok(Vec::new()) };
+        let samples = dec.samples(snaps)?;
+        let Some(now) = samples.last() else { return Ok(Vec::new()) };
+        let old = samples.iter().rev().find(|s| s.0 as f64 <= now.0 as f64 - a.span);
+        Ok(self.feed.call(feed_op::ALERTS, &(dec.roster(), now.clone(), old.cloned())).unwrap_or_default())
+    }
+}
+
+/// The roster with what the decoder knows of everyone now.
+pub fn frame_players(dec: &Decoder) -> Vec<FramePlayer> {
+    dec.players()
+        .iter()
+        .map(|p| FramePlayer { id: p.id, account: p.account, team: p.team, division: p.division, ship: p.ship, max_hp: p.max_hp, vehicle: p.vehicle, name: p.name.clone(), sunk: dec.sunk(p), credit: dec.credit(p) })
+        .collect()
+}
+
+/// The battle so far for the minute-5 model; None when it cannot be read.
+pub fn m5_in(dec: &Decoder, snaps: &[RawSnap]) -> Option<M5In> {
+    let snaps_out = snaps
+        .iter()
+        .map(|s| RichSnap { stage: s.stage, left: s.left, duration: s.duration, dead: s.dead, ships: s.rich_ships.iter().map(|(v, r)| (*v, *r)).collect(), dealt: s.dealt.iter().map(|(k, d)| (*k, *d)).collect() })
+        .collect();
+    Some(M5In { record: dec.record("", snaps).ok()?, deaths: dec.deaths().to_vec(), snaps: snaps_out })
+}
+
+/// The line of the watch output from the frame and the module's numbers for it.
+fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
+    let mut e = Estimate {
+        stage: fi.stage,
+        sec: None,
+        p: out.p,
+        risk: out.risk,
+        my_team: fi.my_team,
+        score: [None; 2],
+        zones: Vec::new(),
+        players: Vec::new(),
+        named: [None; 2],
+        own: out.own,
+        ship_weights: out.ship_weights.clone(),
+        zone_weights: out.zone_weights.clone(),
+        alerts: Vec::new(),
+    };
+    let (Some(r), Some(my_team)) = (&fi.record, fi.my_team) else { return e };
+    let Some(Snap(sec, s0, s1, zones, _, dealt)) = r.snaps.first().cloned() else { return e };
+    (e.sec, e.score, e.zones) = (Some(sec), [s0, s1], zones);
+    e.players = fi
+        .players
+        .iter()
+        .zip(dealt)
+        .zip(out.players.iter().copied().chain(std::iter::repeat((None, None))))
+        .map(|((p, seen), (blame, judged))| {
+            let exact = fi.own_damage.filter(|_| Some(p.id) == fi.me);
+            PlayerNow {
+                account: p.account,
+                damage: exact.unwrap_or(seen),
+                exact: exact.is_some(),
+                sunk: p.sunk,
+                blame,
+                credit: if exact.is_some() { 0 } else { p.credit },
+                due: judged.map(|j| j.0.round() as i64),
+                ratio: judged.map(|j| j.1),
+                band: judged.map(|j| due::band(j.1, blame.is_some())),
+            }
+        })
+        .collect();
+    e.named = [dec.named(my_team), dec.players().iter().find_map(|p| p.team.filter(|t| *t != my_team)).and_then(|t| dec.named(t))];
+    e
+}
+
