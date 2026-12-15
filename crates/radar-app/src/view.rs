@@ -29,7 +29,7 @@ pub use side::{mini, side_color};
 pub use stats::{GameRow, Got, Lists};
 
 /// The mini panel.
-pub const MINI: (f32, f32) = (260.0, 116.0);
+pub const MINI: (f32, f32) = (260.0, 174.0);
 /// Width of the left column.
 const SIDE: f32 = 280.0;
 /// Room a scrollbar takes; the thumb has 2 left and right of it.

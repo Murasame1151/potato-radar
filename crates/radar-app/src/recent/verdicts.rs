@@ -101,7 +101,8 @@ pub fn reason(b: &Brief) -> String {
     match b.v.as_str() {
         "miracle" => format!("赢了，4 分钟后胜率最低到 {}，绝境翻盘。", pc(b.pmin)),
         "turned" => format!("赢了，胜率曾跌到 {}，裸经验第 {rank} 硬扛回来。", pc(b.pmin)),
-        "hard_carry" => format!("赢了，分房优劣才 {}，你经验全队第一硬C下来。", lean(b.wo)),
+        // user, 2026-12-16: "才区区-46%"
+        "hard_carry" => format!("赢了，分房优劣才区区 {}，你经验全队第一硬C下来。", lean(b.wo)),
         "carry" => "赢了，全队经验拿第一。".into(),
         "sudden_win" => format!("赢了，你 {life} 就沉，躺的。"),
         "steamroll" => format!("赢了，{} 速推，剩 {} 比 {}。", at(b.duration), pair(b.left, 0), pair(b.left, 1)),

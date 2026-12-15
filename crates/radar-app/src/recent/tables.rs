@@ -31,7 +31,8 @@ pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool) -> DayRow
 pub fn day_counts(c: &Card) -> String {
     format!("{} 场 · {} 胜 {} 负", c.total.battles, c.total.wins, c.total.battles - c.total.wins)
 }
-pub const DAY_LINK: &str = "这天战绩 ›";
+/// user, 2026-12-16: "当日详情"
+pub const DAY_LINK: &str = "当日详情 ›";
 
 // ---------- tables ----------
 

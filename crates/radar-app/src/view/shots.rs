@@ -171,8 +171,19 @@ fn render_the_battle_pages() {
     let mut opening = Model { battle: Some(fixture()), ..Default::default() };
     play(&mut opening);
     let frame = opening.frame.as_mut().unwrap();
-    (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true }));
+    (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true, even: Some(1.5e5) }));
     shoot(&dir, "opening", &opening, &d, View { size: (840.0, 440.0), ..base }, None);
+    // after them the column is at its fullest: the share with its bar, what even odds take, the risk line, and an
+    // English map name that leaves the clock no room beside it
+    let frame = opening.frame.as_mut().unwrap();
+    (frame.sec, frame.risk) = (Some(600.0), Some(Risk { ours: 0.1, theirs: 0.2, after: 0.3 }));
+    frame.own.as_mut().unwrap().dealt = 6e4;
+    shoot(&dir, "carry", &opening, &d, View { size: (840.0, 440.0), prefs: Prefs { maps: Maps::English, ..Default::default() }, ..base }, None);
+    // the small window with all its rows: what even odds still take, and an alert
+    let account = opening.battle.as_ref().unwrap().enemies.players[0].account_id.clone().unwrap().parse().unwrap();
+    opening.frame.as_mut().unwrap().alerts = vec![Alert { account, ally: false, kind: "burst".into(), value: 52_000.0 }];
+    let p = mini(&opening, &View { size: MINI, ..base }, &Approx);
+    std::fs::write(dir.join("mini-full-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
     let p = mini(&live, &View { size: MINI, ..base }, &Approx);
     std::fs::write(dir.join("mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
 }

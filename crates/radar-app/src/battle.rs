@@ -199,6 +199,9 @@ pub struct Own {
     pub target: f64,
     pub dealt: f64,
     pub division: bool,
+    /// None in a log from before 2026-12-16.
+    #[serde(default)]
+    pub even: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]

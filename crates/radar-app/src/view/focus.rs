@@ -142,7 +142,7 @@ fn numbers(pen: &mut Pen, m: &Model, b: &Battle, top: f32) -> f32 {
     if let Some(r) = m.weighed().and_then(|f| f.risk.as_ref()) {
         rows.push(("2分钟连沉风险".into(), (pct(Some(r.ours * 100.0), 0), pct(Some(r.theirs * 100.0), 0)), "n_risk"));
     }
-    rows.push(("开局预判".into(), share(m.forecast()), "n_forecast"));
+    rows.push((side::FORECAST.into(), share(m.forecast()), "n_forecast"));
     // a battle from the history has no frame: its line in /recent has the same number (user, 2026-12-15: "加")
     let without = m.frame.as_ref().and_then(|f| f.own.as_ref()).map(|o| o.without).or_else(|| m.brief.as_ref().filter(|_| m.past.is_some())?.wo);
     if let Some(w) = without {

@@ -175,8 +175,10 @@ pub struct Own {
     pub dealt: i64,
     /// Is there a division?
     pub division: bool,
+    /// Damage that brings the battle to even odds (user, 2026-12-16: "按五五开线开工").
+    pub even: f64,
 }
-wire!(Own { with, without, target, dealt, division });
+wire!(Own { with, without, target, dealt, division, even });
 
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]

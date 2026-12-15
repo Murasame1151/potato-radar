@@ -330,7 +330,7 @@ pub(crate) fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, 
 pub(crate) fn sanitize_live(line: &mut serde_json::Value) {
     let Some(live) = line.get_mut("live").and_then(serde_json::Value::as_object_mut) else { return };
     let bad_obj = |v: &serde_json::Value, keys: &[&str]| v.is_object() && keys.iter().any(|k| !v[k].is_number());
-    if live.get("own").is_some_and(|v| bad_obj(v, &["with", "without", "target"])) {
+    if live.get("own").is_some_and(|v| bad_obj(v, &["with", "without", "target", "even"])) {
         live.insert("own".into(), serde_json::Value::Null);
     }
     if live.get("risk").is_some_and(|v| bad_obj(v, &["ours", "theirs", "after"])) {

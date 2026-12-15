@@ -34,6 +34,7 @@ const SCALES: &[(&str, i64)] = &[
     ("live.own.with", 1_000_000),
     ("live.own.without", 1_000_000),
     ("live.own.target", 1),
+    ("live.own.even", 1),
     ("live.named", 1000),
     ("live.players.ratio", 100),
     ("live.players.due", -1000),

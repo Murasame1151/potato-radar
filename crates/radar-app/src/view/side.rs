@@ -9,8 +9,9 @@ fn opening(m: &Model) -> Option<&Own> {
 /// What the big figure is called while the battle opens. The mini panel has no room for a title: its verdict says
 /// 分房 instead (user, 2026-12-15).
 const OPENING: &str = "分房优劣";
-/// The pre-battle chance, wherever it is shown (user, 2026-12-15: "开局预判").
-const FORECAST: &str = "开局预判";
+/// The pre-battle chance, in this column and on 数据 (user, 2026-12-15: "开局预判"; 2026-12-16: "开局预判胜率"). The
+/// history's column is headed 开局预判 still: its widths are set to that head.
+pub(super) const FORECAST: &str = "开局预判胜率";
 /// Below this chance or above one less, a run of sinkings changes nothing worth telling.
 const DECIDED: f64 = 0.05;
 /// The big figure: WG偏心率 while the battle opens, our win chance after.
@@ -49,7 +50,9 @@ fn ground(side: Side) -> Color {
     }
 }
 
-/// The mini panel, for the small always-on-top window: our win chance and two enemy ships. The game shows through.
+/// The mini panel, for the small always-on-top window: our win chance, two enemy ships, what even odds still take and
+/// the most pressing alert. The game shows through its ground, the words stay whole (user, 2026-12-16: "小窗背景改成
+/// 半透明的,透明度30%,字不变.内容+一行重要", "然后加上还得打xx万").
 pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let mut pen = Pen::new(v, measure);
     let ((text, side), (x, right)) = (now(m), (14.0, v.size.0 - 14.0));
@@ -58,7 +61,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let text = text.as_str();
     let white = |size, weight| (size, weight, WHITE);
     pen.section("mini-ground");
-    pen.fill(0.0, 0.0, v.size.0, v.size.1, 0.0, Color { a: 0.9, ..ground(side) });
+    pen.fill(0.0, 0.0, v.size.0, v.size.1, 0.0, Color { a: 0.3, ..ground(side) });
     pen.section("mini");
     let line = 10.0 + if m.battle.is_some() { base(37.4, 34.0) } else { base(24.0, 16.0) };
     let mut at = x;
@@ -82,12 +85,23 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     pen.item(Kind::Icon { icon, rect: Rect::new(lock, top, 16.0, 16.0), color: WHITE, rotation: 0.0 });
     pen.hit(Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), Hit::Lock);
     if let Some(b) = m.battle.as_ref().filter(|_| !m.ended) {
-        let rows: Vec<(&str, String)> = match m.weighed() {
-            Some(f) => top2(&f.ship_weights, false).into_iter().map(|w| (b.player(w.account).map_or("?", |p| p.ship_name(v.prefs.zh)), pp(w.dp, 1))).collect(),
-            None if b.waits("stats") => vec![("查水表中", String::new())],
-            None => threats_and_soft(b).0.into_iter().take(2).map(|p| (p.ship_name(v.prefs.zh), p.key_figure())).collect(),
+        let mut rows: Vec<(String, String)> = match m.weighed() {
+            Some(f) => top2(&f.ship_weights, false).into_iter().map(|w| (b.player(w.account).map_or("?", |p| p.ship_name(v.prefs.zh)).to_owned(), pp(w.dp, 1))).collect(),
+            None if b.waits("stats") => vec![("查水表中".into(), String::new())],
+            None => threats_and_soft(b).0.into_iter().take(2).map(|p| (p.ship_name(v.prefs.zh).to_owned(), p.key_figure())).collect(),
         };
-        for (i, (name, figure)) in rows.iter().enumerate() {
+        // these two keep their places under the two ships, the alert last: it is the one that comes and goes
+        rows.resize(2, Default::default());
+        let frame = m.frame.as_ref();
+        if let Some((o, even)) = frame.and_then(|f| f.own.as_ref()).and_then(|o| Some((o, o.even.filter(|_| o.target > 0.0)?))) {
+            rows.push(("还得打".into(), wan(Some((even - o.dealt).max(0.0)))));
+        }
+        let alert = frame.and_then(|f| f.alerts.iter().find_map(|a| Some((b.player(a.account)?, a, a.says()?))));
+        if let Some((p, a, (why, figure))) = alert {
+            rows.resize(3, Default::default());
+            rows.push((format!("{}{why} {}", if a.ally { "我方" } else { "敌方" }, p.ship_name(v.prefs.zh)), figure));
+        }
+        for (i, (name, figure)) in rows.iter().enumerate().filter(|(_, row)| !row.0.is_empty()) {
             let (line, ink) = (47.7 + 28.9 * i as f32 + base(28.9, 17.0), white(17.0, 600));
             let room = right - x - pen.width(figure, ink) - 8.0;
             pen.ell(name, x, line, room, Align::Left, ink);
@@ -173,8 +187,14 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
             Some(d) if d >= 100.0 => ((pct(done, 0), GOLD), String::new()),
             _ => ((carried(o), WHITE), done.map_or(String::new(), |_| format!("已打够 {}", pct(done, 0)))),
         };
-        let aside = if o.target > 0.0 { format!("要打 {}", wan(Some(o.target))) } else { String::new() };
+        // a log from before 2026-12-16 has no even-odds line: what the difference takes, as it was
+        let aside = if o.even.is_none() && o.target > 0.0 { format!("要打 {}", wan(Some(o.target))) } else { String::new() };
         lines.push((format!("{us}得C"), aside, figure, small, done.map(|d| (d / 100.0).min(1.0) as f32), "carry"));
+        // what even odds take, on a line of its own: these words do not fit beside the label (user, 2026-12-16:
+        // "按五五开线开工", "不是要赢,想赢至少打"); the bar above still goes by `target`
+        if let Some(even) = o.even.filter(|_| o.target > 0.0) {
+            lines.push(("想赢至少打".into(), String::new(), (wan(Some(even)), WHITE), String::new(), None, "carry"));
+        }
     }
     let line_height = |small: &str, bar: Option<f32>| if small.is_empty() && bar.is_none() { 46.6 } else { 69.1 };
     let clock = match &m.frame {

@@ -94,7 +94,7 @@ fn recent_reasons() {
     let same = |_: &mut Brief| {};
     assert_eq!(r("miracle", &same), "赢了，4 分钟后胜率最低到 8%，绝境翻盘。");
     assert_eq!(r("turned", &same), "赢了，胜率曾跌到 8%，裸经验第 2 硬扛回来。");
-    assert_eq!(r("hard_carry", &same), "赢了，分房优劣才 −56%，你经验全队第一硬C下来。");
+    assert_eq!(r("hard_carry", &same), "赢了，分房优劣才区区 −56%，你经验全队第一硬C下来。");
     assert_eq!(r("carry", &same), "赢了，全队经验拿第一。");
     assert_eq!(r("sudden_win", &same), "赢了，你 3:48 就沉，躺的。");
     assert_eq!(r("steamroll", &same), "赢了，9:28 速推，剩 7 比 1。");
