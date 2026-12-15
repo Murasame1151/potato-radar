@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/radar-app/icons/icon.svg" width="128" alt="Haihou Tongjian icon"></p>
+
 # Haihou Tongjian (海猴通鉴)
 
 [中文](README.md) | **English**

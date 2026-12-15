@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/radar-app/icons/icon.svg" width="128" alt="海猴通鉴图标"></p>
+
 # 海猴通鉴
 
 **中文** | [English](README.en.md)
