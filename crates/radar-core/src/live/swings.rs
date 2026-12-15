@@ -13,6 +13,7 @@ pub const WINDOW: i64 = 10;
 pub const THRESHOLD: f64 = 0.08;
 /// Until then the number shown is the pre-battle one.
 const QUIET_S: i64 = 120;
+const M5_S: i64 = crate::plan_a::M5_S as i64;
 /// The score for a sinking lands within this many seconds of the ship vanishing.
 const SCORE_S: i64 = 3;
 /// A cause is named when it carries at least this share of the swing; at most `CAUSES` of them.
@@ -46,6 +47,7 @@ pub enum Kind {
     Zone,
     /// The switch from the pre-battle number to the live one, two minutes in.
     Start,
+    M5,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -153,6 +155,7 @@ enum Part {
     Health(Ship),
     Zone(usize),
     Start,
+    M5,
 }
 
 fn book(parts: &mut Vec<(Part, f64)>, part: Part, v: f64) {
@@ -188,6 +191,8 @@ fn causes(st: &[Step], a: i64, b: i64) -> (Vec<(Part, f64)>, f64) {
             }
         } else if t.t0 < QUIET_S && QUIET_S <= t.t1 {
             add(Part::Start, t.dp);
+        } else if t.t0 < M5_S && M5_S <= t.t1 {
+            add(Part::M5, t.dp);
         } else if !t.hp.is_empty() && lost * t.dp > 0.0 {
             let with_it: f64 = t.hp.iter().filter(|h| h.1 * t.dp > 0.0).map(|h| h.1.abs()).sum();
             let share = (lost.abs() / t.dp.abs()).min(1.0);
@@ -217,9 +222,11 @@ pub fn swings(frames: &[Frame]) -> Vec<Swing> {
     let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some() && f.sec.is_some() && f.stage == Some(0)).collect();
     let Some(first) = fr.first() else { return Vec::new() };
     let st = steps(&fr);
-    // a ship's health and whether it had been seen, at the last frame up to `sec` (0.0 once it is gone)
-    let at = |k: Ship, sec: i64, before: bool| {
-        let f = if before { fr.iter().rev().find(|f| f.sec <= Some(sec)) } else { fr.iter().find(|f| f.sec >= Some(sec)) };
+    // a ship's health and whether it had been seen, at the last frame up to `sec` (0.0 once it is gone): a second can
+    // hold several frames, and the swing's value at `sec` is that of its last one (20261215_042251 at 7:49 read
+    // "96%→96%" from the first)
+    let at = |k: Ship, sec: i64| {
+        let f = fr.iter().rev().find(|f| f.sec <= Some(sec));
         f.and_then(|f| f.ship_weights.iter().find(|s| key(s) == k)).map_or((0.0, true), |s| (s.hp, s.seen))
     };
     spans(first.p.unwrap_or(0.0), &st).into_iter().map(|(a, b, p0, p1)| {
@@ -233,7 +240,7 @@ pub fn swings(frames: &[Frame]) -> Vec<Swing> {
             let blank = Cause { kind: Kind::Start, account: None, ally: None, ship: None, zone: None, owner: None, hp: None, seen: None, points: *points };
             match *part {
                 Part::Sink(k) | Part::Health(k) => {
-                    let ((before, seen), after) = (at(k, a, true), at(k, b, false).0);
+                    let ((before, seen), after) = (at(k, a), at(k, b).0);
                     Cause { kind: if matches!(part, Part::Sink(_)) { Kind::Sink } else { Kind::Health }, account: k.0, ally: Some(k.1), ship: k.2, hp: Some((before, after)), seen: Some(seen), ..blank }
                 }
                 Part::Zone(i) => {
@@ -241,6 +248,7 @@ pub fn swings(frames: &[Frame]) -> Vec<Swing> {
                     Cause { kind: Kind::Zone, zone: Some(i), owner: Some(if owner == end.my_team { "ally" } else if owner == Some(-1) { "neutral" } else { "enemy" }), ..blank }
                 }
                 Part::Start => blank,
+                Part::M5 => Cause { kind: Kind::M5, ..blank },
             }
         }).collect();
         Swing { from: a, to: b, p0, p1, causes, rest, score: [end.score[mine], end.score[1 - mine]] }

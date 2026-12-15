@@ -1,5 +1,5 @@
-//! The window's content as a draw list: a `Model` in, a `Scene` out, no window needed. Every size and colour is the web
-//! page's (`ui/src/styles.css`, `App.tsx`, `Battle.tsx`); where CSS lays text out, the arithmetic is written out here.
+//! The window's content as a draw list: a `Model` in, a `Scene` out, no window needed. Every size and colour was ported
+//! from the web UI (removed on 2026-12-15; it is in Git history); where CSS laid text out, the arithmetic is written out here.
 #[cfg(test)]
 mod shots;
 #[cfg(test)]

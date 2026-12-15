@@ -291,7 +291,7 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         rank: b.rank,
         wo: b.log.without,
         with: b.log.with,
-        margin: b.log.margin,
+        margin: b.log.forecast(),
         p5: b.log.p5,
         pmin: b.log.pmin,
         pmax: b.log.pmax,

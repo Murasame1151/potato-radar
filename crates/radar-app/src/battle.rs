@@ -1,5 +1,5 @@
-//! What the server sends (`ui/src/types.ts`), and what the page makes of it: `ui/src/analysis.ts` and
-//! `ui/src/format.ts`, in Rust.
+//! What the server sends, and what the page makes of it, in Rust: ported from the web UI's types, analysis and
+//! format files (the web UI was removed on 2026-12-15; it is in Git history).
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -156,8 +156,8 @@ impl PlayerNow {
     }
 }
 
-/// What a swing of the win chance is put down to: "sink", "health", "zone", or "start" (the pre-battle number giving
-/// way to the live one).
+/// What a swing of the win chance is put down to: "sink", "health", "zone", "start" (the pre-battle number giving
+/// way to the live one) or "m5" (the minute-5 model taking over).
 #[derive(Deserialize, Clone)]
 pub struct Cause {
     pub kind: String,
@@ -502,6 +502,8 @@ pub struct Model {
     pub ended: bool,
     /// (battle second, our win chance)
     pub curve: Vec<(f64, f64)>,
+    /// The chance of the last frame with `own` before 2:00: 开局预判 of the live battle.
+    pub pre: Option<f64>,
     pub clock: f64,
     /// Of a battle from the history: how it ended and how long it took. None = the live one.
     pub past: Option<(Option<Outcome>, Option<f64>)>,
@@ -525,13 +527,24 @@ impl Model {
         self.clock = f.clock;
         self.ended = f.live.p.is_none() && self.frame.is_some();
         if let Some(p) = f.live.p {
+            // the same frame /recent takes 开局预判 from (recent::log::facts): the last before 2:00 with the roster read
+            if f.live.own.is_some() && f.live.sec.is_none_or(|s| s < 120.0) {
+                self.pre = Some(p);
+            }
             self.curve.extend(f.live.sec.map(|sec| (sec, p)));
             self.frame = Some(f.live);
         }
     }
 
     pub fn p(&self) -> Option<f64> {
-        self.frame.as_ref().map_or_else(|| self.battle.as_ref()?.win.margin, |f| f.p)
+        self.frame.as_ref().map_or_else(|| self.forecast(), |f| f.p)
+    }
+
+    /// 开局预判 (user, 2026-12-15: one number wherever it is shown): the chance before 2:00 once the roster is read;
+    /// of a battle from the history, what its line in /recent says. Until then the margin made before the roster.
+    pub fn forecast(&self) -> Option<f64> {
+        let logged = if self.past.is_some() { self.brief.as_ref().and_then(|b| b.margin) } else { self.pre };
+        logged.or_else(|| self.battle.as_ref()?.win.margin)
     }
 
     /// The live frame once its weights say something: for the first two minutes they are all 0.

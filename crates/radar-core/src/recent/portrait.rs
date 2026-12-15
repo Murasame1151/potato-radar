@@ -41,7 +41,7 @@ pub fn portrait(rows: &[Row]) -> Portrait {
     let pvp: Vec<&Row> = rows.iter().filter(|r| r.mode == "pvp" && !r.draw).collect();
     let mut out = Portrait::default();
     for r in pvp.iter().filter(|r| !r.win) {
-        let (Some(before), Some(p5), Some(late)) = (r.log.margin, r.log.p5, r.log.late) else { continue };
+        let (Some(before), Some(p5), Some(late)) = (r.log.forecast(), r.log.p5, r.log.late) else { continue };
         // a lost battle ends at 0: what is left late in it is lost in the end
         let falls = [before - p5, p5 - late, late];
         let most = (0..3).max_by(|a, b| falls[*a].total_cmp(&falls[*b]).then(b.cmp(a))).unwrap_or(0);

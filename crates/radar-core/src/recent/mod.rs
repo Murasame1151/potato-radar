@@ -60,8 +60,12 @@ pub struct Row {
 /// What the app's own log of the battle adds (`live-log/<id>.jsonl`); all empty when the app was not running.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Log {
-    /// The forecast before the battle, 0 to 1 (`win.margin` of the first line).
+    /// The forecast before the battle, 0 to 1 (`win.margin` of the first line): made before the roster is read, so
+    /// everyone counts as solo. `forecast` is what is shown.
     pub margin: Option<f64>,
+    /// with 个人修正 when ticked. Rows stored before this existed lack it until the next sync reads their log again.
+    #[serde(default)]
+    pub pre: Option<f64>,
     /// The forecast with the player and his division replaced by average players of the same ships, and with them
     /// as they are (`live.own.without` / `.with` of the first frame that has `own`).
     pub without: Option<f64>,
@@ -78,4 +82,11 @@ pub struct Log {
     /// The app marked the player as the one to blame in some frame.
     #[serde(default)]
     pub blame: bool,
+}
+
+impl Log {
+    /// 开局预判 (user, 2026-12-15: one number wherever it is shown).
+    pub fn forecast(&self) -> Option<f64> {
+        self.pre.or(self.margin)
+    }
 }

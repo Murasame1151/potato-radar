@@ -6,8 +6,13 @@ use super::*;
 fn opening(m: &Model) -> Option<&Own> {
     m.frame.as_ref().filter(|_| m.past.is_none() && !m.ended && m.weighed().is_none())?.own.as_ref()
 }
-/// What the big figure is called while the battle opens. The mini panel has no room for a title.
+/// What the big figure is called while the battle opens. The mini panel has no room for a title: its verdict says
+/// 分房 instead (user, 2026-12-15).
 const OPENING: &str = "分房优劣";
+/// The pre-battle chance, wherever it is shown (user, 2026-12-15: "开局预判").
+const FORECAST: &str = "开局预判";
+/// Below this chance or above one less, a run of sinkings changes nothing worth telling.
+const DECIDED: f64 = 0.05;
 /// The big figure: WG偏心率 while the battle opens, our win chance after.
 fn figure(m: &Model) -> String {
     opening(m).map_or_else(|| chance(m.p()), |o| lean(Some(o.without)))
@@ -19,6 +24,15 @@ fn now(m: &Model) -> (&'static str, Side) {
         _ if m.ended => ("已结束", Side::Even),
         _ => verdict(opening(m).map_or(m.p(), |o| Some(o.without))),
     }
+}
+/// 我得C: the share of our pre-battle chance that rests on the user or the division, by the general model (user,
+/// 2026-12-15: "改成应该C全队的百分比", the chance and not the damage). Below 0 they pull the team down.
+fn carried(o: &Own) -> String {
+    if o.with <= 0.0 {
+        return "–".into();
+    }
+    let v = ((o.with - o.without) / o.with * 100.0).round();
+    if v < 0.0 { format!("−{}%", -v) } else { format!("{v}%") }
 }
 fn outcome(o: Outcome) -> (&'static str, Side) {
     match o {
@@ -39,6 +53,9 @@ fn ground(side: Side) -> Color {
 pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let mut pen = Pen::new(v, measure);
     let ((text, side), (x, right)) = (now(m), (14.0, v.size.0 - 14.0));
+    // the same place holds WG偏心率 first and the win chance after: the verdict says which (user, 2026-12-15: "加")
+    let text = if opening(m).is_some() { format!("分房{text}") } else { text.to_string() };
+    let text = text.as_str();
     let white = |size, weight| (size, weight, WHITE);
     pen.section("mini-ground");
     pen.fill(0.0, 0.0, v.size.0, v.size.1, 0.0, Color { a: 0.9, ..ground(side) });
@@ -123,9 +140,11 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     pen.section("side");
     pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(30.0));
     let Some(b) = &m.battle else { return };
-    // while the battle opens the big figure is not the win chance: it gets its name (user, 2026-12-13)
-    if !loading && opening(m).is_some() {
-        pen.text(OPENING, right, 24.0 + base(36.0, 30.0), Align::Right, plain(16.0));
+    // while the battle opens the big figure is not the win chance: it gets its name (user, 2026-12-13); nor is it in a
+    // battle from the history, which is named by how it ended (user, 2026-12-15: "加")
+    let title = if opening(m).is_some() { Some(OPENING) } else { m.past.and(m.p()).map(|_| FORECAST) };
+    if let Some(title) = title.filter(|_| !loading) {
+        pen.text(title, right, 24.0 + base(36.0, 30.0), Align::Right, plain(16.0));
     }
     let big = if loading { format!("{}/{all}", all - left) } else { figure(m) };
     pen.styled(&big, x, 68.0 + base(80.0, 80.0), Align::Left, white(80.0), TextStyle { spacing: -0.8, ..Default::default() });
@@ -137,23 +156,25 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     // what stands under the curve comes first, so that the curve can take the room that is left
     let own = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading);
     let us = if own.is_some_and(|o| o.division) { "车队" } else { "我" };
-    // label, figure, small print under it, how much of the bar beside that is full, tip
-    let mut lines: Vec<(String, (String, Color), String, Option<f32>, &str)> = Vec::new();
-    if let Some(r) = m.weighed().and_then(|f| f.risk.as_ref()) {
-        lines.push(("2分钟连沉风险".into(), (pct(Some(r.ours * 100.0), 0), WHITE), format!("连沉后剩 {}", pct(Some(r.after * 100.0), 0)), None, "risk"));
-    }
+    // a small line under the curve, not a figure of its own, and none once the battle is as good as decided (user,
+    // 2026-12-15: "2 A")
+    let risk = m.weighed().and_then(|f| f.risk.as_ref()).filter(|_| m.p().is_some_and(|p| (DECIDED..=1.0 - DECIDED).contains(&p)));
+    let risk = risk.map(|r| format!("2分钟内连沉 {}，沉了剩 {}", pct(Some(r.ours * 100.0), 0), pct(Some(r.after * 100.0), 0)));
+    // label, small print beside it, figure, small print under it, how much of the bar beside that is full, tip
+    let mut lines: Vec<(String, String, (String, Color), String, Option<f32>, &str)> = Vec::new();
     if let Some(o) = own {
         if opening(m).is_some() {
-            lines.push(("赛前胜率".into(), (pct(m.p().map(|p| p * 100.0), 0), WHITE), String::new(), None, "n_forecast"));
+            lines.push((FORECAST.into(), String::new(), (pct(m.forecast().map(|p| p * 100.0), 0), WHITE), String::new(), None, "n_forecast"));
         }
         // stays after the end: how much of it they did
         let fought = m.frame.as_ref().is_some_and(|f| f.sec.unwrap_or(0.0) >= 120.0);
         let done = Some((o.dealt / o.target * 100.0).round()).filter(|_| fought && o.target > 0.0);
         let (figure, small) = match done {
             Some(d) if d >= 100.0 => ((pct(done, 0), GOLD), String::new()),
-            _ => ((pp(o.with - o.without, 0), WHITE), done.map_or(String::new(), |_| format!("已打够 {}", pct(done, 0)))),
+            _ => ((carried(o), WHITE), done.map_or(String::new(), |_| format!("已打够 {}", pct(done, 0)))),
         };
-        lines.push((format!("{us}得C"), figure, small, done.map(|d| (d / 100.0).min(1.0) as f32), "carry"));
+        let aside = if o.target > 0.0 { format!("要打 {}", wan(Some(o.target))) } else { String::new() };
+        lines.push((format!("{us}得C"), aside, figure, small, done.map(|d| (d / 100.0).min(1.0) as f32), "carry"));
     }
     let line_height = |small: &str, bar: Option<f32>| if small.is_empty() && bar.is_none() { 46.6 } else { 69.1 };
     let clock = match &m.frame {
@@ -162,7 +183,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
             let of = |team: usize| score.get(team).copied().flatten().map_or("–".into(), |s| s.to_string());
             format!("{}　{} : {}", mmss(*sec), of(my), of(1 - my.min(1)))
         }
-        _ => "赛前胜率".into(),
+        _ => FORECAST.into(),
     };
     let short = bottom <= 460.0;
     // in a low window the clock stands beside the map, unless the map's name is too long for that (the English ones)
@@ -182,7 +203,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     if curve.len() > 1 {
         y += if short { 22.0 } else { 28.0 };
         let broke_off = end - stop > 15.0;
-        let under = lines.iter().map(|l| line_height(&l.2, l.3)).sum::<f32>() + if broke_off { 30.5 } else { 0.0 };
+        let under = lines.iter().map(|l| line_height(&l.3, l.4)).sum::<f32>() + if broke_off { 30.5 } else { 0.0 } + if risk.is_some() { 30.5 } else { 0.0 };
         let room = foot - if short { 12.0 } else { 18.0 } - under - y;
         let h = room.clamp(if short { 48.0 } else { 70.0 }, 130.0);
         pen.section("curve");
@@ -195,9 +216,15 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
             y += 30.5;
         }
     }
-    for (label, (figure, color), small, full, tip) in &lines {
+    if let Some(risk) = &risk {
+        pen.text(risk, x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
+        pen.tip(Rect::new(x, y + 4.0, right - x, 26.5), "risk");
+        y += 30.5;
+    }
+    for (label, aside, (figure, color), small, full, tip) in &lines {
         let line = y + 14.0 + base(31.2, 26.0);
         pen.text(label, x, line, Align::Left, plain(18.0));
+        pen.text(aside, x + pen.width(label, plain(18.0)) + 10.0, line, Align::Left, plain(15.0));
         pen.text(figure, right, line, Align::Right, (26.0, 600, *color));
         pen.text(small, right, y + 46.6 + base(22.5, 15.0), Align::Right, plain(15.0));
         if let Some(full) = full {

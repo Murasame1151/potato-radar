@@ -183,6 +183,7 @@ async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch
     let mut view = battle::build(&arena, region, raws, &catalog, &expected);
     if with_win {
         view.win = win::predict(&view, map_id(&arena));
+        view.win.margin = view.win.margin.filter(|p| p.is_finite());
     }
     Ok((arena, view))
 }

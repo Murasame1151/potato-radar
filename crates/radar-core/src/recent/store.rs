@@ -116,9 +116,16 @@ impl Store {
             self.unsaved += 1;
         }
         // "pvp" too, and is told by the seen table, which has read every replay by now
+        // rows an older version stored without 开局预判 from the log: read once more, the margin standing in where the
+        // log has no frame before 2:00
+        let mut reread = false;
+        for row in self.rows.iter_mut().filter(|r| r.log.with.is_some() && r.log.pre.is_none()) {
+            row.log.pre = log::facts(&log_dir.join(format!("{}.jsonl", row.id)), 0).pre.or(row.log.margin);
+            reread = true;
+        }
         let before = self.rows.len();
         self.rows.retain(|r| r.mode == "ranked" || r.mode == "pvp" && !seen.as_ref().is_some_and(|s| s.not_random(&r.id)));
-        if self.unsaved > 0 || self.rows.len() < before {
+        if self.unsaved > 0 || reread || self.rows.len() < before {
             self.save()?;
         }
         Ok(std::mem::take(&mut self.unsaved))
@@ -281,6 +288,16 @@ mod tests {
         assert_eq!(reads.get(), 4);
         assert_eq!(counts(), (0, 0));
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
+
+        // a row an older version stored without 开局预判 reads its log once more; the margin stands in for a log
+        // without frames before 2:00
+        let old = crate::recent::Log { margin: Some(0.6), with: Some(0.5), ..Default::default() };
+        store.set_log("20261212_025530", old.clone()).unwrap();
+        store.set_log("20261211_200000", old).unwrap();
+        std::fs::write(logs.join("20261212_025530.jsonl"), "{\"battle\":{\"win\":{\"margin\":0.6}}}\n{\"live\":{\"sec\":50,\"p\":0.3,\"own\":{\"with\":0.5}}}\n").unwrap();
+        assert_eq!(store.sync_with(&[a.clone(), b.clone()], &logs, &read).unwrap(), 0);
+        assert_eq!(store.rows().iter().map(|r| r.log.pre).collect::<Vec<_>>(), [Some(0.6), Some(0.3)]);
+        assert_eq!(Store::open(path.clone()).rows()[1].log.pre, Some(0.3));
 
         // the battle ends: the replay changes and is read again
         std::fs::write(b.join("20261212_031000_x.wowsreplay"), "done").unwrap();

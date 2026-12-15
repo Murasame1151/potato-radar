@@ -6,9 +6,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-/// Pages allowed to change something here: the app's window and the UI's dev server (ui/vite.config.ts). Any web
-/// page can send a POST to 127.0.0.1, but the browser always names the page it came from.
-const ORIGINS: [&str; 3] = ["http://tauri.localhost", "http://127.0.0.1:5173", "http://localhost:5173"];
+/// Pages allowed to change something here: the app's window only. Any web page can send a POST to 127.0.0.1, but
+/// the browser always names the page it came from.
+const ORIGINS: [&str; 1] = ["http://tauri.localhost"];
 
 /// The values of header `name` in a request's head.
 fn headers<'a>(head: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
@@ -117,8 +117,9 @@ mod tests {
     #[test]
     fn only_the_apps_own_pages_may_post() {
         let request = |origin: &str| format!("POST /refresh HTTP/1.1\r\nHost: 127.0.0.1:5174\r\n{origin}Content-Length: 0\r\n\r\n");
-        assert_eq!(parse_request(&request("Origin: http://tauri.localhost\r\n")), ("POST", "/refresh", true));
-        assert_eq!(parse_request(&request("origin: http://127.0.0.1:5173\r\n")), ("POST", "/refresh", true));
+        assert_eq!(parse_request(&request("origin: http://tauri.localhost\r\n")), ("POST", "/refresh", true));
+        // the old web UI's dev server, gone since 2026-12-15
+        assert_eq!(parse_request(&request("Origin: http://127.0.0.1:5173\r\n")), ("POST", "/refresh", false));
         for bad in ["Origin: https://evil.example\r\n", "Origin: http://tauri.localhost.evil.example\r\n", "Origin: null\r\n", ""] {
             assert!(!parse_request(&request(bad)).2, "{bad}");
         }

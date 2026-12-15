@@ -47,9 +47,14 @@ fn id_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
     }
 }
 
+/// A player name starting with `:` marks a game-spawned bot.
+pub fn is_bot_name(name: &str) -> bool {
+    name.starts_with(':')
+}
+
 impl Vehicle {
     pub fn is_bot(&self) -> bool {
-        self.name.starts_with(':')
+        is_bot_name(&self.name)
     }
     pub fn is_ally(&self) -> bool {
         self.relation <= 1
@@ -65,12 +70,30 @@ pub fn recorded(group: Option<&str>, per_team: Option<u64>) -> bool {
     random(group, per_team) || group == Some("ranked")
 }
 
+/// `random` of an arena block as JSON (a replay's header).
+pub fn random_json(arena: &serde_json::Value) -> bool {
+    random(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64())
+}
+
+/// Whether any vehicle in an arena JSON block is a bot.
+pub fn has_bots_json(arena: &serde_json::Value) -> bool {
+    arena["vehicles"].as_array().is_some_and(|vs| vs.iter().any(|v| v["name"].as_str().is_some_and(is_bot_name)))
+}
+
+/// A random battle with human players only (eligible for personal-correction learning).
+pub fn human_random_json(arena: &serde_json::Value) -> bool {
+    random_json(arena) && !has_bots_json(arena)
+}
+
 /// `recorded` of an arena block as JSON (a replay's header).
 pub fn recorded_json(arena: &serde_json::Value) -> bool {
     recorded(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64())
 }
 
 impl Arena {
+    pub fn random(&self) -> bool {
+        random(self.match_group.as_deref(), self.players_per_team)
+    }
     pub fn recorded(&self) -> bool {
         recorded(self.match_group.as_deref(), self.players_per_team)
     }
@@ -138,5 +161,30 @@ mod tests {
         assert!(!kept("pvp", Some(1)) && !kept("pvp", Some(9)));
         assert!(["cooperative", "pve", "event", "brawl"].iter().all(|g| !kept(g, Some(12))));
         assert!(!random(Some("ranked"), Some(7)));
+    }
+
+    #[test]
+    fn bot_padded_random_battles_are_told_from_human_ones() {
+        let make = |group: &str, per_team: u64, names: &[&str]| {
+            let vehicles: Vec<_> = names.iter().enumerate().map(|(i, n)| serde_json::json!({ "id": i + 1, "name": n, "relation": i % 2 * 2, "shipId": 1 })).collect();
+            serde_json::json!({ "vehicles": vehicles, "matchGroup": group, "playersPerTeam": per_team })
+        };
+        let human = make("pvp", 12, &["Player_01", "Player_02"]);
+        let padded = make("pvp", 12, &["Player_01", ":Bot_01:"]);
+        let room = make("pvp", 1, &["Player_01"]);
+        let coop = make("cooperative", 9, &["Player_01", ":Bot_01:"]);
+        let ranked = make("ranked", 7, &["Player_01", "Player_02"]);
+
+        for (v, r, bots, hum) in [
+            (&human, true, false, true),
+            (&padded, true, true, false),
+            (&room, false, false, false),
+            (&coop, false, true, false),
+            (&ranked, false, false, false),
+        ] {
+            let typed = parse_arena_bytes(v.to_string().as_bytes()).unwrap();
+            assert_eq!(typed.random(), r);
+            assert_eq!((random_json(v), has_bots_json(v), human_random_json(v)), (r, bots, hum));
+        }
     }
 }

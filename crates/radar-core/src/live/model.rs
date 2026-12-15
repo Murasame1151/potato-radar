@@ -3,7 +3,7 @@ use super::decoder::{Decoder, RawSnap, Snap, Zone};
 use super::due;
 use crate::win::{Players, Token};
 use anyhow::{bail, Result};
-use radar_model_sys::{call, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, RichSnap, Thresholds};
+use radar_model_sys::{call, event, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, RichSnap, Thresholds};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -41,6 +41,10 @@ pub struct Estimate {
     /// The user's win probability: the pre-battle number until two minutes in, then the live estimate;
     /// None once the battle is over.
     pub p: Option<f64>,
+    /// The minute-5 model's own chance at 5:00 (including personal correction when enabled), for history's 「五分钟胜率」
+    /// even when the live curve eases into it smoothly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub m5: Option<f64>,
     /// None while `p` is still the pre-battle number and once the battle is over.
     pub risk: Option<Risk>,
     pub my_team: Option<i64>,
@@ -183,12 +187,24 @@ pub fn m5_in(dec: &Decoder, snaps: &[RawSnap]) -> Option<M5In> {
     Some(M5In { record: dec.record("", snaps).ok()?, deaths: dec.deaths().to_vec(), snaps: snaps_out })
 }
 
+fn m5_chance(events: &[Event]) -> Option<f64> {
+    let ev = events.iter().find(|ev| ev.kind == event::M5)?;
+    if ev.x[1] == 0.0 {
+        Some(ev.x[0])
+    } else {
+        let p = ev.x[0].clamp(1e-6, 1.0 - 1e-6);
+        Some(1.0 / (1.0 + (-((p / (1.0 - p)).ln() + ev.x[1])).exp()))
+    }
+}
+
 /// The line of the watch output from the frame and the module's numbers for it.
 fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
+    let m5 = m5_chance(&out.events);
     let mut e = Estimate {
         stage: fi.stage,
         sec: None,
         p: out.p,
+        m5,
         risk: out.risk,
         my_team: fi.my_team,
         score: [None; 2],
@@ -225,5 +241,20 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
         .collect();
     e.named = [dec.named(my_team), dec.players().iter().find_map(|p| p.team.filter(|t| *t != my_team)).and_then(|t| dec.named(t))];
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5_chance_reads_event_and_applies_personal_correction() {
+        assert_eq!(m5_chance(&[]), None);
+        assert_eq!(m5_chance(&[Event { kind: event::M5, x: [0.6, 0.0, 0.5, 1.0] }]), Some(0.6));
+        let corr = 0.25;
+        let expected = 1.0 / (1.0 + (-(0.6_f64 / 0.4).ln() - corr).exp());
+        let got = m5_chance(&[Event { kind: event::M5, x: [0.6, corr, 0.5, 1.0] }]).unwrap();
+        assert!((got - expected).abs() < 1e-12);
+    }
 }
 

@@ -94,6 +94,7 @@ pub(super) fn cause(c: &Cause, b: &Battle, zh: bool) -> String {
         "sink" if c.seen == Some(false) && before >= 0.99 => format!("{} 沉了(没点亮过)", who()),
         "sink" if before >= 0.6 => format!("{} 被秒({}血)", who(), share(before)),
         "sink" => format!("{} 沉了", who()),
+        "m5" => "5分钟模型校准".into(),
         "health" => format!("{} 血量 {}→{}{}", who(), share(before), share(after), if c.seen == Some(false) { "(刚点亮)" } else { "" }),
         "zone" => {
             let letter = (b'A' + c.zone.unwrap_or(0).min(25) as u8) as char;
@@ -141,10 +142,12 @@ fn numbers(pen: &mut Pen, m: &Model, b: &Battle, top: f32) -> f32 {
     if let Some(r) = m.weighed().and_then(|f| f.risk.as_ref()) {
         rows.push(("2分钟连沉风险".into(), (pct(Some(r.ours * 100.0), 0), pct(Some(r.theirs * 100.0), 0)), "n_risk"));
     }
-    rows.push(("开局预判".into(), share(b.win.margin), "n_forecast"));
-    if let Some(o) = m.frame.as_ref().and_then(|f| f.own.as_ref()) {
+    rows.push(("开局预判".into(), share(m.forecast()), "n_forecast"));
+    // a battle from the history has no frame: its line in /recent has the same number (user, 2026-12-15: "加")
+    let without = m.frame.as_ref().and_then(|f| f.own.as_ref()).map(|o| o.without).or_else(|| m.brief.as_ref().filter(|_| m.past.is_some())?.wo);
+    if let Some(w) = without {
         // the same ±% as the big figure: one side's gain is the other's loss
-        rows.push(("分房优劣".into(), (lean(Some(o.without)), lean(Some(1.0 - o.without))), "n_without"));
+        rows.push(("分房优劣".into(), (lean(Some(w)), lean(Some(1.0 - w))), "n_without"));
     }
     rows.push(("队伍均分".into(), (int(a.avg_score), int(e.avg_score)), "n_score"));
     rows.push(("平均胜率".into(), (pct(a.avg_win_rate, 1), pct(e.avg_win_rate, 1)), "n_winrate"));

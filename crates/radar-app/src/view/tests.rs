@@ -28,7 +28,7 @@ fn a_map_goes_by_the_name_the_settings_pick() {
         let v = View { prefs: Prefs { maps: which, ..Default::default() }, ..view() };
         assert!(texts(&page(&m, &v)).contains(&name), "{which:?}");
         // 设置 offers all three
-        let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 700.0), ..v });
+        let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 1000.0), ..v });
         assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::Maps(_))).count(), 3);
         assert!(p.hits.iter().filter(|h| h.1 == Hit::GitHub).count() == 1 && texts(&p).contains(&"GitHub"));
         assert!([Hit::Export, Hit::ImportData].iter().all(|h| p.hits.iter().filter(|x| x.1 == *h).count() == 1) && ["导出数据", "导入数据"].iter().all(|t| texts(&p).contains(t)));
@@ -48,6 +48,22 @@ fn settings_list_the_installs_and_only_several_can_be_picked() {
         (p.hits.iter().filter(|h| matches!(h.1, Hit::Game(_))).count(), texts(&p).iter().any(|t| t.starts_with("没找到游戏")))
     };
     assert_eq!([picks(2), picks(1), picks(0)], [(2, false), (0, false), (0, true)]);
+}
+
+#[test]
+fn the_advanced_rows_sit_below_the_installs() {
+    let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
+    let d = Lists { games: &rows, game: Some(0), ..Lists::default() };
+    let p = super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1200.0), ..view() }, &Flat);
+    let top = |want: Hit| p.hits.iter().find(|h| h.1 == want).map(|h| h.0.y).unwrap_or_else(|| panic!("{want:?}"));
+    let games = top(Hit::Game(1));
+    for advanced in [Hit::Toggle(Toggle::Full), Hit::Toggle(Toggle::Personal), Hit::Import, Hit::Replay] {
+        assert!(top(advanced) > games, "{advanced:?}");
+    }
+    for everyday in [Hit::Toggle(Toggle::Zh), Hit::GitHub, Hit::Export, Hit::Toggle(Toggle::Update), Hit::Check] {
+        assert!(top(everyday) < top(Hit::Game(0)), "{everyday:?}");
+    }
+    assert!(texts(&p).contains(&"高级"));
 }
 
 #[test]
@@ -111,7 +127,7 @@ fn an_answer_becomes_the_page() {
     (b.pending, b.win.margin) = (Vec::new(), Some(0.64));
     b.enemies.players[0].pending.clear();
     let p = page(&m, &view());
-    assert!(!p.spinning && ["小优", "硬茬", "突破口", "赛前胜率"].iter().all(|t| texts(&p).contains(t)));
+    assert!(!p.spinning && ["小优", "硬茬", "突破口", "开局预判"].iter().all(|t| texts(&p).contains(t)));
     assert!(p.scene.find(("side-ground", 0)).any(|i| matches!(i.kind, Kind::Fill { color, .. } if color == US)));
 
     // the whole battle: the curve, what to sink first, and everyone without a weight struck out
@@ -173,11 +189,12 @@ fn the_share_turns_gold_when_it_is_done() {
         m.ended = ended;
         let p = page(&m, &view());
         let gold = p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Fill { color, .. } | Kind::Text { color, .. } if color == GOLD)).count();
-        (gold, ["我得C", "+20%", "已打够 20%", "135%"].map(|t| texts(&p).contains(&t)))
+        // 20 of the 60 points rest on them: a third; to make them up takes 100,000
+        (gold, ["我得C", "33%", "已打够 20%", "135%", "要打 10.0万"].map(|t| texts(&p).contains(&t)))
     };
-    assert_eq!(show(20_000.0, false), (0, [true, true, true, false]));
-    assert_eq!(show(135_000.0, false), (2, [true, false, false, true])); // the bar and the figure
-    assert_eq!(show(135_000.0, true), (2, [true, false, false, true]));
+    assert_eq!(show(20_000.0, false), (0, [true, true, true, false, true]));
+    assert_eq!(show(135_000.0, false), (2, [true, false, false, true, true])); // the bar and the figure
+    assert_eq!(show(135_000.0, true), (2, [true, false, false, true, true]));
 }
 
 #[test]
@@ -191,11 +208,13 @@ fn the_opening_goes_by_the_lean_and_the_rest_by_the_live_chance() {
     play(&mut m);
     let frame = m.frame.as_mut().unwrap();
     (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.61), Some(Own { with: 0.61, without: 0.38, target: 1e5, dealt: 0.0, division: true }));
+    // 开局预判 is the chance of the first frame with `own` (Model::add keeps it)
+    m.pre = Some(0.61);
     // the first two minutes: the word, the colour and the big figure are the lean, the chance stands under it
     let p = page(&m, &view());
-    assert!(["小劣", "分房优劣", "−24%", "赛前胜率", "61%", "车队得C"].iter().all(|t| texts(&p).contains(t)), "{:?}", texts(&p));
+    assert!(["小劣", "分房优劣", "−24%", "开局预判", "61%", "车队得C"].iter().all(|t| texts(&p).contains(t)), "{:?}", texts(&p));
     assert!(p.scene.find(("side-ground", 0)).any(|i| matches!(i.kind, Kind::Fill { color, .. } if color == THEM)));
-    assert!(texts(&mini(&m, &View { size: MINI, ..view() }, &Flat)).contains(&"−24%"));
+    assert!(["−24%", "分房小劣"].iter().all(|t| texts(&mini(&m, &View { size: MINI, ..view() }, &Flat)).contains(t)));
     // from 2:00 on: the live chance, which has the division in it
     m.frame.as_mut().unwrap().sec = Some(120.0);
     let p = page(&m, &view());
@@ -423,7 +442,8 @@ fn every_region_has_its_tip() {
     play(&mut m);
     let own = Own { with: 0.6, without: 0.4, target: 1e5, dealt: 2e4, division: true };
     let frame = m.frame.as_mut().unwrap();
-    (frame.own, frame.risk) = (Some(own), Some(Risk { ours: 0.1, theirs: 0.2, after: 0.3 }));
+    // the sample ends at 0.1%: no risk line is shown in a battle that is as good as lost
+    (frame.own, frame.risk, frame.p) = (Some(own), Some(Risk { ours: 0.1, theirs: 0.2, after: 0.3 }), Some(0.5));
     frame.alerts = vec![Alert { account, ally: true, kind: "burst".into(), value: 52_000.0 }];
     frame.zone_weights = vec![ZoneWeight { zone: 0, owner: "neutral".into(), if_ours: Some(0.1), if_theirs: Some(-0.1) }];
     m.did = vec![PlayerNow { account, damage: 9000.0, exact: true, sunk: Some(200.0), blame: Some((500.0, 60000.0)), xp: Some(331.0), usual_xp: Some(620.0), due: Some(52000.0), due_xp: Some(900.0), ratio: Some(0.27), band: Some(0), ..Default::default() }];
@@ -833,10 +853,10 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
     };
 
     // 设置: idle has Hit::Import + idle copy; importing has no Hit::Import + progress copy
-    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, size: (840.0, 700.0), ..view() }, &Flat);
+    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, size: (840.0, 1000.0), ..view() }, &Flat);
     assert_eq!(idle.hits.iter().filter(|h| h.1 == Hit::Import).count(), 1);
     assert!(["导入录像", "补近 30 天的历史 ›"].iter().all(|t| texts(&idle).contains(t)));
-    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, size: (840.0, 700.0), ..view() }, &Flat);
+    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, size: (840.0, 1000.0), ..view() }, &Flat);
     assert_eq!(busy.hits.iter().filter(|h| h.1 == Hit::Import).count(), 0);
     assert!(texts(&busy).contains(&"正在导入（3 / 42）") && !texts(&busy).contains(&"补近 30 天的历史 ›"));
 

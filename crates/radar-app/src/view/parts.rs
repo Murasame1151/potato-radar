@@ -277,6 +277,12 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
         let x = if left_col(*col) { x0 } else { x1 - set.map_or(0.0, |s| s.0) };
         let align = if left_col(*col) { Align::Left } else { Align::Right };
         let text = if bare && matches!(col, Col::Damage | Col::Rank) { "–".to_string() } else { recent::cell(b, *col, &ship, narrow) };
+        // 分房优劣 is a ±100 scale beside two chances: tinted as in the day's two rows, so it reads as one of its own
+        // (user, 2026-12-15: "分房优劣」列上底色")
+        if let (Col::Wo, Rows::Hist, Some((tail, far))) = (col, kind, recent::wind(b.wo)) {
+            let (tw, hue) = (pen.width(&text, big), hex(if tail { recent::TAIL_WIND } else { recent::HEAD_WIND }));
+            pen.fill(x - tw - 6.0, c - 12.0, tw + 12.0, 24.0, 4.0, Color { a: recent::WIND_TINT[far - 1], ..hue });
+        }
         match col {
             Col::Time if kind == Rows::Hist && !cols.contains(&Col::Result) => mid(pen, &text, x, c, align, (15.0, 600, paint(result))),
             Col::Time => mid(pen, &text, x, c, align, quiet),

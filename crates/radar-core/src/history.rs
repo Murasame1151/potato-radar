@@ -61,7 +61,7 @@ pub fn curve(log_dir: &Path, id: &str) -> Option<Vec<(f64, f64)>> {
     }
     let log = read_log(log_dir, id)?;
     // neither the first line (the battle) nor a last one still being written is a frame
-    let points: Vec<_> = log.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Frame>(line).ok()).filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
+    let points: Vec<_> = log.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Frame>(line).ok()).filter_map(|f| Some((f.live.sec?, f.live.p?))).filter(|(s, p)| s.is_finite() && p.is_finite()).collect();
     (!points.is_empty()).then_some(points)
 }
 

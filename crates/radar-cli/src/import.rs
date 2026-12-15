@@ -211,7 +211,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
             while state.lock().unwrap().fetching {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            match prepare(cfg, &clients, &id, &file, read).await {
+            match prepare(cfg, &clients, &id, &file, read, true).await {
                 Ok(Some(job)) => drop(jobs.send(job)),
                 Ok(None) => left.push((id, file)),
                 Err(e) => finish(id, Err(e)),
@@ -233,11 +233,14 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
 /// The players of one battle, looked up through the slow clients and kept in the player cache; who was looked up in
 /// the last 7 days comes from there. Ok(None) when a lookup failed for a reason that may pass: the battle is left for
 /// later. An error when the battle cannot be filled at all (no definitions for its client version): nobody is asked.
-async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, read: &Arc<Read>) -> Result<Option<Job>> {
+async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, read: &Arc<Read>, only_random: bool) -> Result<Option<Job>> {
     let began = Instant::now();
     let (read, path) = (read.clone(), file.to_path_buf());
     let (arena, _) = tokio::task::spawn_blocking(move || read(&path)).await??;
     let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
+    if only_random && !arena.random() {
+        anyhow::bail!("不是随机战");
+    }
     live::Defs::load(&cfg.models.join("defs"), arena.client_version_from_xml.as_deref().context("录像里没有客户端版本")?)?;
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     // read again for every battle: a battle played meanwhile has written to it
@@ -313,7 +316,7 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, file: &Path) -> String {
         let clients = fetch::Clients::slow()?;
         // multi-threaded: the full mode's lookups use block_in_place
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let job = runtime.block_on(prepare(cfg, &clients, &id, file, &read))?.context("有人的战绩没查到，过一会再试")?;
+        let job = runtime.block_on(prepare(cfg, &clients, &id, file, &read, false))?.context("有人的战绩没查到，过一会再试")?;
         let stage = cfg.data.join("replay-view");
         run_through(cfg, &stage, job)?;
         Ok(json!({ "dir": stage, "id": id }))
@@ -361,7 +364,10 @@ fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> Vec<String> {
     let mut out = Vec::new();
     for piece in pieces(stream) {
         match feed.push(piece) {
-            Ok(Poll::Line(line)) => out.push(line.to_string()),
+            Ok(Poll::Line(mut line)) => {
+                crate::one_battle::sanitize_live(&mut line);
+                out.push(line.to_string());
+            }
             Ok(_) => {}
             Err(e) => {
                 eprintln!("{id}: 实况中断: {e:#}");
@@ -525,14 +531,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn training_room_is_not_imported() {
+        let (cfg, recent, ids) = folder("training");
+        let (state, marker, status) = (Arc::new(Mutex::new(Served::default())), marker(&cfg.data), Arc::new(Status::default()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
+        let room_id = ids[1].clone();
+        let read: Arc<Read> = Arc::new(move |file: &Path| {
+            let per_team = if file.to_string_lossy().contains(&room_id) { 1 } else { 12 };
+            let map = if per_team == 1 { "spaces/00_CO_ocean" } else { "spaces/46_Estuary" };
+            Ok((
+                json!({
+                    "vehicles": [{ "id": 1, "name": ":Bot_01:", "relation": 0, "shipId": 4279154384u64 }],
+                    "matchGroup": "pvp",
+                    "playersPerTeam": per_team,
+                    "mapName": map,
+                    "clientVersionFromXml": "15,11,0,1"
+                }),
+                Vec::new(),
+            ))
+        });
+        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        kick.send(()).unwrap();
+        until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
+        task.abort();
+        assert_eq!(*seen.lock().unwrap(), [ids[0].clone(), ids[2].clone()]);
+        assert!(!cfg.data.join("live-log").join(format!("{}.jsonl", ids[1])).exists());
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_client_version_without_definitions_is_refused_before_anyone_is_looked_up() {
         let (cfg, _, ids) = folder("version");
         let clients = fetch::Clients::slow().unwrap();
         let file = cfg.replays[0].join(format!("{}_x.wowsreplay", ids[1]));
-        let refused = prepare(&cfg, &clients, &ids[1], &file, &read(ids[1].clone())).await.map(|_| ()).unwrap_err();
+        let refused = prepare(&cfg, &clients, &ids[1], &file, &read(ids[1].clone()), true).await.map(|_| ()).unwrap_err();
         assert!(format!("{refused:#}").contains("没有客户端版本 14,9,0,1 的实体定义"), "{refused:#}");
         let file = cfg.replays[0].join(format!("{}_x.wowsreplay", ids[0]));
-        let taken = prepare(&cfg, &clients, &ids[0], &file, &read(ids[1].clone())).await;
+        let taken = prepare(&cfg, &clients, &ids[0], &file, &read(ids[1].clone()), true).await;
         assert!(taken.is_ok_and(|job| job.is_some_and(|j| j.id == ids[0] && j.players.len() == 1)));
         assert_eq!(clients.vortex.started(), 0);
         std::fs::remove_dir_all(&cfg.data).unwrap();

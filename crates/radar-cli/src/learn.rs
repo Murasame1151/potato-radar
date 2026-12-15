@@ -117,9 +117,9 @@ pub fn learn(game_dir: &Path, data: &Path, region: game::Region, models: &Path, 
 fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, models: &Path, catalog: &ships::Catalog, expected: &expected::ExpectedMap, players: &cache::PlayerCache, log_dir: &Path, results_cache: &Path, data: &Path, mine: &mut HashMap<i64, Personal>) -> Result<Option<bool>> {
     let (arena_json, stream) = replay::read(file)?;
     let Some(results) = replay::results(&stream) else { return Ok(None) };
-    // only random battles teach it; the others have no row (`arena::recorded`) and are passed over below
-    let random = radar_core::arena::random(arena_json["matchGroup"].as_str(), arena_json["playersPerTeam"].as_u64());
-    let row = if random { Some(digest::row(&arena_json, &results, id).context("结算读不懂")?) } else { None };
+    // only human-only random battles teach it; bot-padded random battles and other modes are passed over below
+    let learnable = arena::human_random_json(&arena_json);
+    let row = if learnable { Some(digest::row(&arena_json, &results, id).context("结算读不懂")?) } else { None };
     let account = results["accountDBID"].as_i64().context("结算里没有本人")?;
     let file_of = personal::file(data, account);
     if !mine.contains_key(&account) {
@@ -161,19 +161,29 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, mode
         m5: decoded.map(|(f, _)| f).filter(|_| row.duration > M5_S).and_then(|f| live::model::m5_in(&f.decoder, &f.snaps)),
     };
     let learned = call::<_, Option<LearnOut>>(op::LEARN, &ask).context("方案 A 模型没算出来")?.context("阵容里没有本人")?;
+    if !learned.z_pre.is_finite() {
+        me.pre.pass(id);
+        personal::save(&me, &file_of)?;
+        mine.insert(account, me);
+        return Ok(Some(false));
+    }
     let (cls, div) = (learned.cls, learned.in_div);
-    me.pre = step(&me.pre, learned.z_pre, row.win, &cls, div, None, id)?;
-    if let Some((z, worth)) = learned.m5 {
-        me.m5 = step(&me.m5, z, row.win, &cls, div, worth, id)?;
+    let (took, pre) = step(&me.pre, learned.z_pre, row.win, &cls, div, None, id)?;
+    me.pre = pre;
+    if !took {
+        me.pre.pass(id);
+    }
+    if let Some((z, worth)) = learned.m5.filter(|(z, _)| z.is_finite()) {
+        me.m5 = step(&me.m5, z, row.win, &cls, div, worth.filter(|w| w.is_finite()), id)?.1;
     }
     personal::save(&me, &file_of)?;
     mine.insert(account, me);
-    Ok(Some(true))
+    Ok(Some(took))
 }
 
-fn step(adapter: &Adapter, z: f64, won: bool, cls: &str, in_div: bool, worth: Option<f64>, id: &str) -> Result<Adapter> {
+fn step(adapter: &Adapter, z: f64, won: bool, cls: &str, in_div: bool, worth: Option<f64>, id: &str) -> Result<(bool, Adapter)> {
     let ask = StepIn { adapter: adapter.clone(), z, won, cls: cls.into(), in_div, worth, id: id.into() };
-    Ok(call::<_, (bool, Adapter)>(op::STEP, &ask).context("个人修正没算出来")?.1)
+    call::<_, (bool, Adapter)>(op::STEP, &ask).context("个人修正没算出来")
 }
 
 #[cfg(test)]
@@ -208,5 +218,40 @@ mod tests {
         eprintln!("学了 {taken} 局，{secs:.1}s；再跑 {again}，新进程 {fresh}");
         assert!(taken > 0);
         assert_eq!((again, fresh), (0, 0));
+    }
+
+    fn run_learn_on_fixture(tag: &str, replay_name: &str, bytes: &[u8]) -> (usize, usize, Personal) {
+        let root = std::env::temp_dir().join(format!("potato-radar-learn-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, data, models) = (root.join("game"), root.join("data"), root.join("models"));
+        for d in [game.join("replays"), data.clone(), models.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(game.join("replays").join(replay_name), bytes).unwrap();
+        let mut looked = HashSet::new();
+        let taken = learn(&game, &data, game::Region::Asia, &models, &mut looked).unwrap();
+        let fresh = learn(&game, &data, game::Region::Asia, &models, &mut HashSet::new()).unwrap();
+        let me = personal::read(&personal::file(&data, 2900000001), Mode::NoApi.hyper()).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        (taken, fresh, me)
+    }
+
+    #[test]
+    fn bot_padded_random_battle_is_skipped_and_remembered() {
+        let bytes = include_bytes!("../tests/fixtures/bot_padded_random.wowsreplay");
+        let (taken, fresh, me) = run_learn_on_fixture("bots", "20261215_000001_bot.wowsreplay", bytes);
+        assert_eq!((taken, fresh), (0, 0));
+        assert_eq!((me.pre.n_battles, me.m5.n_battles), (0, 0));
+        assert!(me.pre.seen.iter().any(|s| s == "20261215_000001"));
+    }
+
+    #[test]
+    fn non_finite_logit_is_not_learned_and_not_reopened() {
+        let bytes = include_bytes!("../tests/fixtures/one_sided_random.wowsreplay");
+        let (taken, fresh, me) = run_learn_on_fixture("nan", "20261215_000002_onesided.wowsreplay", bytes);
+        assert_eq!((taken, fresh), (0, 0));
+        assert_eq!(me.pre.n_battles, 0);
+        assert!(me.pre.s0.is_finite() && me.pre.h0.is_finite());
+        assert!(me.pre.seen.iter().any(|s| s == "20261215_000002"));
     }
 }

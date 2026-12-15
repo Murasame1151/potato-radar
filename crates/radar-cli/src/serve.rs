@@ -187,7 +187,8 @@ impl Recent {
         match store.sync(replays, logs) {
             Ok(_) => {
                 let mut rows = self.rows.lock().unwrap();
-                if rows.len() != store.rows().len() {
+                // not only new rows: old ones read once more (开局预判) change in place
+                if *rows != store.rows() {
                     *rows = store.rows().to_vec();
                 }
             }

@@ -271,7 +271,8 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             eprintln!("全部拉完 | 第一个人品或七天 {:.1}s，{:.1}s", first_extras.unwrap_or_default(), secs());
         }
         match feed.as_mut().map(LiveFeed::poll) {
-            Some(Ok(Poll::Line(line))) => {
+            Some(Ok(Poll::Line(mut line))) => {
+                sanitize_live(&mut line);
                 let frame = serde_json::from_value(line["live"].clone()).ok();
                 let line = line.to_string();
                 writeln!(log, "{line}")?;
@@ -314,14 +315,30 @@ fn log_path(log_dir: &Path, arena: &arena::Arena, date_time: &str) -> std::path:
 /// everyone counts as solo. `personal` = the data folder when 设置 ticks 「个人修正」.
 pub(crate) fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>) -> win::WinProbability {
     let mut win = win::predict(view, map);
+    win.margin = win.margin.filter(|p| p.is_finite());
     if let Some(mode) = plan_a {
         let me = view.allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_deref()?.parse::<i64>().ok()).filter(|a| *a > 0);
         let adapters = personal.zip(me).map(|(data, me)| plan_a::personal::load(&plan_a::personal::file(data, me), mode.hyper()));
         if let Some(p) = plan_a::forecast(mode, view, session, adapters) {
-            win.margin = Some(p);
+            win.margin = p.is_finite().then_some(p);
         }
     }
     win
+}
+
+/// Drops objects inside a live frame whose numeric fields became `null` from a non-finite model output (e.g. a 1v0
+pub(crate) fn sanitize_live(line: &mut serde_json::Value) {
+    let Some(live) = line.get_mut("live").and_then(serde_json::Value::as_object_mut) else { return };
+    let bad_obj = |v: &serde_json::Value, keys: &[&str]| v.is_object() && keys.iter().any(|k| !v[k].is_number());
+    if live.get("own").is_some_and(|v| bad_obj(v, &["with", "without", "target"])) {
+        live.insert("own".into(), serde_json::Value::Null);
+    }
+    if live.get("risk").is_some_and(|v| bad_obj(v, &["ours", "theirs", "after"])) {
+        live.insert("risk".into(), serde_json::Value::Null);
+    }
+    if let Some(weights) = live.get_mut("ship_weights").and_then(serde_json::Value::as_array_mut) {
+        weights.retain(|w| w["dp"].is_number() && w["per_bar"].is_number());
+    }
 }
 
 /// Asks for the `left` ships among `ids` the catalogue lacks after each wait of `SHIP_RETRY_SECS`, and sends the
@@ -437,5 +454,45 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(text, "{\"battle\":{\"win\":2}}\n{\"clock\":1}\n{\"clock\":2}\n");
+    }
+
+    #[test]
+    fn non_finite_pre_battle_win_rate_becomes_none() {
+        let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":1,"mapName":"spaces/00_CO_ocean"}"#).unwrap();
+        let view = battle::build(&arena, game::Region::Asia, vec![fetch::RawPlayer::new("Player_01")], &ships::Catalog::load(None), &Default::default());
+        let win = forecast(Some(plan_a::Mode::NoApi), &view, "00_CO_ocean", &seat::Session::default(), None);
+        assert!(win.margin.is_none_or(f64::is_finite));
+        assert!(win.margin.is_none());
+        let old = forecast(None, &view, "00_CO_ocean", &seat::Session::default(), None);
+        assert!(old.margin.is_none_or(f64::is_finite));
+    }
+
+    #[test]
+    fn training_room_is_not_logged_in_history() {
+        for per_team in [1u64, 3] {
+            let json = format!(r#"{{"vehicles":[{{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}}],"matchGroup":"pvp","playersPerTeam":{per_team},"mapName":"spaces/00_CO_ocean"}}"#);
+            let arena = arena::parse_arena_bytes(json.as_bytes()).unwrap();
+            assert!(!log_path(Path::new("live-log"), &arena, "13.12.2026 22:55:43").starts_with("live-log"));
+        }
+    }
+
+    #[test]
+    fn sanitize_live_drops_broken_non_finite_objects() {
+        let mut line = serde_json::json!({
+            "clock": 10.0,
+            "live": {
+                "p": null,
+                "own": { "with": null, "without": 0.5, "target": 0.0, "dealt": 0, "division": false },
+                "risk": { "ours": 0.2, "theirs": null, "after": 0.5 },
+                "ship_weights": [
+                    { "account": 1, "dp": 0.1, "per_bar": 0.1 },
+                    { "account": 2, "dp": null, "per_bar": null }
+                ]
+            }
+        });
+        sanitize_live(&mut line);
+        assert!(line["live"]["own"].is_null());
+        assert!(line["live"]["risk"].is_null());
+        assert_eq!(line["live"]["ship_weights"].as_array().unwrap().len(), 1);
     }
 }

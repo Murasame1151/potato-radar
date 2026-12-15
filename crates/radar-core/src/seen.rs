@@ -72,7 +72,8 @@ impl Battle {
     pub fn facts(&self) -> impl Iterator<Item = (i64, Fact)> + '_ {
         let teams = [false, true].map(|ally| {
             let xps: Vec<f64> = self.players.iter().filter(|p| p.ally == ally).map(|p| p.xp as f64).collect();
-            (xps.len() as f64, xps.iter().sum::<f64>() / xps.len() as f64)
+            let mean = if xps.is_empty() { 0.0 } else { xps.iter().sum::<f64>() / xps.len() as f64 };
+            (xps.len() as f64, mean)
         });
         let longest = self.players.iter().map(|p| p.life).max().filter(|l| *l > 0).unwrap_or(1) as f64;
         self.players.iter().map(move |p| {
@@ -94,13 +95,15 @@ pub fn battle(arena: &Value, results: &Value, id: &str) -> Option<Battle> {
     let version = arena["clientVersionFromExe"].as_str()?.split(',').take(2).collect::<Vec<_>>().join(".");
     let c = digest::columns(&version, mine.len())?;
     let (team, winner) = (int(mine, digest::TEAM), results["commonList"][3].as_i64()?);
-    let random = crate::arena::random(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64());
+    let random = crate::arena::random_json(arena);
+    let is_bot = |r: &[Value]| int(r, digest::ACCOUNT).is_some_and(|a| a <= 0) || r.get(1).and_then(Value::as_str).is_some_and(crate::arena::is_bot_name);
+    let humans: Vec<&Vec<Value>> = rows.iter().copied().filter(|r| !is_bot(r)).collect();
     let player = |r: &&Vec<Value>| {
         let (side, xp) = (int(r, digest::TEAM), num(r, c.raw_exp));
-        let above = rows.iter().filter(|o| int(o, digest::TEAM) == side && num(o, c.raw_exp) > xp).count();
+        let above = humans.iter().filter(|o| int(o, digest::TEAM) == side && num(o, c.raw_exp) > xp).count();
         Some(Player { account: int(r, digest::ACCOUNT)?, ship: r.get(digest::SHIP)?.as_u64()?, ally: side == team, xp, damage: num(r, c.damage), rank: 1 + above as u32, life: num(r, digest::LIFE) })
     };
-    Some(Battle { id: id.into(), win: (winner != -1).then_some(Some(winner) == team), players: rows.iter().filter(|_| random).filter_map(player).collect() })
+    Some(Battle { id: id.into(), win: (winner != -1).then_some(Some(winner) == team), players: humans.iter().filter(|_| random).filter_map(player).collect() })
 }
 
 /// The battles in `path`, each id once; lines that do not parse are skipped, no file is no battles.
@@ -203,7 +206,7 @@ pub struct Seen {
 pub fn summary(local: &[Battle], seed: &Seed, before: &str) -> HashMap<i64, Seen> {
     let mut all: HashMap<i64, Seen> = HashMap::new();
     let mut add = |account: i64, id: &str, fact: Fact| {
-        if !before.is_empty() && id >= before {
+        if account <= 0 || (!before.is_empty() && id >= before) {
             return;
         }
         let s = all.entry(account).or_insert(Seen { n: 0, pct: 0.0, last: String::new(), facts: vec![], pr: None });
@@ -429,9 +432,59 @@ mod tests {
     fn the_built_in_table_is_whole() {
         let seed = seed();
         assert!(!seed.seen.is_empty() && seed.battles.is_sorted());
+        assert!(seed.seen.keys().all(|&acc| acc > 0));
         assert!(seed.seen.values().all(|runs| !runs.is_empty() && runs.len() % SEED_STRIDE == 0));
         assert_eq!(seed.seats().count(), seed.seen.values().map(|r| r.len() / SEED_STRIDE).sum::<usize>());
         assert!(seed.seats().all(|(_, _, f)| f.place <= 1.0 && f.life <= 1.0));
         assert!(models().classes.len() == 5 && models().cap == 3000.0);
+    }
+
+    #[test]
+    fn bot_seats_do_not_enter_the_seen_table() {
+        let mut a = arena("15,11,0,1");
+        a["playersPerTeam"] = json!(12);
+        let row = |account: i64, name: &str, team: i64, xp: i64, damage: i64| {
+            let mut r = player(account, team, 0, true, 600.0);
+            (r[1], r[415], r[438]) = (json!(name), json!(xp), json!(damage));
+            r
+        };
+        let res = packet(
+            2900000001,
+            0,
+            vec![
+                row(2900000001, "Player_01", 0, 900, 50_000),
+                row(-1000001, ":Bot_01:", 0, 1500, 80_000),
+                row(2900000002, "Player_02", 1, 700, 30_000),
+                row(-1000002, ":Bot_02:", 1, 1200, 40_000),
+            ],
+        );
+        let b = battle(&a, &res, "20261215_000001").unwrap();
+        assert_eq!(b.players.len(), 2);
+        assert!(b.players.iter().all(|p| p.account > 0));
+        assert_eq!(b.players.iter().find(|p| p.account == 2900000001).unwrap().rank, 1);
+        let facts: Vec<_> = b.facts().collect();
+        assert_eq!(facts.len(), 2);
+        assert!(facts.iter().all(|(acc, f)| *acc > 0 && f.place > 0.0 && f.place < 1.0 && f.xpr.is_finite()));
+        assert_eq!(facts.iter().find(|(acc, _)| *acc == 2900000001).unwrap().1.place, 0.5);
+    }
+
+    #[test]
+    fn training_room_replay_records_no_seats_in_seen_table() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seen-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let table = Table::open(path.clone());
+        for (id, per_team) in [("20261213_195752", 1), ("20261214_031846", 3)] {
+            let mut room = arena("15,11,0,1");
+            (room["matchGroup"], room["playersPerTeam"], room["mapName"]) = (json!("pvp"), json!(per_team), json!("spaces/00_CO_ocean"));
+            assert!(table.record(&room, &results(0), id));
+            assert!(table.not_random(id));
+        }
+        let rows = read(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|b| b.players.is_empty()));
+        assert!(summary(&rows, &Seed { battles: vec![], seen: HashMap::new() }, "").is_empty());
     }
 }
