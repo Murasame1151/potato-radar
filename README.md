@@ -8,6 +8,8 @@
 
 **[下载最新版](https://github.com/Simohara/potato-radar/releases/latest)**（Windows 10/11 64 位，单个 `radar-app.exe` 约 15 MB 或压缩包约 6 MB，免安装）
 
+**[一图看懂：快速上手](screenshots/quickstart.png)**（新阵容、实时胜率、赛后复盘、战绩和每天 / 每局评价）
+
 游戏内开着录像功能，程序放副屏或角落，进随机战自动弹出。默认 1060 宽窗口，支持简体中文 / 繁體中文 / English / 日本語（首次随系统语言，可在「设置 → 语言」切换，船名地图名同步换）。
 
 ## 进图
@@ -80,9 +82,9 @@
 
 ## 上手和常见问题
 
-在 [Releases](https://github.com/Simohara/potato-radar/releases/latest) 下 `radar-app.exe`（约 15 MB）或压缩包（约 6 MB），Win10/11 64 位免安装。无代码签名，SmartScreen 首次拦截放行即可。需开游戏录像，多客户端在「设置 → 游戏目录」选。
+在 [Releases](https://github.com/Simohara/potato-radar/releases/latest) 下 `radar-app.exe`（约 15 MB）或压缩包（约 6 MB），Win10/11 64 位免安装。无代码签名，SmartScreen 首次拦截放行即可。需开游戏录像，多客户端在「设置 → 游戏目录」选，没找到客户端可点「手动选择」。
 
-- **支持哪些服务器？** 亚服、美服、欧服（作者仅亚服实测）。
+- **支持哪些服务器？** 亚服、美服、欧服、国服、莱服（作者仅亚服实测；国服、莱服是新加的，可能有问题）。
 - **进图不出阵容？** 未开录像，或「设置 → 游戏目录」选错。
 - **有人水表空着？** 隐藏战绩；遇过会显示灰字预估 PR（如 `约1,180`），遇得少误差大。
 - **清空数据？** 关程序删 `%LOCALAPPDATA%\potato-radar\`（便携版删 `data`）。

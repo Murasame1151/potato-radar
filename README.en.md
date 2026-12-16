@@ -8,6 +8,8 @@ A Random Battle match monitor for World of Warships. Pulls both lineups in secon
 
 **[Download Latest](https://github.com/Simohara/potato-radar/releases/latest)** (Windows 10/11 64-bit, single `radar-app.exe` ~15 MB or the zip ~6 MB, portable)
 
+**[Quick start in one picture](screenshots/quickstart.en.png)** (new roster, live win odds, post-battle review, recent stats, day and battle verdicts)
+
 Turn on replays in the game, park the window on a second screen or in a corner, and it pops up when a Random Battle starts. Default width is 1060, with four UI languages: 简体中文 / 繁體中文 / English / 日本語 (follows system language on first run; switch in Settings → Language, and ship/map names follow).
 
 ## Loading In
@@ -80,9 +82,9 @@ Key **Settings**:
 
 ## Setup & FAQ
 
-Grab `radar-app.exe` (~15 MB) or the zip (~6 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest)—Windows 10/11 64-bit, no install. Unsigned binary, so SmartScreen may warn once. Enable replays in-game; with multiple installs, pick yours in **Settings → Game Dir**.
+Grab `radar-app.exe` (~15 MB) or the zip (~6 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest)—Windows 10/11 64-bit, no install. Unsigned binary, so SmartScreen may warn once. Enable replays in-game; with multiple installs, pick yours in **Settings → Game Dir**; if yours isn't found, use **Pick manually** there.
 
-- **Supported servers?** Asia, NA, and EU (tested primarily on Asia).
+- **Supported servers?** Asia, NA, EU, China and Lesta (tested primarily on Asia; China and Lesta are new and may have rough edges).
 - **Roster blank on load?** Replays are off in-game, or **Settings → Game Dir** points to the wrong install.
 - **Someone's stats are empty?** Private profile. Past local Random encounters show a gray `~1,180` class PR estimate (wide margin on 1–2 games).
 - **Wipe data and start fresh?** Close the app and delete `%LOCALAPPDATA%\potato-radar\` (or `data` next to the exe).
