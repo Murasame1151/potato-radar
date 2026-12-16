@@ -1764,6 +1764,11 @@
 "期待EXP",
 "應得經驗"
 ],
+"开启简约后，自己、带标签或分量重的留两行，其余缩成一行，数据只留评分（开打后换本局伤害）。点开照样看详情，设置会自动记住。": [
+"Compact: you, players with tags, or big Pull keep 2 lines; others shrink to 1 line with PR (battle damage in match). Click a row for details; saved.",
+"簡易表示にすると、自分・タグ付き・影響が大きいプレイヤーは2行のまま、他は1行になり数値はPR（開戦後は今戦の与ダメ）のみ表示。クリックで詳細が開き、設定は保存されます。",
+"開啟簡約後，自己、有標籤或份量重的保留兩行，其他人縮成一行，數據只留評分（開打後改看本場傷害）。點開一樣能看詳情，設定會自動記住。"
+],
 "开局": [
 "Early",
 "序盤",
@@ -2918,6 +2923,11 @@
 "Tier box color shows this player's own Pull (same math as divs). Red = drags down, gray = near avg, green to purple = stronger carry; on the enemy team, deeper purple = bigger threat.",
 "Tier枠の色は個人の影響（計算はプラと同じ）。赤は足枷、灰は平均並み、緑〜紫ほどキャリー力が高く、敵なら紫ほど危険。",
 "階級格顏色是他單人的份量，算法同組隊。紅拖後腿，灰近平均水準，綠到紫越能凱瑞；在敵方越紫越危險。"
+],
+"简约": [
+"Compact",
+"簡易",
+"簡約"
 ],
 "算上你们的开局胜率。": [
 "Opening WR with you and your div.",

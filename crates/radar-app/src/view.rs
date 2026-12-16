@@ -233,6 +233,8 @@ pub enum Toggle {
     Update,
     /// 匿名统计: each account counted once in the stats release's downloads.
     Stats,
+    /// 简约 by the tabs: the roster draws only the key players in full.
+    Compact,
 }
 
 /// The settings: Chinese ship names, and what an opened player shows.
@@ -249,11 +251,14 @@ pub struct Prefs {
     pub update: bool,
     pub stats: bool,
     pub lang: Lang,
+    /// The roster's 简约 version: players with no mark and little pull on one line, ship, name and score
+    /// (user, 2026-12-16: "只显示关键人的数据即可，普通人就略过写个pr").
+    pub compact: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"
-        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh }
+        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh, compact: false }
     }
 }
 
@@ -467,6 +472,21 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
         }
         pen.hit(Rect::new(x, top, w, 37.0), hit);
         x += w + gap;
+    }
+    // 简约 after the tabs while the roster is on show: its name, then a switch (user, 2026-12-16: "做成一个开关样式")
+    if v.tab == Tab::Roster {
+        let (hit, on) = (Hit::Toggle(Toggle::Compact), v.prefs.compact);
+        let ink = (14.0, 500, if on || v.hover == Some(hit) { INK } else { MUTE });
+        let named = pen.width("简约", ink);
+        let (track, knob) = ((32.0, 18.0), 14.0);
+        let r = Rect::new(x, top + 7.5, named + 6.0 + track.0, 22.0);
+        pen.text("简约", x, r.y + base(22.0, 14.0), Align::Left, ink);
+        let (tx, ty) = (x + named + 6.0, r.y + (r.h - track.1) / 2.0);
+        pen.fill(tx, ty, track.0, track.1, track.1 / 2.0, if on { US } else { Color::hex(0xc4cad0, 1.0) });
+        let kx = if on { tx + track.0 - 2.0 - knob } else { tx + 2.0 };
+        pen.fill(kx, ty + 2.0, knob, knob, knob / 2.0, WHITE);
+        pen.hit(r, hit);
+        pen.tip(r, "compact");
     }
     let mut x = v.size.0 - 26.0;
     let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));

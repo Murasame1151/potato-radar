@@ -235,8 +235,8 @@ fn the_opening_goes_by_the_lean_and_the_rest_by_the_live_chance() {
 fn a_logged_moment_as_a_picture() {
     let Ok(shot) = std::env::var("RADAR_SHOT") else { return };
     let parts = shot.split('|').collect::<Vec<_>>();
-    let [log, sec, out] = parts[..3] else { panic!("RADAR_SHOT=log|second|png[|roster]") };
-    let roster = parts.get(3) == Some(&"roster");
+    let [log, sec, out] = parts[..3] else { panic!("RADAR_SHOT=log|second|png[|roster|compact]") };
+    let roster = matches!(parts.get(3), Some(&"roster" | &"compact"));
     let (text, sec) = (std::fs::read_to_string(log).unwrap(), sec.parse::<f64>().unwrap());
     let mut lines = text.lines();
     let first: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -253,6 +253,7 @@ fn a_logged_moment_as_a_picture() {
         (v.size.0, v.tab) = (1060.0, Tab::Roster);
     }
     v.prefs.lang = super::shots::lang();
+    v.prefs.compact = parts.get(3) == Some(&"compact");
     v.size.1 = super::page(&m, &Lists::default(), &v, &Guess).wanted;
     std::fs::write(out, kit::offscreen::png(&super::page(&m, &Lists::default(), &v, &Guess).scene, v.size.0, v.scale, false).unwrap()).unwrap();
 }
@@ -884,6 +885,53 @@ fn only_a_hidden_profile_shows_what_was_seen_of_him() {
     assert!(texts(&p).contains(&"约1,180") && p.tips.iter().any(|tip| tip.1 == "seen"));
     assert!(texts(&open).contains(&"隐藏战绩 · 见过 3 局 · 队内经验前 30%"));
     assert_eq!(open.tips.iter().filter(|tip| tip.1 == "seen").count(), 2);
+}
+
+#[test]
+fn the_compact_roster_keeps_two_lines_for_the_key_players_only() {
+    let m = Model { battle: Some(fixture()), ..Default::default() };
+    let full = View { tab: Tab::Roster, size: (1060.0, 900.0), ..view() };
+    let compact = View { prefs: Prefs { compact: true, ..full.prefs }, ..full };
+    let rows = |v: &View| page(&m, v).hits.into_iter().filter_map(|(r, h)| matches!(h, Hit::Player(..)).then_some((h, r.h))).collect::<Vec<_>>();
+    // the pill is there on the roster only
+    assert!(page(&m, &full).hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Compact)));
+    assert!(!page(&m, &View { tab: Tab::Focus, ..full }).hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Compact)));
+    assert!(rows(&full).iter().all(|r| r.1 == 46.0));
+    let b = m.battle.as_ref().unwrap();
+    let player = |h: Hit| match h {
+        Hit::Player(enemy, i) => &if enemy { &b.enemies } else { &b.allies }.players[i],
+        _ => unreachable!(),
+    };
+    let short = rows(&compact);
+    assert!(short.iter().any(|r| r.1 == 26.0) && short.iter().any(|r| r.1 == 46.0), "{short:?}");
+    let mut blue = 0;
+    for (h, height) in short {
+        let p = player(h);
+        // no frame here, so no pull: the key ones are the user, the marked and those scored blue and up
+        let scored = p.score.is_some_and(|s| s >= 1750.0) && p.overall.is_some();
+        blue += usize::from(scored && super::roster::tags_of(p).is_empty());
+        assert_eq!(height == 46.0, p.is_self || !super::roster::tags_of(p).is_empty() || scored, "{}", p.name);
+    }
+    assert!(blue > 0, "the sample has a blue score with no mark");
+}
+
+#[test]
+fn a_mark_with_no_room_beside_the_ship_goes_after_the_name() {
+    let mut b = fixture();
+    let p = &mut b.allies.players[0];
+    // a 3-character ship keeps 45 of the ~98 the names have; 不如脚本 takes 55
+    (p.ship.id, p.ship.name, p.score) = ("no-such-ship".into(), "莫斯科".into(), Some(600.0));
+    (p.flags.novice, p.flags.afk_bot) = (false, false);
+    assert!(p.overall.is_some() && super::roster::tags_of(p) == ["不如脚本"]);
+    // a battle under way: its centre figure is 12 wider, which leaves the names ~90 at 1060
+    let m = Model { battle: Some(b), did: vec![crate::battle::PlayerNow { account: 1, ..Default::default() }], ..Default::default() };
+    let roster = View { tab: Tab::Roster, size: (1060.0, 900.0), ..view() };
+    let p = page(&m, &roster);
+    // the ship is drawn styled, so the name is what the mark is checked against: on its line, after it, the name cut
+    let name = m.battle.as_ref().unwrap().allies.players[0].name.clone();
+    let find = |f: &dyn Fn(&str) -> bool| boxes(&p).into_iter().find(|b| f(&b.0)).unwrap_or_else(|| panic!("{:?}", texts(&p))).1;
+    let (name, mark) = (find(&|t| t.ends_with('…') && name.starts_with(t.trim_end_matches('…'))), find(&|t| t == "不如脚本"));
+    assert!((mark.y - name.y).abs() < 4.0 && mark.x > name.x + name.w, "{name:?} {mark:?}");
 }
 
 #[test]

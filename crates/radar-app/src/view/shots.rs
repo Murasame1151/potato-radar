@@ -217,6 +217,8 @@ fn render_the_battle_pages() {
         divided.frame.as_mut().unwrap().divisions = divisions;
     }
     shoot(&dir, "roster-divisions-1060", &divided, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, ..base }, None);
+    let compact = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { compact: true, ..base.prefs }, ..base };
+    shoot(&dir, "roster-compact-1060", &divided, &d, compact, None);
     // after them the column is at its fullest: the share with its bar, what even odds take, the risk line, and an
     // English map name that leaves the clock no room beside it
     let frame = opening.frame.as_mut().unwrap();

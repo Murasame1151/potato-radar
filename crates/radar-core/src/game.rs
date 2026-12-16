@@ -110,8 +110,11 @@ fn ranked(listed: Vec<(PathBuf, Source)>) -> Vec<Found> {
     found
 }
 
+/// The newest file in `replays` or one folder down: with `<versioned>` on in engine_config.xml the game keeps a folder per version.
 fn last_played(game: &Path) -> Option<SystemTime> {
-    fs::read_dir(game.join("replays")).ok()?.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).filter_map(|m| m.modified().ok()).max()
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
+    let files = entries(game.join("replays")).into_iter().flat_map(|e| if e.path().is_dir() { entries(e.path()) } else { vec![e] });
+    files.filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).filter_map(|m| m.modified().ok()).max()
 }
 
 /// Candidates from Wargaming Game Center records and Steam libraries, in that order.
@@ -214,5 +217,15 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(got.iter().map(|f| (f.path.clone(), f.source)).collect::<Vec<_>>(), [(new, Source::Steam), (old, Source::GameCenter), (never, Source::GameCenter)]);
         assert!(got[2].played.is_none());
+    }
+
+    #[test]
+    fn a_replay_in_a_version_folder_counts_as_played() {
+        let game = std::env::temp_dir().join(format!("potato-radar-versioned-{}", std::process::id()));
+        fs::create_dir_all(game.join("replays").join("15.11.0.0")).unwrap();
+        fs::File::create(game.join("replays").join("15.11.0.0").join("a.wowsreplay")).unwrap();
+        let played = last_played(&game);
+        fs::remove_dir_all(&game).unwrap();
+        assert!(played.is_some());
     }
 }

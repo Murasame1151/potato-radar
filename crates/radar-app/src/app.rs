@@ -596,6 +596,7 @@ impl Radar {
                     Toggle::Personal => p.personal = !p.personal,
                     Toggle::Update => p.update = !p.update,
                     Toggle::Stats => p.stats = !p.stats,
+                    Toggle::Compact => p.compact = !p.compact,
                     Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
                 }
                 self.save();
