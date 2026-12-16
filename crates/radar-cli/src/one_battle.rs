@@ -177,7 +177,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     let mut full_tx = (opts.mode == plan_a::Mode::Full).then_some(full_tx);
     let mut full_job = tokio::task::JoinSet::new();
     let plan_feed = plans.cloned().map(|p| (p, session.clone(), personal.then(|| data.to_path_buf())));
-    let mut feed = LiveFeed::open(&arena, &view, &models_dir(data), Some(&file.with_file_name("temp.wowsreplay")), &expected_file, plan_feed).map_err(|e| eprintln!("这一局没有实况: {e:#}")).ok();
+    let mut feed = LiveFeed::open(&arena, &view, &models_dir(data), Some(&game::live_replay(file)), &expected_file, plan_feed).map_err(|e| eprintln!("这一局没有实况: {e:#}")).ok();
     let mut refetch = fetch::Refetch::default();
     // Ships the catalogue still lacks (the one request failed, or WG left them out of its answer) are asked for again
     // beside the live feed: until they are known they count as nameless and without a tier. Ends with this function.

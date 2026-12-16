@@ -161,9 +161,28 @@ fn steam_libraries() -> Vec<PathBuf> {
     libraries
 }
 
-/// Newest tempArenaInfo.json under `replays`, as ApeRadar scans it (depth 7, 600 dirs).
+/// Newest tempArenaInfo.json under `replays`, as ApeRadar scans it (depth 7, 600 dirs), or the one in `profile`: a
+/// 15.11 with `<versioned>true</versioned>` in engine_config.xml writes it there (a user's serve.log, 2026-12-16).
 pub fn latest_arena(game: &Path) -> Option<(PathBuf, SystemTime)> {
-    fn scan(dir: &Path, depth: u32, visited: &mut u32, best: &mut Option<(PathBuf, SystemTime)>) {
+    let profile = game.join("profile").join("tempArenaInfo.json");
+    let in_profile = fs::metadata(&profile).and_then(|m| m.modified()).ok().map(|time| (profile, time));
+    newest(&game.join("replays"), "tempArenaInfo.json").into_iter().chain(in_profile).max_by_key(|(_, time)| *time)
+}
+
+/// The replay the game is writing for the battle of `arena`, its tempArenaInfo.json: temp.wowsreplay beside it, or,
+/// for an arena file in `profile`, the newest one under the game's `replays`.
+pub fn live_replay(arena: &Path) -> PathBuf {
+    let beside = arena.with_file_name("temp.wowsreplay");
+    if beside.exists() {
+        return beside;
+    }
+    let replays = arena.parent().and_then(Path::parent).map(|game| game.join("replays"));
+    replays.and_then(|dir| newest(&dir, "temp.wowsreplay")).map_or(beside, |(file, _)| file)
+}
+
+/// The newest file called `name` in `dir` and below.
+fn newest(dir: &Path, name: &str) -> Option<(PathBuf, SystemTime)> {
+    fn scan(dir: &Path, name: &str, depth: u32, visited: &mut u32, best: &mut Option<(PathBuf, SystemTime)>) {
         *visited += 1;
         if depth > 7 || *visited > 600 {
             return;
@@ -174,8 +193,8 @@ pub fn latest_arena(game: &Path) -> Option<(PathBuf, SystemTime)> {
                 continue;
             }
             if kind.is_dir() {
-                scan(&entry.path(), depth + 1, visited, best);
-            } else if entry.file_name().to_string_lossy().eq_ignore_ascii_case("tempArenaInfo.json") {
+                scan(&entry.path(), name, depth + 1, visited, best);
+            } else if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
                 if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
                     if best.as_ref().map_or(true, |(_, t)| time > *t) {
                         *best = Some((entry.path(), time));
@@ -185,7 +204,7 @@ pub fn latest_arena(game: &Path) -> Option<(PathBuf, SystemTime)> {
         }
     }
     let mut best = None;
-    scan(&game.join("replays"), 0, &mut 0, &mut best);
+    scan(dir, name, 0, &mut 0, &mut best);
     best
 }
 
@@ -217,6 +236,29 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(got.iter().map(|f| (f.path.clone(), f.source)).collect::<Vec<_>>(), [(new, Source::Steam), (old, Source::GameCenter), (never, Source::GameCenter)]);
         assert!(got[2].played.is_none());
+    }
+
+    /// A user's 15.11 with `<versioned>true</versioned>` from a mod (serve.log of 2026-12-16): the arena file is
+    /// written to `profile`, the growing replay to `replays\<version>`.
+    #[test]
+    fn an_arena_file_in_profile_is_found() {
+        let game = std::env::temp_dir().join(format!("potato-radar-profile-arena-{}", std::process::id()));
+        let (profile, replays) = (game.join("profile"), game.join("replays").join("15.11.0.0"));
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&replays).unwrap();
+        fs::File::create(replays.join("temp.wowsreplay")).unwrap();
+        assert_eq!(latest_arena(&game), None);
+        fs::File::create(profile.join("tempArenaInfo.json")).unwrap();
+        let found = latest_arena(&game).map(|(file, _)| file);
+        let live = live_replay(&profile.join("tempArenaInfo.json"));
+        // the usual place: both in `replays`, where the one beside the arena file is the battle's
+        fs::File::create(game.join("replays").join("tempArenaInfo.json")).unwrap();
+        fs::File::create(game.join("replays").join("temp.wowsreplay")).unwrap();
+        let usual = live_replay(&game.join("replays").join("tempArenaInfo.json"));
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!(found, Some(profile.join("tempArenaInfo.json")));
+        assert_eq!(live, replays.join("temp.wowsreplay"));
+        assert_eq!(usual, game.join("replays").join("temp.wowsreplay"));
     }
 
     #[test]

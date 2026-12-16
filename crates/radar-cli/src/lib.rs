@@ -113,7 +113,7 @@ pub async fn run() -> Result<()> {
     if mode == "watch" {
         let models = models_dir(&data);
         let plan = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型: {e:#}")).ok();
-        let mut feed = LiveFeed::open(&arena, &view, &models, Some(&stream.unwrap_or_else(|| file.with_file_name("temp.wowsreplay"))), &data.join("expected.json"), plan.map(|p| (p, seat::Session::default(), None)))?;
+        let mut feed = LiveFeed::open(&arena, &view, &models, Some(&stream.unwrap_or_else(|| game::live_replay(&file))), &data.join("expected.json"), plan.map(|p| (p, seat::Session::default(), None)))?;
         loop {
             match feed.poll()? {
                 Poll::Ended => {
