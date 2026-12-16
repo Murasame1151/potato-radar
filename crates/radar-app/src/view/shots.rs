@@ -11,8 +11,22 @@ impl TextMeasure for Approx {
     }
 }
 
+/// The language of the pictures: `RADAR_SHOTS_LANG` = zh (default), en, ja or tw.
+pub(super) fn lang() -> Lang {
+    match std::env::var("RADAR_SHOTS_LANG").as_deref() {
+        Ok("en") => Lang::En,
+        Ok("ja") => Lang::Ja,
+        Ok("tw") => Lang::Tw,
+        _ => Lang::Zh,
+    }
+}
+fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
+    super::mini(m, &View { prefs: Prefs { lang: lang(), ..v.prefs }, ..*v }, measure)
+}
+
 /// As the app does: as tall as the content (at least 440) unless `h` is given.
 fn shoot(dir: &std::path::Path, name: &str, m: &Model, d: &Lists, v: View, h: Option<f32>) {
+    let v = View { prefs: Prefs { lang: lang(), ..v.prefs }, ..v };
     // a window taller than 440 folds the tables less tightly, so ask from a tall one
     let first = page(m, d, &View { size: (v.size.0, 3000.0), ..v }, &Approx);
     // all of the page, to set beside the prototype: 战绩 itself asks for less and scrolls
@@ -152,12 +166,13 @@ fn render_the_battle_pages() {
     let mut live = Model { battle: Some(fixture()), ..Default::default() };
     play(&mut live);
     let base = View { scale: 1.0, ..Default::default() };
-    for w in [720.0, 840.0, 1000.0] {
+    for w in [720.0, 840.0, 1000.0, 1060.0] {
         let at = |tab: Tab| View { size: (w, 440.0), tab, ..base };
         shoot(&dir, &format!("wait-{w}"), &Model::default(), &d, at(Tab::Focus), None);
         shoot(&dir, &format!("before-{w}"), &before, &d, at(Tab::Focus), None);
         shoot(&dir, &format!("focus-{w}"), &live, &d, at(Tab::Focus), None);
         shoot(&dir, &format!("roster-{w}"), &live, &d, View { open: Some((true, 0)), ..at(Tab::Roster) }, None);
+        shoot(&dir, &format!("roster-pre-{w}"), &before, &d, at(Tab::Roster), None);
         shoot(&dir, &format!("numbers-{w}"), &live, &d, at(Tab::Numbers), None);
         shoot(&dir, &format!("settings-{w}"), &live, &d, at(Tab::Settings), None);
     }
@@ -173,6 +188,35 @@ fn render_the_battle_pages() {
     let frame = opening.frame.as_mut().unwrap();
     (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true, even: Some(1.5e5) }));
     shoot(&dir, "opening", &opening, &d, View { size: (840.0, 440.0), ..base }, None);
+    // 阵容 at the loading screen with made-up pulls and divisions, for the README: two divisions a side
+    let mut divided = Model { battle: Some(fixture()), frame: opening.frame.clone(), ..Default::default() };
+    {
+        use radar_core::live::divisions::{Division, Kind, PlayerPull};
+        let b = divided.battle.clone().unwrap();
+        let id = |p: &Player| p.account_id.as_ref().and_then(|a| a.parse::<i64>().ok());
+        let frame = divided.frame.as_mut().unwrap();
+        (frame.ship_weights, frame.alerts) = (Vec::new(), Vec::new());
+        frame.pulls = b.everyone().filter_map(|p| Some(PlayerPull { account: id(p)?, points: (p.score? - 1150.0) / 50.0 })).collect();
+        let pull = |a: i64| frame.pulls.iter().find(|p| p.account == a).map_or(0.0, |p| p.points);
+        // the kind by the two-player cut-offs of radar_core::live::divisions, without a record
+        let division = |ally: bool, players: &[&Player]| {
+            let accounts: Vec<i64> = players.iter().filter_map(|p| id(p)).collect();
+            let core = accounts.iter().copied().max_by(|a, b| pull(*a).total_cmp(&pull(*b)));
+            let points = accounts.iter().map(|a| pull(*a)).sum::<f64>() * 1.2;
+            let kind = if points >= 15.0 { Kind::Boss } else if points <= -8.0 { Kind::Toy } else { Kind::Plain };
+            Division { ally, accounts, points, record: None, kind, core }
+        };
+        // ours: the two best; theirs: the two best and the two worst
+        fn ranked(players: &[Player]) -> Vec<&Player> {
+            let mut scored: Vec<&Player> = players.iter().filter(|p| p.score.is_some()).collect();
+            scored.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+            scored
+        }
+        let (a, e) = (ranked(&b.allies.players), ranked(&b.enemies.players));
+        let divisions = vec![division(true, &a[..2]), division(false, &e[..2]), division(false, &e[e.len() - 2..])];
+        divided.frame.as_mut().unwrap().divisions = divisions;
+    }
+    shoot(&dir, "roster-divisions-1060", &divided, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, ..base }, None);
     // after them the column is at its fullest: the share with its bar, what even odds take, the risk line, and an
     // English map name that leaves the clock no room beside it
     let frame = opening.frame.as_mut().unwrap();

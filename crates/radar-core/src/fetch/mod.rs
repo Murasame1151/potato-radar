@@ -66,6 +66,10 @@ pub struct RawPlayer {
     pub deep: Option<DeepStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clan: Option<PlayerClan>,
+    /// Random battles' base experience (vortex `pvp.original_exp`); the public API has no such number (its `xp` is
+    /// vortex's `premium_exp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_xp: Option<u64>,
     /// What is still being fetched for this player: "stats" and / or "extras". Never stored.
     #[serde(skip)]
     pub pending: Vec<String>,
@@ -103,7 +107,7 @@ impl RawPlayer {
     /// Nothing fetched yet: a name, and whether it is one of the game's bots.
     pub fn new(name: &str) -> Self {
         let status = if name.starts_with(':') { Status::Bot } else { Status::Unavailable };
-        Self { name: name.into(), account_id: None, status, error: None, overall: Combat::default(), solo: Combat::default(), ships: HashMap::new(), karma: None, recent: None, deep: None, clan: None, pending: Vec::new(), transient: false }
+        Self { name: name.into(), account_id: None, status, error: None, overall: Combat::default(), solo: Combat::default(), ships: HashMap::new(), karma: None, recent: None, deep: None, clan: None, base_xp: None, pending: Vec::new(), transient: false }
     }
 
     pub fn waits(&self, what: &str) -> bool {
@@ -118,7 +122,9 @@ impl RawPlayer {
                 let karma = if fresh.status == Status::Hidden { None } else { fresh.karma.or(self.karma) };
                 let deep = if fresh.status == Status::Hidden { fresh.deep } else { fresh.deep.or(self.deep.take()) };
                 let clan = fresh.clan.or(self.clan.take());
-                *self = RawPlayer { karma, recent: self.recent.take(), deep, clan, pending, ..fresh };
+                // the public API's answer has no base experience: keep the one vortex gave before
+                let base_xp = if fresh.status == Status::Hidden { None } else { fresh.base_xp.or(self.base_xp) };
+                *self = RawPlayer { karma, recent: self.recent.take(), deep, clan, base_xp, pending, ..fresh };
             }
             Update::Extras(karma, recent) => self.apply(Update::ExtrasFull { karma, recent, deep: None, clan: None }),
             Update::ExtrasFull { karma, recent, deep, clan } => {
@@ -156,6 +162,7 @@ impl RawPlayer {
         } else if account["statistics"]["pvp"].is_object() {
             let stats = &account["statistics"];
             (self.overall, self.solo, self.status) = (parse_combat(&stats["pvp"]), parse_combat(&stats["pvp_solo"]), Status::Ready);
+            self.base_xp = stats["pvp"]["original_exp"].as_u64();
             self.karma = karma_of(account).filter(|_| opts.karma);
         } else {
             return false;

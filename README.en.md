@@ -1,116 +1,99 @@
-<p align="center"><img src="crates/radar-app/icons/icon.svg" width="128" alt="Haihou Tongjian icon"></p>
+<p align="center"><img src="crates/radar-app/icons/icon.svg" width="128" alt="海猴通鉴"></p>
 
-# Haihou Tongjian (海猴通鉴)
+# Potato Radar
 
-[中文](README.md) | **English**
+[简体中文](README.md) | **English** | [日本語](README.ja.md)
 
-A Windows desktop stats radar I wrote for World of Warships random battles. When a match loads, it pulls both teams' stats, tracks live win probability as the fight unfolds, flags who to focus fire or keep alive, and puts together a post-game breakdown from the replay once the match ends.
+A Random Battle match monitor for World of Warships. Pulls both lineups in seconds on load, tracks live win odds, focus targets, and the damage needed to carry, then reads the replay for a post-battle breakdown. All analysis runs on your own PC; nothing goes through any server of the author.
 
-**Heads up:** the app UI is Chinese only. Ship names and map names can be switched to English in Settings (设置); everything else on screen uses the Chinese labels shown in parentheses below.
+**[Download Latest](https://github.com/Simohara/potato-radar/releases/latest)** (Windows 10/11 64-bit, single `radar-app.exe` ~15 MB or the zip ~6 MB, portable)
 
-**[Download the latest release](https://github.com/Simohara/potato-radar/releases/latest)** (Windows 10 / 11 x64, standalone `radar-app.exe` around 14 MB, or `potato-radar-<version>-windows-x64.zip` around 6 MB, no installer).
+Turn on replays in the game, park the window on a second screen or in a corner, and it pops up when a Random Battle starts. Default width is 1060, with four UI languages: 简体中文 / 繁體中文 / English / 日本語 (follows system language on first run; switch in Settings → Language, and ship/map names follow).
 
-Make sure replays are enabled in-game, leave `radar-app.exe` on a second monitor or tucked in a corner, and the lineup appears automatically when you load into a match.
+## Loading In
 
-![Roster tab: live win probability and trend line on the left, both teams on the right, with one player expanded to show ship and account stats](screenshots/roster-1000-native.png)
+Three seconds into loading, see whether MM gave you a freebie or stacked the lobby against you.
 
-*Player names, account IDs, and clan tags in all screenshots are made up.*
+![Roster tab: MM Balance and Opening Odds on the left, face-to-face player stats and PR down the centre](screenshots/roster.png)
 
-## How to use it during a match
+*Player names in the screenshots are made up.*
 
-### Loading in (first 2 minutes): reading the hand
+**Roster & Centre-Line Face-Off**: 24 players sorted by class on two lines each—ship name with ship battles / WR / avg DMG on top, player name with account battles / WR / avg base XP below. Scores face off down the centre line and swap to live battle damage once the match starts. Ratings use 8 text-colour tiers with no heavy background fill, keeping the 1060 window clean. Scoring leans on per-ship avg damage rather than WR (WR is luck; damage doesn't lie). Players seen in the last 7 days load from cache and refresh in the background. Click a row for ship details, solo WR (unpadded by divs), Karma, and 7d recent stats (Karma and 7d stats are display-only and can be toggled off in Settings).
 
-Once a match loads, both rosters appear and stats fill in row by row. Anyone you ran into in the past 7 days loads from local cache first and refreshes in the background once the battle gets going.
+**Divisions, Core & Pull**: Division mates sit grouped at the top of each team under one colour bar, tagged **Carry Div**, **Normal Div**, or **Weak Div** from their pull and div win record, with the main carry marked **Core**. Each player's tier box is coloured by their **Pull**—how many points of win chance their team would lose if an average player took their ship.
 
-For the first two minutes, the big number on the left is Matchmaking Edge (分房优劣), not your win chance. It swaps you (and your division) for average players in the same ships to show whether the MM blessed you or screwed you. Zero is dead even, running up to +100% favorable (顺风) or down to -100% uphill (逆风), across 11 labels from Toss-up (胶着) through Slight (微优 / 微劣), Mild (小优 / 小劣), Favorable / Uphill (顺风 / 逆风), Heavy (大优 / 大劣), to Won / Lost (胜局已定 / 败局已定).
+**Auto Tags After Ship Names**: **Unicum** (PR 2,100+), **Reroll** (low games with high T5+ PR and WR; don't mistake for a newbie at T7 and below), **Rookie** (under 100 Randoms), **Bots/AFK** (suspected AFK bot accounts), **Sub-Bot** (PR below 750 and not a Rookie), **Sealclubber (inflated)** (in T8+ lobbies with stats mostly padded at low tiers), **Div-carried** (sub-50% solo WR pulled up by divisions).
 
-Right underneath is Pre-Battle Win Rate (赛前胜率, labeled 开局预判 on the Data and History tabs), which puts you and your div back in. Say the enemy team loads in with three unicums, MM sits at -30%, and your pre-battle win rate is 52%: you know before the countdown finishes that the match is on your shoulders (我得C / 车队得C), so do not expect random teammates to carry it for you.
+**MM Balance & Opening Odds**: For the first 2 minutes, the big number on the left is **MM Balance** (−100% to +100%, 0 = dead even): it swaps you and your div out for average players to grade the matchmaker across 11 tiers (Even, Edge / Slip, Ahead / Down, Favored / Uphill, Big Lead / Heavy Down, Locked In / Cooked). **Opening Odds** underneath puts you and your div back in. During countdown, check **Focus** for **Threats** and **Soft Targets**, or **Numbers** for class PR averages and cap values.
 
-Next to each ship in Roster (阵容) is a player score centered around 1150 (orange = weak, black = average, green = good, purple = unicum). It leans heavily on average damage in that ship and only uses win rate as a sanity check, since win rate swings with luck while damage is harder to fake. Click any row to see three layers: this match, this ship (ignore tiny sample sizes), and the full account including PR, solo win rate (without div padding), karma (display only, never scored), and recent 7-day stats (both karma and recent stats can be turned off in Settings).
+**Hidden Stats**: For private profiles you've met locally in past Randoms, the score column shows an estimated class PR in gray (like `~1,180`); click for the 80% range and team XP percentile. Display-only, kept out of win-odds math.
 
-Before reading raw scores, check the flags. Suspected AFK bots show AFK (挂机) right in the score column and WG bots show AI (人机); whichever side has more is basically playing shorthanded. Expanding a player shows tags: Novice (新手, too few games for stats to mean much), Reroll (转生, low battle count with strong tier 5+ PR and win rate, so do not treat them like a newcomer at tier 7 and below), Low-Tier Sealclubber (低级炸鱼怪, appears in tier 8+ games when their stats come mostly from sealclubbing at tier 5 and below, marked `(虚高)` next to PR and win rate), and Div-Carried (靠车队).
+## In Battle
 
-Hidden profiles happen a lot. If the radar has seen that player in your local random battles before, it shows a grey estimated PR like `约1,180`, with an expected range and games-seen count when expanded. After only one or two games that guess is very rough, so treat it as a hint only; it never goes into the win rate.
+**Live Odds & My Carry**: At 2 minutes, the big number switches to live win odds with a trend line (dashed = 50%), tracking ships left, HP, points, and caps (plus pickup diff in Arms Race). Below it sit **2m Double-Sink Risk**, **My Carry** / **Div Carry** (turns gold with just the percentage at 100%), and **Win Floor**—the estimated damage needed to bring this battle to 50/50.
 
-While the timer counts down, glance at Focus (重点) for the enemy's main Threats (硬茬) and Soft Targets (突破口), and Data (数据) for per-class averages (if the enemy BBs are all potatoes, you know which flank is softer) plus how much win probability each Cap (占点) is worth to take or lose.
+**Focus Tab Live Feed**:
+- **Alerts** (top): Red enemy threats (**Spree**, **Burst**, **Hot Hand**) and green ally callouts (**Tanking**, **Arson**). Small player names sit beside ship names (no clan tags) so duplicate ships stay clear.
+- **Focus Fire / Protect**: Top 2 enemies to sink (**WR gain if sunk**) and the 1 ally you can't lose (**WR drop if sunk**).
+- **Swings**: Logged live on sharp odds jumps (who sank, ate a massive salvo, or flipped a cap), marked as dots on the chart.
 
-### After 2 minutes: live flow and targets
+**Damage Colours & Live Throwers**: Centre-line live damage is coloured against **that player's own ship average** (red to deep purple, rainbow for monster games; hidden profiles use server ship average). Unspotted totals carry a `+` and fade when too much is unseen; your own number is exact. Above-average players who sink way early with low impact get tagged **Thrower** live—allies, enemies, and yourself included.
 
-At the 2-minute mark, the big number switches to live win probability with a trend line (the dashed line is 50%). It watches the same things you see on screen: ships left, HP, points, and caps. Below it sit 2-Min Collapse Risk (2分钟连沉风险, a heads-up when your team looks prone to losing two or more ships fast, along with roughly where win chance lands if it happens) and your carry damage bar. Once you hit 100% of the damage needed to pull your share, the bar turns gold and leaves just the percentage.
+**Mini Window**
+![Mini window: dark see-through full-width colour bands, crosshair boxes on focus targets, progress band and red flashing alert](screenshots/mini.png)
 
-Around minute five, the Focus tab gets busy:
+Switch to **Mini** in the top right: dark see-through background with full-width colour bands (only the top odds and callout row takes the match tilt tint), white crosshair boxes on the two focus targets, a full-width **Still Need** progress band below, and a red alert line that flashes three times on new alerts. Hit the lock icon for click-through + always-on-top; click it again to unlock.
 
-- Alerts (预警) list living players doing far more than usual (red for enemies to watch out for, green for teammates popping off): Kill Streak (连杀), Surging DPM (猛打), Hot Hand (手热), Fire Spree (点火), and friendly Tanking (抗线). Player names sit in small text next to the ship name so duplicate ships stay clear.
-- Focus Fire (集火) picks the 2 enemy ships whose death swings win rate the most, and Keep Alive (保它) names the 1 friendly ship your team can least afford to lose (sometimes that is you, which is a cue to stop yoloing and kite). Both show the estimated percentage swing right next to the ship.
-- Turning Points (拐点) log sudden win-rate jumps or drops with the cause: a ship going down, a big chunk of HP vanishing, or a cap flipping.
+Win chance is an estimate—don't flame teammates with it.
 
-Each player's live damage sits inside a colored block from red, orange, yellow, green, blue, purple, dark purple, up to rainbow for monster games. The color compares them against *their own* usual damage in that ship, not the server average (hidden profiles fall back to the server average). A 40k-average player hitting 80k lights up purple; a 100k unicum sitting at 80k looks yellow. Live numbers carry a `+` because the client only sees damage within observable range, so real damage is at least that high. When a team has a lot of unseen damage, the colors fade to flag uncertainty. Your own damage number is exact.
+## Post-Battle Review
 
-Above-average players who sink much earlier than peers at their skill level without doing much get a red Blame (战犯) tag, enemy, ally, or yourself.
+Once a battle ends, the app reads the replay automatically: live numbers swap to exact damage and base XP (no `+`), colours shift to 50/50 damage and base XP, and **Thrower** tags are re-evaluated by base XP across all 24 players.
 
-Playing on one monitor and tired of a big window blocking the screen? Click Mini (小窗) in the top right. It shrinks down to win probability and the top two focus-fire targets (or matchmaking edge and two threats in the first two minutes). Hit the lock icon to pin it on top and let mouse clicks pass straight through to the game; click the lock again to unlock.
+Each match gets a short verdict (**Carry**, **Feast**, **Miracle**, **Thrown**, **MM Diff**, **Tourist**, etc.—hover for why). **Focus** switches to post-battle layout:
+- **Swings** & **Post-Battle**: **Early** / **Mid** / **Late** breakdown, class mirror matchups, your sink cost, top-3 delivery rate, and how you did vs your own average.
+- **Highlights**: **Big Salvo**, **Arsonist**, **Melted**, **Clutch Cap**, **Top Spotter**, **Kill Streak**, and **Top Tank**.
+- **Standouts** & **Throwers**: Side-by-side numbers for both teams' extremes.
 
-![Mini window: win probability, top two focus targets, and the lock/restore buttons](screenshots/mini-native.png)
+Only Randoms and Ranked are logged; Co-op, Operations, Events, Brawls, and Training Rooms still show the live radar without saving. Ranked is logged with `Ranked is experimental; odds may be off`. Saved matches stay in **History** with MM Balance, Opening Odds, and 5m Odds to reopen anytime.
 
-### After the battle: the breakdown
+## Recent Stats
 
-Once the match ends, damage and base XP swap to exact numbers from the replay, the `+` goes away, and damage blocks switch to a 50/50 split of damage and base XP. Blame tags are re-judged on base XP across the whole lobby, clearing false calls and catching ones missed mid-game.
+![Recent tab: Kokomi-style daily cards, Today's MM luck two-row timeline, Solo/Div breakdown and per-ship table](screenshots/stats.png)
 
-The Focus tab switches to Post-Battle Breakdown (赛后复盘): Turning Points, an opening / mid-game / endgame strip showing which phase decided the match, class matchups, how much your own death cost (handy when you sink at 17 minutes up 70% and watch the throw happen), whether each side's top three players actually delivered, and how you did versus your own usual numbers.
+Modeled on Kokomi bot cards from local replays, grouped by day (06:00 AM rollover) with **Last 7d** on top.
 
-Below that are Highlights (精彩瞬间): Big Burst (爆发), Arsonist (纵火犯), Melted Under Focus (被集火融化), Key Cap (关键占点), Scout (侦察尖兵), Multi-Sink (接连击沉), and Damage Sponge (挨打王), followed by Overperformers (超常发挥) and Blame (战犯) side by side.
+**Today's MM luck** stacks two rows left to right: MM Balance on top, W/L on bottom with **Clutch** / **Throw** marks, plus expected vs actual wins and a daily verdict—proof when you carried, receipts when MM stacked the deck. Below sit **Solo** / **2-Div** / **3-Div** stats and a per-ship table (PR, WR, avg DMG, kills) in Kokomi colours. **Long-Term Profile** tracks where losses happen, your best comeback ship, and lowest-WR maps. Hover half a second on any number for a plain-English tooltip.
 
-Only Random and Ranked battles are recorded. Training rooms, co-op, operations, events, and brawls still show the live radar, but stay out of history and stats. Ranked is recorded with a visible note (`排位为未开发功能，可能不准`, meaning Ranked is unfinished and may be inaccurate). Recorded games go to History (历史) with matchmaking edge, pre-battle win rate, and 5-minute win rate so you can reopen any match later.
+## Local Data & Settings
 
-### Between matches: the Stats page
+All math runs locally on your PC; public stats come directly from official services and nothing goes through any author server. Data lives in `%LOCALAPPDATA%\potato-radar\` (create a `data` folder next to `radar-app.exe` for portable mode).
 
-The Stats (战绩) tab follows the Kokomi bot card layout, built entirely from your local replays and grouped by day (days roll over at 6:00 AM, so late-night games stay on the same day) with a 7-day rollup at the top.
+Key **Settings**:
+- **Language**: 简体中文 / 繁體中文 / English / 日本語; ship and map names (**Asia ZH** / **CN** / **EN**) switch along or separately.
+- **Import Replays**: Backfills the last 30 days of Randoms from the game's replay folder into History, with a progress count; results show at once, win curves fill in the background.
+- **Export Data / Import Data**: Packs personal data into one zip to move PCs; import merges without overwriting existing matches.
+- **Auto Update / Check Updates**: Checks on launch (never mid-battle), verifies signature and hash before replacing.
+- **Anonymous Count**: The first time each account uses the app on this PC, it downloads one tiny file from GitHub; the download count estimates how many people use it. No name, account or stats are sent; turn it off in Settings.
+- **Replay Playback (Beta)**: Pick a finished replay to scrub second by second and jump via swing chips.
+- **Other toggles**: **Full Win-Odds Model** (on), **Personal Adj.** (off), **Show Karma**, **7d Recent Stats**.
 
-The MM strip (今天分房顺不顺) puts Matchmaking Edge on top and Win/Loss on the bottom from left to right, flagging comebacks and throws. Each match and each day gets a short verdict like Carry (带飞局), Farm Fest (吃肉局), Tourist (逛街局), MM-Screwed (制裁局), Thrown Lead (优势翻车), or Pure Suffering (纯坐牢); hover the label to see why.
+## Setup & FAQ
 
-Below that sit solo, 2-man div, and 3-man div splits, per-ship rows, and a long-term profile showing which phase you lose most often, which ships you turn uphill games in, and your worst maps.
+Grab `radar-app.exe` (~15 MB) or the zip (~6 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest)—Windows 10/11 64-bit, no install. Unsigned binary, so SmartScreen may warn once. Enable replays in-game; with multiple installs, pick yours in **Settings → Game Dir**.
 
-<img src="screenshots/day-1000-native.png" alt="Stats tab: 7-day and daily summary, matchmaking vs results strip, per-battle verdicts, solo/div and per-ship tables" width="720">
+- **Supported servers?** Asia, NA, and EU (tested primarily on Asia).
+- **Roster blank on load?** Replays are off in-game, or **Settings → Game Dir** points to the wrong install.
+- **Someone's stats are empty?** Private profile. Past local Random encounters show a gray `~1,180` class PR estimate (wide margin on 1–2 games).
+- **Wipe data and start fresh?** Close the app and delete `%LOCALAPPDATA%\potato-radar\` (or `data` next to the exe).
+- **Community / feedback**: QQ group `274187814`.
 
-Hover over any number in the main window for half a second for a plain-language tooltip (in Chinese).
+## Building & Credits
 
-## Local data, settings, and limits
+See [BUILD.md](BUILD.md) for source builds and CLI usage.
 
-Everything is computed locally on your machine. History, player cache, the seen-player table, and settings stay in `%LOCALAPPDATA%\potato-radar\`, or in a `data` folder next to `radar-app.exe` for portable mode. Nothing is uploaded anywhere. Other players' public stats are fetched straight from official Wargaming services with no server of mine in between.
+Started as a Rust rewrite of PotatoAlert, following ApeRadar (海猴雷达) for stat lookups. Ship strength from ShipTool, PR baselines from wows-numbers, recent stats from Yuyuko, and stats cards inspired by Kokomi bot.
 
-One plain disclaimer: win probability is an estimate, and it gets matches wrong all the time. Throws and miracle comebacks happen every session. Use it to read the map and pick targets, not as a final call.
+## Licence
 
-Useful options in Settings (设置):
-
-- Import old replays (导入录像) from your game replay folder to backfill history; shows `正在导入 (x/n)` while running.
-- Export and import your own data (导出数据 / 导入数据) as one zip archive (history, stats, settings, seen-player table). Importing merges and deduplicates without wiping existing local records.
-- Portable mode: put a `data` folder next to `radar-app.exe` and the radar stores everything there instead.
-- Auto-update (自动更新): asks before updating, verifies signature and hash, and never pops up during a battle. Includes a toggle and a manual Check for updates (检查更新) button.
-- Replay playback (experimental): open a finished replay and scrub second by second through what the radar saw, with turning points laid out as clickable jump tags.
-- Ship names (Chinese / English) and map names (Asia Chinese / CN server / English).
-
-## Download and FAQ
-
-Grab `radar-app.exe` (~14 MB) or `potato-radar-<version>-windows-x64.zip` (~6 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest) and run it from anywhere. The exe is not code-signed, so Windows SmartScreen may warn you on first launch. Make sure replays are enabled in World of Warships; if you have more than one install, select the active one under Settings → Game directory.
-
-**Which servers work?**
-Asia, NA, and EU. I only play on Asia, so NA and EU are untested; open an issue if something breaks.
-
-**Nothing appears when I enter a battle?**
-Usually replays are turned off in-game, or Settings → Game directory is pointing at another WoWS install.
-
-**Why are some players blank?**
-Hidden profile. If you have met them in randoms before, you will see a grey estimated PR like `约1,180` from those games, though it is rough with only one or two matches seen.
-
-**How do I clear all data and start over?**
-Close the radar and delete `%LOCALAPPDATA%\potato-radar\` (or the `data` folder next to the exe in portable mode).
-
-## Building and credits
-
-To build from source or run the CLI, see [BUILD.md](BUILD.md).
-
-Started as a Rust rewrite of PotatoAlert; stat lookup follows ApeRadar (海猴雷达). Ship strength data comes from ShipTool, PR baselines from wows-numbers, recent stats from Yuyuko, and the stats page layout follows the Kokomi bot cards. Thanks to all of them.
-
-## License
-
-The source is licensed under [GPL-3.0](LICENSE). The prebuilt win-probability module `radar_model.lib` is not: it is closed source, all rights reserved, and may only be used as linked into this program. See [LICENSE-EXCEPTION](LICENSE-EXCEPTION).
+Source code is under [GPL-3.0](LICENSE), excluding the prebuilt `radar_model.lib` (proprietary, all rights reserved, linked only with this app); see [LICENSE-EXCEPTION](LICENSE-EXCEPTION).

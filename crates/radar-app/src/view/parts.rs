@@ -91,6 +91,33 @@ pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f
 /// Text with bold parts, in lines of at most `room`, `lh` apart from the baseline `y`. Returns the number of lines.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn flow(pen: &mut Pen, runs: &[(String, bool)], x: f32, y: f32, room: f32, lh: f32, plain: Ink, bold: Ink) -> usize {
+    lay(pen, &worded(runs), x, y, room, lh, plain, bold)
+}
+
+/// Runs in the window's language: the sentence they make is worded whole, then what was bold (its figures) is found
+/// in it again and made bold.
+pub(super) fn worded(runs: &[(String, bool)]) -> Vec<(String, bool)> {
+    let whole = plain(runs);
+    let said = crate::lang::t(&whole);
+    if said == whole {
+        return runs.to_vec();
+    }
+    let (mut out, mut rest) = (Vec::new(), said.as_ref());
+    for (b, _) in runs.iter().filter(|r| r.1) {
+        let b = crate::lang::t(b);
+        let Some(at) = rest.find(b.as_ref()).filter(|_| !b.is_empty()) else { continue };
+        out.push((rest[..at].to_string(), false));
+        out.push((b.to_string(), true));
+        rest = &rest[at + b.len()..];
+    }
+    out.push((rest.to_string(), false));
+    out.retain(|r| !r.0.is_empty());
+    out
+}
+
+/// `flow` of runs already worded.
+#[allow(clippy::too_many_arguments)]
+fn lay(pen: &mut Pen, runs: &[(String, bool)], x: f32, y: f32, room: f32, lh: f32, plain: Ink, bold: Ink) -> usize {
     // pieces that stay whole, as `wrap` cuts them, each with its weight
     let mut pieces: Vec<(String, bool)> = Vec::new();
     for (text, b) in runs {
@@ -105,13 +132,13 @@ pub(super) fn flow(pen: &mut Pen, runs: &[(String, bool)], x: f32, y: f32, room:
     let (mut at, mut line, mut run, mut run_x, mut run_b) = (x, 0, String::new(), x, false);
     let flush = |pen: &mut Pen, run: &mut String, run_x: f32, b: bool, line: usize| {
         if !run.is_empty() {
-            pen.text(run, run_x, y + lh * line as f32, Align::Left, if b { bold } else { plain });
+            pen.put(run, run_x, y + lh * line as f32, Align::Left, if b { bold } else { plain });
             run.clear();
         }
     };
     for (p, b) in &pieces {
         let ink = if *b { bold } else { plain };
-        let w = pen.width(p, ink);
+        let w = pen.wide(p, ink);
         let wraps = at > x && at + w > x + room;
         if wraps || *b != run_b {
             flush(pen, &mut run, run_x, run_b, line);
@@ -157,11 +184,12 @@ pub(super) fn heading(pen: &mut Pen, y: f32, title: &str, tip: &'static str, not
     }
     let (at, room) = (x + tw + 10.0, end - x - tw - 10.0);
     let (quiet, bold) = ((15.0, 500, MUTE), (15.0, 600, INK));
-    let wide: f32 = note.iter().map(|(t, b)| pen.width(t, if *b { bold } else { quiet })).sum();
+    let note = worded(note);
+    let wide: f32 = note.iter().map(|(t, b)| pen.wide(t, if *b { bold } else { quiet })).sum();
     if wide <= room {
-        flow(pen, note, at, line, f32::INFINITY, 0.0, quiet, bold);
+        lay(pen, &note, at, line, f32::INFINITY, 0.0, quiet, bold);
     } else if room > 0.0 {
-        pen.ell(&plain(note), at, line, room, Align::Left, quiet);
+        pen.cut(&plain(&note), at, line, room, Align::Left, quiet);
     }
     top + 26.5 + 6.0
 }

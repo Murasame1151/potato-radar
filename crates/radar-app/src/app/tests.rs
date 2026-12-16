@@ -36,7 +36,7 @@ fn a_click_on_another_install_is_kept_and_followed() {
 
 #[test]
 fn a_replay_opens_at_its_first_swing_and_goes_wherever_it_is_dragged_or_sent() {
-    let mut r = radar(900.0);
+    let mut r = radar(960.0);
     r.go(Tab::Settings);
     r.settle();
     assert!(r.at(Hit::Replay).is_some());
@@ -267,6 +267,11 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     // 以后再说: not again while the program runs, but 设置 still opens it
     r.press(Hit::UpdateLater);
     assert_eq!((r.view.update, r.owed, r.at(Hit::UpdateNow)), (Update::Found, false, None));
+    // 有新版 in the tab bar opens it from any page, over a battle too
+    assert_eq!(r.view.tab, Tab::Focus);
+    r.press(Hit::Check);
+    assert_eq!(r.view.update, Update::Asking);
+    r.press(Hit::UpdateLater);
     r.press(Hit::Tab(Tab::Settings));
     r.press(Hit::Check);
     assert_eq!(r.view.update, Update::Asking);
@@ -282,8 +287,57 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     assert_eq!(r.view.update, Update::Failed(update::DOWN));
     hear(&mut r, News::Checked(Ok(None)));
     assert_eq!(r.view.update, Update::Latest);
+    r.press(Hit::Tab(Tab::Focus));
+    assert!(r.at(Hit::Check).is_none(), "no 有新版 once nothing is newer");
+    r.press(Hit::Tab(Tab::Settings));
     // 自动更新 is on until unticked, and kept
     assert!(r.saved.prefs.update);
     r.press(Hit::Toggle(Toggle::Update));
     assert!(!r.saved.prefs.update && !r.view.prefs.update);
+}
+
+#[test]
+fn an_account_is_counted_once_and_only_with_the_switch_on() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    b.allies.players.iter_mut().find(|p| p.is_self).unwrap().account_id = Some("2007854337".into());
+    r.live = Model { battle: Some(b), ..Default::default() };
+    r.woken();
+    assert_eq!(r.counting, ["2007854337"]);
+    // no line took it: not kept, and not asked again before the next start
+    tell.send(News::Counted("2007854337".into(), false)).unwrap();
+    r.woken();
+    assert!(r.saved.counted.is_empty() && r.counting.len() == 1);
+    // the next start asks again; a line takes it, and it is kept for good
+    r.counting.clear();
+    r.woken();
+    tell.send(News::Counted("2007854337".into(), true)).unwrap();
+    r.woken();
+    assert_eq!(r.saved.counted, ["2007854337"]);
+    r.counting.clear();
+    r.woken();
+    assert!(r.counting.is_empty());
+    // 匿名统计 off: nothing is asked
+    r.saved.counted.clear();
+    r.view.size = (840.0, 960.0);
+    r.frame();
+    r.press(Hit::Tab(Tab::Settings));
+    r.press(Hit::Toggle(Toggle::Stats));
+    assert!(!r.view.prefs.stats);
+    r.woken();
+    assert!(r.counting.is_empty());
+}
+
+#[test]
+fn a_window_kept_from_before_the_centre_line_roster_is_widened_once() {
+    let read = |text: &str| serde_json::from_str::<Saved>(text).unwrap().widened();
+    // a file from before 2026-12-16: brought up to the new width
+    let old = read(r#"{"width": 840.0}"#);
+    assert_eq!((old.width, old.wide), (SIZE.0, true));
+    // narrowed again after that: it stays
+    let after = read(&serde_json::to_string(&Saved { width: 900.0, ..old }).unwrap());
+    assert_eq!(after.width, 900.0);
+    // wider already: untouched
+    assert_eq!(read(r#"{"width": 1300.0}"#).width, 1300.0);
 }

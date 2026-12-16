@@ -5,7 +5,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// The window the user is working in, to be the dialog's owner; asked for on the window's thread.
 pub(super) fn owner() -> isize {
@@ -17,7 +17,7 @@ pub(super) fn owner() -> isize {
 fn default_name() -> HSTRING {
     // SAFETY: takes nothing
     let t = unsafe { GetLocalTime() };
-    HSTRING::from(format!("海猴通鉴-备份-{:04}{:02}{:02}.zip", t.wYear, t.wMonth, t.wDay))
+    HSTRING::from(&*crate::lang::t(&format!("海猴通鉴-备份-{:04}{:02}{:02}.zip", t.wYear, t.wMonth, t.wDay)))
 }
 
 /// The zip the user picks: one to read (`open`) or one to write, which the dialog has asked about if it is there
@@ -40,14 +40,17 @@ fn show(open: bool, owner: isize, replays: Option<Option<PathBuf>>) -> Option<Pa
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
         let picked = (|| {
             let dialog: IFileDialog = CoCreateInstance(if open { &FileOpenDialog } else { &FileSaveDialog }, None, CLSCTX_INPROC_SERVER).ok()?;
+            // in the language of the thread, which the caller set
+            let kind = HSTRING::from(&*crate::lang::t(if replays.is_some() { "对局录像 (*.wowsreplay)" } else { "海猴通鉴备份 (*.zip)" }));
+            let kind = PCWSTR(kind.as_ptr());
             if let Some(folder) = &replays {
-                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("对局录像 (*.wowsreplay)"), pszSpec: w!("*.wowsreplay") }]).ok()?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.wowsreplay") }]).ok()?;
                 // a folder that cannot be opened leaves the dialog where it would have been
                 if let Some(item) = folder.as_ref().and_then(|f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_os_str()), None).ok()) {
                     let _ = dialog.SetFolder(&item);
                 }
             } else {
-                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("海猴通鉴备份 (*.zip)"), pszSpec: w!("*.zip") }]).ok()?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.zip") }]).ok()?;
                 dialog.SetDefaultExtension(w!("zip")).ok()?;
             }
             if !open {

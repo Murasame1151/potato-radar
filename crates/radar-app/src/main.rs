@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod battle;
+mod lang;
 mod recent;
 mod review;
 mod update;

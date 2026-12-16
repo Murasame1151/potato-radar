@@ -1,5 +1,6 @@
 //! The right pane's pen: what is drawn, pointed at and explained, and the text arithmetic of CSS.
 use super::*;
+use crate::lang::t;
 
 /// Where the baseline of a CSS line box lies below its top. The line's main font is Barlow: ascent 1, descent .2,
 /// each rounded to a whole pixel by the browser.
@@ -59,6 +60,7 @@ pub(super) fn choice(size: f32, on: bool, hover: bool) -> Ink {
 
 impl<'a> Pen<'a> {
     pub(super) fn new(v: &View, measure: &'a dyn TextMeasure) -> Self {
+        crate::lang::set(v.prefs.lang);
         let scale = v.scale.max(1.0);
         Pen {
             items: Vec::new(),
@@ -128,8 +130,8 @@ impl<'a> Pen<'a> {
                         None => return,
                     },
                 };
-                let lines = wrap(text, 270.0, &|t| self.width(t, ink));
-                let wide = lines.iter().map(|l| self.width(l, ink)).fold(0.0, f32::max);
+                let lines = wrap(&t(text), 270.0, &|t| self.wide(t, ink));
+                let wide = lines.iter().map(|l| self.wide(l, ink)).fold(0.0, f32::max);
                 (wide + 24.0, 23.0 * lines.len() as f32 + 18.0, Some(lines))
             }
         };
@@ -149,7 +151,7 @@ impl<'a> Pen<'a> {
         match (body, said.map(|s| s.words)) {
             (Some(lines), _) => {
                 for (i, line) in lines.iter().enumerate() {
-                    self.text(line, x + 12.0, y + 9.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, ink);
+                    self.put(line, x + 12.0, y + 9.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, ink);
                 }
             }
             (None, Some(Words::Table(t, swatch))) => self.table_tip(&t, swatch, x, y, w),
@@ -173,7 +175,7 @@ impl<'a> Pen<'a> {
         let title = self.width(&t.title, value);
         let note = t.note.map_or(0.0, |n| self.width(n, label));
         let w = grid.max(title).max(note).min(340.0 - 24.0) + 24.0;
-        let lines = t.note.map_or(0, |n| wrap(n, w - 24.0, &|s| self.width(s, label)).len());
+        let lines = t.note.map_or(0, |n| wrap(&crate::lang::t(n), w - 24.0, &|s| self.wide(s, label)).len());
         let rows = t.pairs.len().div_ceil(2) as f32;
         let h = 18.0 + 23.0 + 11.0 + 23.0 * rows + if lines > 0 { 11.0 + 23.0 * lines as f32 } else { 0.0 };
         (w, h)
@@ -204,8 +206,8 @@ impl<'a> Pen<'a> {
         if let Some(note) = t.note {
             let below = top + 23.0 * t.pairs.len().div_ceil(2) as f32 + 5.0;
             self.fill(left, below, inner, 1.0, 0.0, thin);
-            for (i, line) in wrap(note, inner, &|s| self.width(s, label)).iter().enumerate() {
-                self.text(line, left, below + 6.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, (15.0, 400, WHITE));
+            for (i, line) in wrap(&crate::lang::t(note), inner, &|s| self.wide(s, label)).iter().enumerate() {
+                self.put(line, left, below + 6.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, (15.0, 400, WHITE));
             }
         }
     }
@@ -245,17 +247,25 @@ impl<'a> Pen<'a> {
     pub(super) fn next(&mut self) {
         self.id.1 += 1;
     }
-    pub(super) fn width(&self, text: &str, (size, weight, _): Ink) -> f32 {
+    /// Every text is written in Chinese and drawn and measured in the language of 设置 (`lang::t`); `wide` and `put`
+    /// take one already worded.
+    pub(super) fn width(&self, text: &str, ink: Ink) -> f32 {
+        self.wide(&t(text), ink)
+    }
+    pub(super) fn wide(&self, text: &str, (size, weight, _): Ink) -> f32 {
         self.measure.width(text, Style::face(()), size, weight)
     }
     /// `y` is the baseline. The kit puts it 0.3806 em below the middle of the line.
-    pub(super) fn text(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
+    pub(super) fn text(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink) {
+        self.put(&t(text), x, y, align, ink);
+    }
+    pub(super) fn put(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
         self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: (), size, weight, line_height: 0.0, color });
         self.next();
     }
     /// The same, with letter spacing or a line.
     pub(super) fn styled(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink, style: TextStyle) {
-        self.item(Kind::Styled { text: text.into(), x, y: y - 0.3806 * size, align, font: (), size, weight, line_height: 0.0, color, style });
+        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: (), size, weight, line_height: 0.0, color, style });
         self.next();
     }
     pub(super) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
@@ -268,9 +278,13 @@ impl<'a> Pen<'a> {
     }
     /// Text cut with "…" to at most `room`. Returns its width.
     pub(super) fn ell(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
+        self.cut(&t(text), x, y, room, align, ink)
+    }
+    /// The same of a text already worded.
+    pub(super) fn cut(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
         let cut = ellipsis(self.measure, text, room, Style::face(()), ink.0, ink.1);
-        self.text(&cut, x, y, align, ink);
-        self.width(&cut, ink)
+        self.put(&cut, x, y, align, ink);
+        self.wide(&cut, ink)
     }
     /// The 13px ring in a line of text with baseline `y`.
     pub(super) fn spin(&mut self, x: f32, y: f32) {
@@ -368,7 +382,8 @@ pub(super) fn wrap(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> Vec<St
     for p in pieces {
         let line = lines.last_mut().unwrap();
         if !line.is_empty() && width(&(line.clone() + &p)) > room {
-            lines.push(p);
+            // an English line does not start with the space it broke at
+            lines.push(if p == " " { String::new() } else { p });
         } else {
             line.push_str(&p);
         }

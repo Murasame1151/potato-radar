@@ -1,5 +1,6 @@
 //! What the server sends, and what the page makes of it, in Rust: ported from the web UI's types, analysis and
 //! format files (the web UI was removed on 2026-12-15; it is in Git history).
+use crate::lang::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -9,6 +10,9 @@ pub struct Ship {
     pub id: String,
     pub name: String,
     pub kind: String,
+    /// 0 for a ship the table does not know.
+    #[serde(default)]
+    pub tier: u8,
 }
 
 #[derive(Deserialize, Clone)]
@@ -24,6 +28,9 @@ pub struct Overall {
     pub win_rate: f64,
     pub pr: Option<f64>,
     pub solo_win_rate: Option<f64>,
+    /// Base experience a battle; None from the public API and in battles logged before 2026-12-16.
+    #[serde(default)]
+    pub avg_xp: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -31,6 +38,9 @@ pub struct ShipStats {
     pub battles: f64,
     pub win_rate: Option<f64>,
     pub avg_damage: Option<f64>,
+    /// The damage over the server's average for the ship, shrunk towards the account's.
+    #[serde(default)]
+    pub damage_ratio_adj: Option<f64>,
 }
 
 /// What is missing is false: battles logged before 2026-12-12 have `seal_club` and none of the three new marks.
@@ -252,6 +262,11 @@ pub struct Live {
     /// The most pressing first; none in frames logged before 2026-12-12.
     #[serde(default)]
     pub alerts: Vec<Alert>,
+    /// the stream's roster is read, and in frames logged before 2026-12-16.
+    #[serde(default)]
+    pub pulls: Vec<radar_core::live::divisions::PlayerPull>,
+    #[serde(default)]
+    pub divisions: Vec<radar_core::live::divisions::Division>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -315,12 +330,9 @@ impl Player {
         self.status == "bot" || self.flags.afk_bot
     }
 
-    /// In Chinese, or the English name when `zh` is off.
+    /// In the window's language, or the English name when `zh` (设置's local names) is off.
     pub fn ship_name(&self, zh: bool) -> &str {
-        if !zh {
-            return &self.ship.name;
-        }
-        zh_ship_name(&self.ship.id).unwrap_or(&self.ship.name)
+        local_ship_name(&self.ship.id, zh).unwrap_or(&self.ship.name)
     }
 
     /// The one figure shown for a player: DD and CV are judged on win rate, BB and CA on damage.
@@ -343,7 +355,9 @@ impl Player {
         let tens = |v: f64| int(Some((v / 10.0).round() * 10.0));
         Some(match (&s.pr, short) {
             (Some(pr), true) => format!("约{}", tens(pr.estimate)),
-            (None, true) => format!("见{}局 {side}{pct}%", s.n),
+            // the side written out: a template cannot split two figures with nothing between them (lang.rs)
+            (None, true) if side == "前" => format!("见{}局 前{pct}%", s.n),
+            (None, true) => format!("见{}局 后{pct}%", s.n),
             // the estimate first: a narrow pane cuts the end of the line
             (Some(pr), false) => format!("预估 PR {}({}–{}) · 见过 {} 局 · 队内经验{side} {pct}%", tens(pr.estimate), tens(pr.low), tens(pr.high), s.n),
             (None, false) => format!("见过 {} 局 · 队内经验{side} {pct}%", s.n),
@@ -374,6 +388,21 @@ pub fn zh_ship_name(id: &str) -> Option<&'static str> {
     NAMES.get(id).map(String::as_str)
 }
 
+/// A ship's name in the window's language (the game's zh_sg, ja or zh_tw pack: the last, as the Traditional client,
+/// names all but Chinese ships in English, and has no switch); None in an English window, when `local` is off, or for
+/// a ship the pack lacks: the English name then.
+pub fn local_ship_name(id: &str, local: bool) -> Option<&'static str> {
+    static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
+    static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
+    match crate::lang::now() {
+        Lang::Tw => TW.get(id).map(String::as_str),
+        _ if !local => None,
+        Lang::Zh => zh_ship_name(id),
+        Lang::Ja => JA.get(id).map(String::as_str),
+        Lang::En => None,
+    }
+}
+
 /// Which of a map's three names 设置 picks: the ASIA client's Chinese, the China server's, English.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Maps {
@@ -388,9 +417,16 @@ impl Maps {
 }
 /// plain letters.
 pub fn map_name(map: &str, which: Maps) -> String {
-    static NAMES: LazyLock<HashMap<String, [String; 3]>> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/map-names.json")).unwrap_or_default());
+    static NAMES: LazyLock<HashMap<String, [String; 4]>> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/map-names.json")).unwrap_or_default());
     let plain = || map.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('_').replace('_', " ");
-    NAMES.get(&map.to_lowercase()).map_or_else(plain, |n| n[which as usize].clone())
+    // an English window has English names, as the Traditional client does; a Japanese one Japanese unless English
+    // is picked
+    let at = match (crate::lang::now(), which) {
+        (Lang::En | Lang::Tw, _) | (Lang::Ja, Maps::English) => 2,
+        (Lang::Ja, _) => 3,
+        (Lang::Zh, w) => w as usize,
+    };
+    NAMES.get(&map.to_lowercase()).map_or_else(plain, |n| n[at].clone())
 }
 
 pub fn kind_zh(kind: &str) -> &str {
@@ -413,8 +449,13 @@ pub fn int(v: Option<f64>) -> String {
 pub fn pct(v: Option<f64>, digits: usize) -> String {
     or_dash(v, |v| format!("{v:.digits$}%"))
 }
+/// Damage: 12.3万, 12.3萬 in Traditional Chinese, and 123k in English.
 pub fn wan(v: Option<f64>) -> String {
-    or_dash(v, |v| format!("{:.1}万", v / 1e4))
+    or_dash(v, |v| match crate::lang::now() {
+        Lang::En => format!("{:.0}k", v / 1e3),
+        Lang::Tw => format!("{:.1}萬", v / 1e4),
+        _ => format!("{:.1}万", v / 1e4),
+    })
 }
 /// Our win chance; a rounded 100 drops its decimal, which would not fit the big figure.
 pub fn chance(p: Option<f64>) -> String {

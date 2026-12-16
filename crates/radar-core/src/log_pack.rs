@@ -39,6 +39,10 @@ const SCALES: &[(&str, i64)] = &[
     ("live.players.ratio", 100),
     ("live.players.due", -1000),
     ("live.alerts.value", 100),
+    // points of chance, to 0.1
+    ("live.pulls.points", 10),
+    ("live.divisions.points", 10),
+    ("live.divisions.record", 10),
     ("rest.p", 1000),
 ];
 const SHIP: &str = "live.ship_weights";

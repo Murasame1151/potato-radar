@@ -19,7 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-pub const SIZE: (f32, f32) = (840.0, 440.0);
+/// 1060 wide since 2026-12-16: the roster's two lines a player need it (user: "220加这个").
+pub const SIZE: (f32, f32) = (1060.0, 440.0);
 pub const MIN: (f32, f32) = (720.0, 400.0);
 
 /// Seconds the pointer has to rest on something before its tip shows.
@@ -40,10 +41,25 @@ struct Saved {
     locked: bool,
     /// Of the full window.
     width: f32,
+    /// The width has been brought up to the 2026-12-16 window (1060) once; false in files from before.
+    #[serde(default)]
+    wide: bool,
+    /// 匿名统计: the accounts this install has counted, never to be counted again.
+    #[serde(default)]
+    counted: Vec<String>,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0 }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new() }
+    }
+}
+impl Saved {
+    /// A window kept narrower than the roster's centre line needs gets its width once; narrowed again, it stays.
+    fn widened(mut self) -> Self {
+        if !self.wide {
+            (self.width, self.wide) = (self.width.max(SIZE.0), true);
+        }
+        self
     }
 }
 
@@ -68,6 +84,9 @@ struct Marks {
     side: Option<f64>,
     flash: Option<f64>,
     tip: Option<f64>,
+    alert: Option<f64>,
+    /// The mini panel's alert, by player and kind: a new one makes its band pulse.
+    alerted: Option<(i64, String)>,
 }
 
 /// The id `opened` has while a replayed battle is on show: no battle of the history has it.
@@ -113,6 +132,8 @@ pub struct Radar {
     release: Option<(Vec<usize>, Release)>,
     /// Its window is still owed: it opens once no battle is on.
     owed: bool,
+    /// 匿名统计: the account tried this run, counted or not; one that failed is tried at the next start.
+    counting: Vec<String>,
     view: View,
     saved: Saved,
     /// The window started the server itself, and restarts it on another install.
@@ -157,7 +178,15 @@ impl Radar {
                 heard
             })
         });
-        let saved: Saved = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok()).unwrap_or_default();
+        // a first start speaks the system's language; a ui.json from before the setting stays in Chinese
+        let saved: Saved = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok())
+            .unwrap_or_else(|| {
+                let mut fresh = Saved::default();
+                fresh.prefs.lang = crate::lang::Lang::system();
+                fresh
+            })
+            .widened();
+        crate::lang::set(saved.prefs.lang);
         let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
         radar.want_recent = want;
         radar.own = own;
@@ -210,6 +239,7 @@ impl Radar {
             scrubbing: false,
             release: None,
             owed: false,
+            counting: Vec::new(),
             view: View { prefs: saved.prefs, locked: saved.locked, size: SIZE, scale: 1.0, ..Default::default() },
             own: false,
             games: Vec::new(),
@@ -255,6 +285,14 @@ impl Radar {
         }
         self.view.update = Update::Checking;
         self.fetch(|_| Some(News::Checked(update::check())));
+    }
+
+    /// to the stats release's downloads; it is kept as counted once a line took it.
+    fn count(&mut self) {
+        let me = self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)?.account_id.clone());
+        let Some(id) = me.filter(|id| self.view.prefs.stats && !self.saved.counted.contains(id) && !self.counting.contains(id)) else { return };
+        self.counting.push(id.clone());
+        self.fetch(move |_| Some(News::Counted(id, update::count())));
     }
 
     /// 现在更新: the new exe is fetched, checked and put in this one's place on a thread of its own.
@@ -310,8 +348,9 @@ impl Radar {
         if self.backing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (port, owner, backing) = (self.port, dialog::owner(), self.backing.clone());
+        let (port, owner, backing, lang) = (self.port, dialog::owner(), self.backing.clone(), self.view.prefs.lang);
         std::thread::spawn(move || {
+            crate::lang::set(lang);
             let tell = |news: News| {
                 let _ = post.send(news);
                 waker.wake();
@@ -406,9 +445,10 @@ impl Radar {
         if self.replaying.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (port, owner, replaying) = (self.port, dialog::owner(), self.replaying.clone());
+        let (port, owner, replaying, lang) = (self.port, dialog::owner(), self.replaying.clone(), self.view.prefs.lang);
         let folder = self.in_use().map(|i| self.games[i].path.join("replays"));
         std::thread::spawn(move || {
+            crate::lang::set(lang);
             let tell = |news: News| {
                 let _ = post.send(news);
                 waker.wake();
@@ -555,6 +595,7 @@ impl Radar {
                     Toggle::Yuyuko => p.yuyuko = !p.yuyuko,
                     Toggle::Personal => p.personal = !p.personal,
                     Toggle::Update => p.update = !p.update,
+                    Toggle::Stats => p.stats = !p.stats,
                     Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
                 }
                 self.save();
@@ -566,6 +607,11 @@ impl Radar {
             }
             Hit::Maps(which) => {
                 self.view.prefs.maps = which;
+                self.save();
+            }
+            Hit::Lang(which) => {
+                self.view.prefs.lang = which;
+                crate::lang::set(which);
                 self.save();
             }
             // explorer hands a URL to the default browser, and opens no console as `cmd /c start` would
@@ -649,6 +695,7 @@ impl Radar {
             side: since(m.side),
             flash: since(m.flash),
             tip: since(m.tip),
+            alert: since(m.alert),
             ..self.view.fx
         };
         self.view.fx = fx;
@@ -773,6 +820,11 @@ impl App for Radar {
                     // once when the battle ends, and again when its results are in
                     let news = !self.live.ended || !f.live.players.is_empty();
                     self.live.add(f);
+                    let alerted = view::pressing(&self.live).filter(|_| !self.live.ended).map(|(_, a, _)| (a.account, a.kind.clone()));
+                    if alerted != self.marks.alerted {
+                        self.marks.alert = alerted.as_ref().map(|_| self.now);
+                        self.marks.alerted = alerted;
+                    }
                     self.review_live(news);
                 }
                 News::Frame(_) => {}
@@ -810,6 +862,11 @@ impl App for Radar {
                 News::Checked(Ok(None)) => self.view.update = Update::Latest,
                 News::Checked(Err(why)) => self.view.update = Update::Failed(why),
                 News::Loaded(got) => self.view.update = Update::Loading(got),
+                News::Counted(id, true) => {
+                    self.saved.counted.push(id);
+                    self.save();
+                }
+                News::Counted(_, false) => {}
                 News::Taken(Ok(())) => self.restart(),
                 News::Taken(Err(why)) => self.view.update = Update::Broken(why),
                 News::Review(id, review) => {
@@ -832,6 +889,7 @@ impl App for Radar {
                 }
             }
         }
+        self.count();
     }
 
     fn pointer(&mut self, kind: Pointer, x: f32, y: f32) {

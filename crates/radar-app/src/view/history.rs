@@ -192,7 +192,7 @@ pub(super) fn verdict(pen: &mut Pen, b: &Brief, d: &Lists, v: &View, y: f32) -> 
     let tw = pen.width(label, (15.0, 600, INK)) + 2.0 * pad;
     let (tx, room) = (left + 16.0 + tw + 12.0, right - 16.0 - (left + 16.0 + tw + 12.0));
     let say = (15.0, 400, SAY);
-    let lines = wrap(&reason, room, &|t| pen.width(t, say)).len().max(1) as f32;
+    let lines = wrap(&crate::lang::t(&reason), room, &|t| pen.wide(t, say)).len().max(1) as f32;
     let h = 24.0 + 24.0 * lines;
     pen.fill(left, top, right - left, h, 8.0, WHITE);
     let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false);

@@ -50,66 +50,127 @@ fn ground(side: Side) -> Color {
     }
 }
 
+/// The mini panel's ground and the bands on it: a dark pane the game shows through, each line on a band of its own
+/// so it reads over a bright sky as well (user, 2026-12-16: picked A3 of the prototype, "底色60% 色带50%").
+const PANE: Color = Color::hex(0x14171b, 1.0);
+/// The alert's words, red on the dark band (user, 2026-12-16: "需要重点关注的加个红色字体").
+const ALERT: Color = Color::hex(0xff7a70, 1.0);
+/// Heights of the head band, the two target bands and the two short ones; the window is 174 high with the padding.
+const BANDS_H: [f32; 5] = [44.0, 31.0, 31.0, 26.0, 26.0];
+/// How long a new alert's band pulses, and how long each of its three pulses lasts.
+pub const ALERT_PULSE: (f32, f32) = (1.5, 0.5);
+
+/// The alert the mini panel shows: the first whose player and kind are known.
+pub fn pressing(m: &Model) -> Option<(&Player, &Alert, (&'static str, String))> {
+    let b = m.battle.as_ref()?;
+    m.frame.as_ref()?.alerts.iter().find_map(|a| Some((b.player(a.account)?, a, a.says()?)))
+}
+
+/// The crosshair before a target's name, 15 across about (`cx`, `cy`).
+fn aim(pen: &mut Pen, cx: f32, cy: f32) {
+    pen.item(Kind::Border { rect: Rect::new(cx - 4.7, cy - 4.7, 9.4, 9.4), radius: 4.7, color: WHITE, width: 1.7 });
+    for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+        pen.item(Kind::Line { points: vec![(cx + dx * 7.5, cy + dy * 7.5), (cx + dx * 3.8, cy + dy * 3.8)], width: 1.7, color: WHITE, dash: None });
+    }
+    pen.next();
+}
+
 /// The mini panel, for the small always-on-top window: our win chance, two enemy ships, what even odds still take and
-/// the most pressing alert. The game shows through its ground, the words stay whole (user, 2026-12-16: "小窗背景改成
-/// 半透明的,透明度30%,字不变.内容+一行重要", "然后加上还得打xx万").
+/// the most pressing alert. Only the head band takes the battle's colour; the targets are framed and aimed at, the
+/// alert is red and pulses when it comes (user, 2026-12-16: "实时胜率的染色只染胜率和评价", "突发情况些微闪烁一下",
+/// "主要进攻目标感觉还能更明显些", picked A3).
 pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let mut pen = Pen::new(v, measure);
-    let ((text, side), (x, right)) = (now(m), (14.0, v.size.0 - 14.0));
+    let ((text, side), (pad, gap)) = (now(m), (4.0, 2.0));
+    let (x, right, band_w) = (pad + 10.0, v.size.0 - pad - 10.0, v.size.0 - 2.0 * pad);
     // the same place holds WG偏心率 first and the win chance after: the verdict says which (user, 2026-12-15: "加")
     let text = if opening(m).is_some() { format!("分房{text}") } else { text.to_string() };
     let text = text.as_str();
     let white = |size, weight| (size, weight, WHITE);
     pen.section("mini-ground");
-    pen.fill(0.0, 0.0, v.size.0, v.size.1, 0.0, Color { a: 0.3, ..ground(side) });
+    pen.fill(0.0, 0.0, v.size.0, v.size.1, 0.0, Color { a: 0.6, ..PANE });
     pen.section("mini");
-    let line = 10.0 + if m.battle.is_some() { base(37.4, 34.0) } else { base(24.0, 16.0) };
+    let head = BANDS_H[0];
+    pen.fill(pad, pad, band_w, head, 4.0, Color { a: 0.88, ..ground(side) });
+    let line = pad + base(head, 32.0);
     let mut at = x;
     if m.battle.is_some() {
         let p = figure(m);
-        pen.text(&p, x, line, Align::Left, white(34.0, 600));
-        at += pen.width(&p, white(34.0, 600)) + 8.0;
+        pen.text(&p, x, line, Align::Left, white(32.0, 600));
+        at += pen.width(&p, white(32.0, 600)) + 8.0;
     }
     pen.text(text, at, line, Align::Left, white(16.0, 600));
     // the padlock beside 还原, alone in the corner once it is locked
-    let mut lock = right - 16.0;
+    let (mut lock, top) = (right - 16.0, pad + (head - 16.0) / 2.0);
     if !v.locked {
-        let w = pen.width("还原", white(15.0, 500));
-        pen.text("还原", right, line, Align::Right, white(15.0, 500));
-        pen.hit(Rect::new(right - w, line - base(22.5, 15.0), w, 22.5), Hit::Restore);
-        lock -= w + 10.0;
+        let (ink, small) = (white(13.0, 500), pad + base(head, 13.0));
+        let w = pen.width("还原", ink);
+        pen.text("还原", right, small, Align::Right, ink);
+        pen.hit(Rect::new(right - w, pad + (head - 22.5) / 2.0, w, 22.5), Hit::Restore);
+        lock = right - w - 8.0 - 16.0;
     }
-    let top = line - 13.5;
     pen.fill(lock + 2.5, top + 7.2, 11.0, 7.8, 1.5, WHITE);
     let icon = if v.locked { Icon::Locked } else { Icon::Unlocked };
     pen.item(Kind::Icon { icon, rect: Rect::new(lock, top, 16.0, 16.0), color: WHITE, rotation: 0.0 });
     pen.hit(Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), Hit::Lock);
+    // where each band below the head starts
+    let mut tops = [0.0; 4];
+    let mut y = pad + head + gap;
+    for (t, h) in tops.iter_mut().zip(&BANDS_H[1..]) {
+        *t = y;
+        y += h + gap;
+    }
+    let band = |pen: &mut Pen, i: usize, w: f32, a: f32| pen.fill(pad, tops[i], w, BANDS_H[i + 1], 4.0, Color { a, ..PANE });
     if let Some(b) = m.battle.as_ref().filter(|_| !m.ended) {
-        let mut rows: Vec<(String, String)> = match m.weighed() {
+        let rows: Vec<(String, String)> = match m.weighed() {
             Some(f) => top2(&f.ship_weights, false).into_iter().map(|w| (b.player(w.account).map_or("?", |p| p.ship_name(v.prefs.zh)).to_owned(), pp(w.dp, 1))).collect(),
             None if b.waits("stats") => vec![("查水表中".into(), String::new())],
             None => threats_and_soft(b).0.into_iter().take(2).map(|p| (p.ship_name(v.prefs.zh).to_owned(), p.key_figure())).collect(),
         };
-        // these two keep their places under the two ships, the alert last: it is the one that comes and goes
-        rows.resize(2, Default::default());
-        let frame = m.frame.as_ref();
-        if let Some((o, even)) = frame.and_then(|f| f.own.as_ref()).and_then(|o| Some((o, o.even.filter(|_| o.target > 0.0)?))) {
-            rows.push(("还得打".into(), wan(Some((even - o.dealt).max(0.0)))));
-        }
-        let alert = frame.and_then(|f| f.alerts.iter().find_map(|a| Some((b.player(a.account)?, a, a.says()?))));
-        if let Some((p, a, (why, figure))) = alert {
-            rows.resize(3, Default::default());
-            rows.push((format!("{}{why} {}", if a.ally { "我方" } else { "敌方" }, p.ship_name(v.prefs.zh)), figure));
-        }
-        for (i, (name, figure)) in rows.iter().enumerate().filter(|(_, row)| !row.0.is_empty()) {
-            let (line, ink) = (47.7 + 28.9 * i as f32 + base(28.9, 17.0), white(17.0, 600));
-            let room = right - x - pen.width(figure, ink) - 8.0;
-            pen.ell(name, x, line, room, Align::Left, ink);
+        let ink = white(18.0, 700);
+        for (i, (name, figure)) in rows.iter().enumerate().take(2) {
+            let h = BANDS_H[i + 1];
+            band(&mut pen, i, band_w, 0.85);
+            pen.item(Kind::Border { rect: Rect::new(pad, tops[i], band_w, h), radius: 4.0, color: Color { a: 0.55, ..WHITE }, width: 1.0 });
+            aim(&mut pen, x + 7.5, tops[i] + h / 2.0);
+            let line = tops[i] + base(h, 18.0);
+            let room = right - x - 21.0 - pen.width(figure, ink) - 8.0;
+            pen.ell(name, x + 21.0, line, room, Align::Left, ink);
             pen.text(figure, right, line, Align::Right, ink);
+        }
+        // these two keep their places under the two ships, the alert last: it is the one that comes and goes
+        let (small, frame) = (white(15.0, 600), m.frame.as_ref());
+        if let Some((o, even)) = frame.and_then(|f| f.own.as_ref()).and_then(|o| Some((o, o.even.filter(|e| o.target > 0.0 && *e > 0.0)?))) {
+            // the band is the progress itself: what is dealt is solid, the rest half see-through, all gold once done
+            // (user, 2026-12-16: "伤害完成百分比就透明底")
+            let (done, line) = (o.dealt / even, tops[2] + base(BANDS_H[3], 15.0));
+            let ink = if done >= 1.0 {
+                pen.fill(pad, tops[2], band_w, BANDS_H[3], 4.0, GOLD);
+                (15.0, 600, INK)
+            } else {
+                band(&mut pen, 2, band_w, 0.225);
+                band(&mut pen, 2, band_w * done.max(0.0) as f32, 0.5);
+                small
+            };
+            pen.text(&format!("还得打 {}", wan(Some((even - o.dealt).max(0.0)))), x, line, Align::Left, ink);
+            pen.text(&format!("{:.0}%", done.max(0.0) * 100.0), right, line, Align::Right, ink);
+        }
+        if let Some((p, a, (why, figure))) = pressing(m) {
+            let (h, ink) = (BANDS_H[4], (15.0, 600, ALERT));
+            band(&mut pen, 3, band_w, 0.5);
+            if v.fx.alert < ALERT_PULSE.0 {
+                let fade = ease("power3.out", v.fx.alert % ALERT_PULSE.1, ALERT_PULSE.1);
+                pen.fill(pad, tops[3], band_w, h, 4.0, Color { a: 0.55 * (1.0 - fade), ..ALERT });
+            }
+            let line = tops[3] + base(h, 15.0);
+            let room = right - x - pen.width(&figure, ink) - 8.0;
+            pen.ell(&format!("{}{why} {}", if a.ally { "我方" } else { "敌方" }, p.ship_name(v.prefs.zh)), x, line, room, Align::Left, ink);
+            pen.text(&figure, right, line, Align::Right, ink);
         }
     } else if v.update == Update::Found {
         // its window needs the full one
-        pen.text("有新版，还原后更新", x, 47.7 + base(28.9, 15.0), Align::Left, white(15.0, 500));
+        band(&mut pen, 0, band_w, 0.5);
+        pen.text("有新版，还原后更新", x, tops[0] + base(BANDS_H[1], 15.0), Align::Left, white(15.0, 500));
     }
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: MINI.1, pane: None, list: None, rows: None, ships: None, heights: [0.0; 2] }
 }
@@ -136,7 +197,7 @@ fn blend(from: u32, to: Color, t: f32) -> Color {
 
 /// The left column: its colour alone says how the battle stands. `bottom` = the window's.
 pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
-    let (x, right) = (26.0, 254.0);
+    let (x, right) = (20.0, SIDE - 20.0);
     let white = |size| (size, 600, WHITE);
     let plain = |size| (size, 400, WHITE);
     // the forecast needs every player's stats: until then count them in
@@ -152,16 +213,21 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     pen.section("side-ground");
     pen.fill(0.0, 0.0, SIDE, bottom, 0.0, blend(fx.side_from, ground(side), ease("power2.out", fx.side, 0.3)));
     pen.section("side");
-    pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(30.0));
+    pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(27.0));
     let Some(b) = &m.battle else { return };
     // while the battle opens the big figure is not the win chance: it gets its name (user, 2026-12-13); nor is it in a
     // battle from the history, which is named by how it ended (user, 2026-12-15: "加")
     let title = if opening(m).is_some() { Some(OPENING) } else { m.past.and(m.p()).map(|_| FORECAST) };
     if let Some(title) = title.filter(|_| !loading) {
-        pen.text(title, right, 24.0 + base(36.0, 30.0), Align::Right, plain(16.0));
+        // beside a long judge in the 220 column (やや不利) the title gets smaller, down to 11, else it is left out
+        let room = right - x - pen.width(text, white(27.0)) - 8.0;
+        let size = (16.0 * room / pen.width(title, plain(16.0))).min(16.0);
+        if size >= 11.0 {
+            pen.text(title, right, 24.0 + base(36.0, 30.0), Align::Right, plain(size));
+        }
     }
     let big = if loading { format!("{}/{all}", all - left) } else { figure(m) };
-    pen.styled(&big, x, 68.0 + base(80.0, 80.0), Align::Left, white(80.0), TextStyle { spacing: -0.8, ..Default::default() });
+    pen.styled(&big, x, 68.0 + base(80.0, 66.0), Align::Left, white(66.0), TextStyle { spacing: -0.66, ..Default::default() });
     if !loading && m.p().is_some() {
         let tip = if m.past.is_some() { "chance_past" } else if opening(m).is_some() { "without" } else { "chance" };
         pen.tip(Rect::new(0.0, 16.0, SIDE, 136.0), tip);
@@ -245,7 +311,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         let line = y + 14.0 + base(31.2, 26.0);
         pen.text(label, x, line, Align::Left, plain(18.0));
         pen.text(aside, x + pen.width(label, plain(18.0)) + 10.0, line, Align::Left, plain(15.0));
-        pen.text(figure, right, line, Align::Right, (26.0, 600, *color));
+        pen.text(figure, right, line, Align::Right, (24.0, 600, *color));
         pen.text(small, right, y + 46.6 + base(22.5, 15.0), Align::Right, plain(15.0));
         if let Some(full) = full {
             let room = right - x - if small.is_empty() { 0.0 } else { pen.width(small, plain(15.0)) + 10.0 };

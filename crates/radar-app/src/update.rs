@@ -351,6 +351,27 @@ pub fn check() -> Result<Option<(Vec<usize>, Release)>, &'static str> {
     Ok(newer(&r.version, running()).then_some((order, r)))
 }
 
+/// so that its download count goes up by one. The lines are tried one after another, not at once: one user, one count.
+/// Nothing about the user goes out. Blocks: for a thread of its own.
+pub fn count() -> bool {
+    let Ok(client) = client() else { return false };
+    // a mirror answers a query it has not seen from GitHub, not from its cache, and GitHub counts it (2026-12-16 measured)
+    let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let lines = lines();
+    block(async {
+        for line in &lines {
+            let url = format!("{line}/releases/download/stats/count.txt?t={fresh}");
+            if let Ok(Ok(resp)) = timeout(wait(PACE.answer), client.get(&url).send()).await
+                && resp.status().is_success()
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
 /// Fetches `r` beside the running exe, checks it, unpacks it and puts the exe in the running one's place; what is
 /// left is to start it (`restart`). On an error the running exe is as it was and nothing is left beside it. Blocks:
 /// for a thread of its own.

@@ -1,5 +1,6 @@
 use super::alerts::{Alert, Who};
 use super::decoder::{Decoder, RawSnap, Snap, Zone};
+use super::divisions::{self, Division, PlayerPull};
 use super::due;
 use crate::win::{Players, Token};
 use anyhow::{bail, Result};
@@ -61,6 +62,9 @@ pub struct Estimate {
     pub zone_weights: Vec<ZoneWeight>,
     /// Who stands out against his own level right now (`LiveModel::alerts`), the most pressing first.
     pub alerts: Vec<Alert>,
+    /// Before the battle, what each player and each division is worth to his side (`divisions`); empty until the
+    pub pulls: Vec<PlayerPull>,
+    pub divisions: Vec<Division>,
 }
 
 /// The 战犯 mark once the battle is settled (`history::Settler`).
@@ -92,16 +96,19 @@ pub struct LiveModel {
     feed: Feed,
     m5_done: bool,
     alerts: Option<Thresholds>,
+    /// Division win rate by account, for the divisions' record.
+    div_wr: HashMap<i64, f64>,
 }
 
 impl LiveModel {
     pub fn new() -> Result<Self> {
         let Some(feed) = Feed::new() else { bail!("没有实况模型") };
-        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten() })
+        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), div_wr: HashMap::new() })
     }
 
     /// Everyone's numbers: the estimates to come start from them.
     pub fn players(&mut self, players: &Players, seats: &HashMap<i64, due::Seat>, who: &HashMap<i64, Who>) -> Result<()> {
+        self.div_wr = players.iter().filter_map(|(a, t)| Some(((*a)?, t.get("div_wr")?))).collect();
         let seats: Vec<(i64, due::Seat)> = seats.iter().map(|(a, s)| (*a, s.clone())).collect();
         let who: Vec<(i64, Who)> = who.iter().map(|(a, w)| (*a, w.clone())).collect();
         self.feed.call::<_, ()>(feed_op::PLAYERS, &(players.clone(), seats, who)).ok_or_else(|| anyhow::anyhow!("实况模型不收这份名单"))
@@ -158,7 +165,9 @@ impl LiveModel {
         };
         let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
         self.m5_done = out.m5_done;
-        Ok((assemble(dec, &fi, &out), out.events.clone()))
+        let mut e = assemble(dec, &fi, &out);
+        (e.pulls, e.divisions) = divisions::read(&out.pulls, &self.div_wr);
+        Ok((e, out.events.clone()))
     }
 
     pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<Vec<Alert>> {
@@ -215,6 +224,8 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
         ship_weights: out.ship_weights.clone(),
         zone_weights: out.zone_weights.clone(),
         alerts: Vec::new(),
+        pulls: Vec::new(),
+        divisions: Vec::new(),
     };
     let (Some(r), Some(my_team)) = (&fi.record, fi.my_team) else { return e };
     let Some(Snap(sec, s0, s1, zones, _, dealt)) = r.snaps.first().cloned() else { return e };

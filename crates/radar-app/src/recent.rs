@@ -11,7 +11,7 @@ mod tables;
 mod tests;
 mod tips;
 mod verdicts;
-use crate::battle::{int, lean, map_name, mmss, pct, zh_ship_name};
+use crate::battle::{int, lean, map_name, mmss, pct};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 pub use format::*;
@@ -166,7 +166,7 @@ pub fn parse(json: &str) -> serde_json::Result<Answer> {
 /// Chinese from the app's name table, else the English name from the answer, else the id.
 pub fn ship_name(id: &str, ships: &HashMap<String, ShipInfo>, zh: bool) -> String {
     let en = ships.get(id).map(|s| s.name.as_str()).filter(|n| !n.is_empty());
-    zh.then(|| zh_ship_name(id)).flatten().or(en).unwrap_or(id).to_string()
+    crate::battle::local_ship_name(id, zh).or(en).unwrap_or(id).to_string()
 }
 
 const ROMAN: [&str; 12] = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "★"];

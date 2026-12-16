@@ -197,7 +197,7 @@ fn chart(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, v: &View, y:
     if card.wo_n == 0 {
         let top = heading(pen, y, title, "hand", &[(place, false)], None, 0.0);
         let (left, right) = pen.pane;
-        let lines = wrap(recent::NO_WO_DAY, right - left - 32.0, &|t| pen.width(t, (15.0, 400, SAY))).len() as f32;
+        let lines = wrap(&crate::lang::t(recent::NO_WO_DAY), right - left - 32.0, &|t| pen.wide(t, (15.0, 400, SAY))).len() as f32;
         pen.fill(left, top, right - left, 20.0 + 24.0 * lines, 8.0, WHITE);
         sentences(pen, &[(recent::NO_WO_DAY.into(), false)], left + 16.0, top + 10.0 + base(24.0, 15.0), right - left - 32.0);
         return top + 20.0 + 24.0 * lines;
@@ -638,6 +638,14 @@ fn figures(pen: &mut Pen, g: &Group, spans: &[(f32, f32)], n: usize, size: f32, 
     for (j, (text, color)) in recent::cells(g, !narrow).iter().take(n).enumerate() {
         let ink = (if j == 1 { 15.0 } else { size }, 600, color.map_or(INK, hex));
         let (x, align) = head_at(spans, j + 1);
+        // a rating whose bracket does not fit (`Super Unicum (+553)`) goes without it
+        let bare;
+        let text = if j == 1 && pen.width(text, ink) > spans[2].1 - spans[2].0 {
+            bare = recent::rating_cell(g.pr, false).0;
+            &bare
+        } else {
+            text
+        };
         mid(pen, text, x, c, align, ink);
     }
 }

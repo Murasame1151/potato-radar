@@ -16,6 +16,7 @@ mod side;
 pub mod stats;
 mod update;
 use crate::battle::*;
+pub use crate::lang::Lang;
 use crate::recent::{self, By, Table};
 pub use radar_core::plan_a::Mode;
 use kit::scene::{Align, Color, Face, IconStyle, Item, Kind, Look, Rect, Scene, TextMeasure, TextStyle};
@@ -25,13 +26,14 @@ use pen::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
-pub use side::{mini, side_color};
+pub use side::{ALERT_PULSE, mini, pressing, side_color};
 pub use stats::{GameRow, Got, Lists};
 
 /// The mini panel.
 pub const MINI: (f32, f32) = (260.0, 174.0);
 /// Width of the left column.
-const SIDE: f32 = 280.0;
+/// The left column; 220 since 2026-12-16 (user: "能不能加宽窗体+缩短左边的边栏来达到同样的效果", "220加这个").
+const SIDE: f32 = 220.0;
 /// Room a scrollbar takes; the thumb has 2 left and right of it.
 const BAR: f32 = 10.0;
 /// Where the tab bar ends: it stays, what is under it scrolls.
@@ -53,6 +55,8 @@ const DEAD: Color = Color::hex(0x9aa2ab, 1.0);
 const WARN: Color = Color::hex(0xbd4312, 1.0);
 /// The user's share is done.
 const GOLD: Color = Color::hex(0xffc94d, 1.0);
+/// 有新版 in the tab bar.
+const LINK: Color = Color::hex(0x1f6feb, 1.0);
 /// Dealt against due, from far below to far above: red, orange, yellow, green, blue, purple, deep purple. Above
 /// that the ground is the rainbow picture.
 const BANDS: [u32; 7] = [0xcf3030, 0xe7781b, 0xd9a800, 0x2f9a56, 0x2a7bd6, 0x8a4ed6, 0x47208c];
@@ -84,8 +88,14 @@ impl Look for Style {
     fn font_files() -> &'static [&'static [u8]] {
         &[include_bytes!("../assets/barlow-500.ttf"), include_bytes!("../assets/barlow-600.ttf"), include_bytes!("../assets/barlow-700.ttf")]
     }
+    /// Kanji in a Japanese window are drawn as Japan writes them, Traditional Chinese as Taiwan does.
     fn face((): ()) -> Face {
-        Face { family: "Barlow", max_weight: 700, fallback: Some((|c| c >= '\u{2e80}', "Microsoft YaHei UI")) }
+        let cjk = match crate::lang::now() {
+            Lang::Ja => "Yu Gothic UI",
+            Lang::Tw => "Microsoft JhengHei UI",
+            _ => "Microsoft YaHei UI",
+        };
+        Face { family: "Barlow", max_weight: 700, fallback: Some((|c| c >= '\u{2e80}', cjk)) }
     }
     fn icon(icon: Icon) -> &'static str {
         match icon {
@@ -186,17 +196,19 @@ pub struct Fx {
     pub flash: f32,
     /// Since the tip showed.
     pub tip: f32,
+    /// Since the mini panel's alert changed to a new one.
+    pub alert: f32,
 }
 impl Default for Fx {
     fn default() -> Self {
         let done = f32::INFINITY;
-        Fx { out: done, enter: done, grow: done, from: [0.0; 7], marker: done, marker_from: 0.0, fold: [(done, 0.0); 2], pick: done, leave: done, arrive: done, dir: 1.0, side: done, side_from: 0, flash: done, tip: done }
+        Fx { out: done, enter: done, grow: done, from: [0.0; 7], marker: done, marker_from: 0.0, fold: [(done, 0.0); 2], pick: done, leave: done, arrive: done, dir: 1.0, side: done, side_from: 0, flash: done, tip: done, alert: done }
     }
 }
 impl Fx {
     /// Something is still on its way: the window needs frames.
     pub fn moving(&self) -> bool {
-        self.out < 0.1 || self.enter < 0.4 || self.grow < 0.56 || self.marker < 0.25 || self.fold.iter().any(|f| f.0 < 0.3) || self.pick < 0.2 || self.leave < 0.16 || self.arrive < 0.24 || self.side < 0.3 || self.flash < 0.8 || self.tip < 0.15
+        self.out < 0.1 || self.enter < 0.4 || self.grow < 0.56 || self.marker < 0.25 || self.fold.iter().any(|f| f.0 < 0.3) || self.pick < 0.2 || self.leave < 0.16 || self.arrive < 0.24 || self.side < 0.3 || self.flash < 0.8 || self.tip < 0.15 || self.alert < ALERT_PULSE.0
     }
 }
 
@@ -219,6 +231,8 @@ pub enum Toggle {
     Personal,
     /// Looks for a newer release at every start.
     Update,
+    /// 匿名统计: each account counted once in the stats release's downloads.
+    Stats,
 }
 
 /// The settings: Chinese ship names, and what an opened player shows.
@@ -233,11 +247,13 @@ pub struct Prefs {
     pub model: Mode,
     pub personal: bool,
     pub update: bool,
+    pub stats: bool,
+    pub lang: Lang,
 }
 impl Default for Prefs {
     fn default() -> Self {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"
-        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true }
+        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh }
     }
 }
 
@@ -265,6 +281,8 @@ pub enum Hit {
     Toggle(Toggle),
     /// One of the three names a map goes by, in 设置.
     Maps(Maps),
+    /// One of the three languages, in 设置.
+    Lang(Lang),
     /// The project's page on GitHub, in 设置.
     GitHub,
     /// The newest exe over a mirror, offered in 设置 and in the window when an update could not be done.
@@ -462,6 +480,15 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
         pen.text(text, x, top + 7.25 + base(22.5, 15.0), Align::Right, ink);
         pen.hit(Rect::new(x - w, top + 7.25, w, 22.5), hit);
         x -= w + right_gap;
+    }
+    // 有新版: a release was found and not taken; a click opens the update window, as 检查更新 in 设置 does
+    if matches!(v.update, Update::Found | Update::Asking) {
+        let ink = (15.0, 600, LINK);
+        let w = pen.width("有新版", ink);
+        pen.text("有新版", x, top + 7.25 + base(22.5, 15.0), Align::Right, ink);
+        let rect = Rect::new(x - w, top + 7.25, w, 22.5);
+        pen.hit(rect, Hit::Check);
+        pen.tip(rect, "nav_update");
     }
 }
 

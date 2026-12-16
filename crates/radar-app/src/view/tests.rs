@@ -30,7 +30,10 @@ fn a_map_goes_by_the_name_the_settings_pick() {
         // 设置 offers all three
         let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 1000.0), ..v });
         assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::Maps(_))).count(), 3);
-        assert!(p.hits.iter().filter(|h| h.1 == Hit::GitHub).count() == 1 && texts(&p).contains(&"GitHub"));
+        // the GitHub row names the QQ group for feedback in Chinese, GitHub in English and Japanese
+        assert!(p.hits.iter().filter(|h| h.1 == Hit::GitHub).count() == 1 && texts(&p).contains(&"加群反馈 274187814"));
+        let en = page(&m, &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::En, ..v.prefs }, ..v });
+        assert!(texts(&en).contains(&"GitHub") && !texts(&en).iter().any(|t| t.contains("274187814")));
         assert!([Hit::Export, Hit::ImportData].iter().all(|h| p.hits.iter().filter(|x| x.1 == *h).count() == 1) && ["导出数据", "导入数据"].iter().all(|t| texts(&p).contains(t)));
         assert!(["完整版胜率模型", "个人修正"].iter().all(|t| texts(&p).contains(t)));
         assert!([Toggle::Full, Toggle::Personal].iter().all(|t| p.hits.iter().any(|h| h.1 == Hit::Toggle(*t))));
@@ -225,12 +228,15 @@ fn the_opening_goes_by_the_lean_and_the_rest_by_the_live_chance() {
     assert!(["小优", "61.0%"].iter().all(|t| texts(&p).contains(t)) && !texts(&p).contains(&"−24%") && !texts(&p).contains(&"分房优劣"), "{:?}", texts(&p));
 }
 
-/// RADAR_SHOT="<live-log .jsonl>|<battle second>|<out.png>" cargo test -p radar-app -- --ignored a_logged_moment
+/// RADAR_SHOT="<live-log .jsonl>|<battle second>|<out.png>[|roster]" cargo test -p radar-app -- --ignored a_logged_moment;
+/// `roster` draws 阵容 at 1060 instead of 重点 at 840.
 #[test]
 #[ignore]
 fn a_logged_moment_as_a_picture() {
     let Ok(shot) = std::env::var("RADAR_SHOT") else { return };
-    let [log, sec, out] = shot.split('|').collect::<Vec<_>>()[..] else { panic!("RADAR_SHOT=log|second|png") };
+    let parts = shot.split('|').collect::<Vec<_>>();
+    let [log, sec, out] = parts[..3] else { panic!("RADAR_SHOT=log|second|png[|roster]") };
+    let roster = parts.get(3) == Some(&"roster");
     let (text, sec) = (std::fs::read_to_string(log).unwrap(), sec.parse::<f64>().unwrap());
     let mut lines = text.lines();
     let first: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -243,6 +249,10 @@ fn a_logged_moment_as_a_picture() {
         }
     }
     let mut v = View { size: (840.0, 440.0), scale: 1.5, ..Default::default() };
+    if roster {
+        (v.size.0, v.tab) = (1060.0, Tab::Roster);
+    }
+    v.prefs.lang = super::shots::lang();
     v.size.1 = super::page(&m, &Lists::default(), &v, &Guess).wanted;
     std::fs::write(out, kit::offscreen::png(&super::page(&m, &Lists::default(), &v, &Guess).scene, v.size.0, v.scale, false).unwrap()).unwrap();
 }
@@ -362,16 +372,16 @@ fn damage_wears_the_colour_of_how_it_compares_and_swings_are_told() {
     m.did = vec![now(red, 9000.0, 0), PlayerNow { credit: 20000.0, ..now(rain, 190000.0, 7) }, now(foe, 61000.0, 4)];
     m.named = vec![Some(0.9), Some(0.97)];
     let roster = View { tab: Tab::Roster, open: Some((false, 2)), size: (840.0, 900.0), ..view() };
-    let grounds = |p: &Page, hex: u32, a: f32| p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Fill { color, .. } if color == Color::hex(hex, a))).count();
+    let ink = |p: &Page, said: &str| p.scene.items.iter().find_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == said).then_some(*color) } else { None });
     let pictures = |p: &Page| p.scene.items.iter().filter_map(|i| if let Kind::Image { opacity, .. } = i.kind { Some(opacity) } else { None }).collect::<Vec<_>>();
     let p = page(&m, &roster);
-    // the number is the damage, with what he gets for the ships he sank; each on its band's ground
+    // the number is the damage, with what he gets for the ships he sank; in its band's colour, the rainbow on a picture
     assert!(["0.9万+", "21.0万+", "6.1万+", "按他平时", "5.0万", "表现", "100%"].iter().all(|t| texts(&p).contains(t)), "{:?}", texts(&p));
-    assert_eq!((grounds(&p, BANDS[0], 1.0), grounds(&p, BANDS[4], 1.0), pictures(&p)), (1, 1, vec![1.0]));
-    // a side whose damage is mostly out of sight: a tint only, and the rainbow pale
+    assert_eq!((ink(&p, "0.9万+"), ink(&p, "6.1万+"), pictures(&p)), (Some(Color::hex(0xcf3030, 1.0)), Some(Color::hex(0x2368b8, 1.0)), vec![1.0]));
+    // a side whose damage is mostly out of sight: paler, and the rainbow pale
     m.named = vec![Some(0.6), Some(0.97)];
     let p = page(&m, &roster);
-    assert_eq!((grounds(&p, BANDS[0], 1.0), grounds(&p, BANDS[0], 0.16), grounds(&p, BANDS[4], 1.0), pictures(&p)), (0, 1, 1, vec![0.3]));
+    assert_eq!((ink(&p, "0.9万+"), ink(&p, "6.1万+"), pictures(&p)), (Some(Color::hex(0xcf3030, 0.55)), Some(Color::hex(0x2368b8, 1.0)), vec![0.3]));
 
     // the swings: in 重点 once the battle is over, largest six, the switch to the live number left out; dots on the curve
     let swing = |to: f64, p0: f64, p1: f64, kind: &str, account: Option<i64>| Swing { to, p0, p1, score: vec![Some(400.0), Some(950.0)],
@@ -394,6 +404,7 @@ fn every_region_has_its_tip() {
     b.allies.players[0].flags = Flags { novice: true, reroll: true, low_tier_monster: true, division_carried: true, afk_bot: false };
     b.enemies.players[1].flags.afk_bot = true;
     b.enemies.players[2].seen = Some(Seen { n: 3, pct: 0.3, pr: None });
+    b.allies.players[1].score = Some(2200.0); // 大佬
     let mut m = Model { battle: Some(b), ..Default::default() };
     let account = m.battle.as_ref().unwrap().allies.players[0].account_id.clone().unwrap().parse().unwrap();
     let mut seen = std::collections::BTreeSet::new();
@@ -407,6 +418,13 @@ fn every_region_has_its_tip() {
     let mut drawn = Got { answer: got.answer.clone(), down: false };
     drawn.answer.portrait = portrait();
     let replayed = replayed();
+    // and every text of the same pages and tips drawn in English: what still has Chinese in it lacks a line in lang.json
+    let left = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let english = |v: &View| View { prefs: Prefs { lang: Lang::En, ..v.prefs }, ..*v };
+    let chinese = |p: &Page, tip: bool| {
+        left.borrow_mut().extend(p.scene.items.iter().filter(|i| (i.id.0 == "tip") == tip).filter_map(|i| if let Kind::Text { text, .. } | Kind::Styled { text, .. } = &i.kind { Some(text) } else { None }).filter(|t| t.chars().any(|c| c >= '\u{2e80}')).cloned());
+        crate::lang::set(Lang::Zh);
+    };
     let mut look = |m: &Model| {
         let mut views: Vec<(Lists, View)> = [Tab::Focus, Tab::Roster, Tab::Numbers, Tab::History, Tab::Settings, Tab::Stats].into_iter().map(|tab| (lists(&got, &history), View { tab, open: Some((false, 0)), ..view() })).collect();
         for day in days.iter().map(|d| Some(*d)).chain([None]) {
@@ -416,12 +434,18 @@ fn every_region_has_its_tip() {
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
         // 设置 after an update failed: the link over a mirror
         views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), ..view() }));
+        views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(1e5), ..view() }));
+        // a newer release found: 有新版 in the tab bar
+        views.push((lists(&got, &history), View { update: Update::Found, ..view() }));
         views.push((lists(&importing, &history), View { tab: Tab::History, list: self::down(1e5), ..view() }));
         views.push((lists(&drawn, &history), View { tab: Tab::Stats, pane: self::down(1e5), ..view() }));
         // the end of a finished battle's page
         views.push((lists(&got, &history), View { tab: Tab::Focus, pane: self::down(1e5), ..view() }));
         views.push((Lists { playback: Some(&replayed), ..lists(&got, &history) }, View { tab: Tab::Focus, ..view() }));
-        for (d, v) in views.into_iter().flat_map(|(d, v)| [440.0, 900.0].map(|h| (d, View { size: (840.0, h), ..v }))) {
+        // 阵容 at the width that shows all its figures
+        let width = |v: &View| if v.tab == Tab::Roster { 1060.0 } else { 840.0 };
+        for (d, v) in views.into_iter().flat_map(|(d, v)| [440.0, 900.0].map(|h| (d, View { size: (width(&v), h), ..v }))) {
+            chinese(&super::page(m, &d, &english(&v), &Flat), false);
             let p = super::page(m, &d, &v, &Flat);
             let mut asked = HashMap::new();
             for (r, key) in &p.tips {
@@ -434,6 +458,7 @@ fn every_region_has_its_tip() {
                     continue;
                 }
                 let over = View { tip: Some((r.x + 1.0, r.y + 1.0)), ..v };
+                chinese(&super::page(m, &d, &english(&over), &Flat), true);
                 let p = super::page(m, &d, &over, &Flat);
                 let said: String = p.scene.items.iter().filter(|i| i.id.0 == "tip").filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect();
                 let at = p.scene.rect(("tip", 1)).unwrap();
@@ -449,13 +474,27 @@ fn every_region_has_its_tip() {
     // the sample ends at 0.1%: no risk line is shown in a battle that is as good as lost
     (frame.own, frame.risk, frame.p) = (Some(own), Some(Risk { ours: 0.1, theirs: 0.2, after: 0.3 }), Some(0.5));
     frame.alerts = vec![Alert { account, ally: true, kind: "burst".into(), value: 52_000.0 }];
+    // our first two in a division, he its 核心: a coloured tier slot, a division line, a 核心 tag
+    let mate: i64 = m.battle.as_ref().unwrap().allies.players[1].account_id.clone().unwrap().parse().unwrap();
+    use radar_core::live::divisions as div;
+    frame.pulls = vec![div::PlayerPull { account, points: 9.0 }, div::PlayerPull { account: mate, points: 3.0 }];
+    frame.divisions = vec![div::Division { ally: true, accounts: vec![mate, account], points: 16.0, record: Some(55.0), kind: div::Kind::Boss, core: Some(account) }];
     frame.zone_weights = vec![ZoneWeight { zone: 0, owner: "neutral".into(), if_ours: Some(0.1), if_theirs: Some(-0.1) }];
     m.did = vec![PlayerNow { account, damage: 9000.0, exact: true, sunk: Some(200.0), blame: Some((500.0, 60000.0)), xp: Some(331.0), usual_xp: Some(620.0), due: Some(52000.0), due_xp: Some(900.0), ratio: Some(0.27), band: Some(0), ..Default::default() }];
     m.swings = vec![Swing { to: 200.0, p0: 0.6, p1: 0.45, causes: vec![Cause { kind: "sink".into(), account: Some(account), ally: Some(true), zone: None, owner: None, hp: Some((0.7, 0.0)), seen: Some(true) }], score: vec![Some(300.0), Some(340.0)] }];
     look(&m);
     // the small window: under the two ships what even odds still take, 15 万 less the 2 万 dealt, and the first alert
+    chinese(&mini(&m, &english(&View { size: MINI, ..view() }), &Flat), false);
     let small = mini(&m, &View { size: MINI, ..view() }, &Flat);
-    assert!(["还得打", "13.0万", "5.2万"].iter().all(|t| texts(&small).contains(t)) && texts(&small).iter().any(|t| t.starts_with("我方猛打 ")), "{:?}", texts(&small));
+    assert!(["还得打 13.0万", "13%", "5.2万"].iter().all(|t| texts(&small).contains(t)) && texts(&small).iter().any(|t| t.starts_with("我方猛打 ")), "{:?}", texts(&small));
+    // a new alert pulses its band for a moment; even odds made up turn the damage band gold
+    let pulsing = |p: &Page| p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, .. } if color.r == 1.0 && color.a > 0.0 && color.a < 1.0));
+    let fresh = View { size: MINI, fx: Fx { alert: 0.1, ..Fx::default() }, ..view() };
+    assert!(pulsing(&mini(&m, &fresh, &Flat)) && !pulsing(&small));
+    m.frame.as_mut().unwrap().own.as_mut().unwrap().dealt = 1.6e5;
+    let made = mini(&m, &View { size: MINI, ..view() }, &Flat);
+    assert!(texts(&made).contains(&"107%") && made.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, .. } if color == GOLD)));
+    m.frame.as_mut().unwrap().own.as_mut().unwrap().dealt = 2e4;
     m.frame.as_mut().unwrap().sec = Some(60.0);
     look(&m);
     m.past = Some((None, None));
@@ -466,6 +505,14 @@ fn every_region_has_its_tip() {
     let own = ["bar", "daily_win", "daily_wo", "day_tag", "group", "head", "lean_tile", "reason", "row", "scale"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
+    let mut left = left.into_inner();
+    // the languages' own names in 设置 are not translated
+    left.retain(|t| !["简体中文", "繁體中文", "日本語"].contains(&t.as_str()));
+    if let Some(out) = std::env::var_os("RADAR_LANG_LEFT") {
+        let missed = crate::lang::MISSED.with_borrow(|m| m.iter().map(|t| format!("{}\n", t.replace('\n', "\\n"))).collect::<String>());
+        std::fs::write(out, missed + "---- drawn ----\n" + &left.iter().map(|t| format!("{t}\n")).collect::<String>()).unwrap();
+    }
+    assert!(left.is_empty(), "{} texts still in Chinese in English (RADAR_LANG_LEFT=<file> writes them out): {left:#?}", left.len());
 }
 
 #[test]
@@ -478,9 +525,9 @@ fn a_low_tier_monster_has_his_account_numbers_marked() {
     assert!(texts(&p).contains(&"低级炸鱼怪"));
     assert_eq!(texts(&p).iter().filter(|t| **t == "(虚高)").count(), 2); // by the 总胜率 and the PR
     assert_eq!(p.tips.iter().filter(|t| t.1 == "inflated").count(), 2);
-    // no room beside the win rate in the narrowest window: the tag says it alone there
-    let p = page(&m, &View { size: (720.0, 900.0), ..opened });
-    assert!(texts(&p).contains(&"低级炸鱼怪") && texts(&p).iter().filter(|t| **t == "(虚高)").count() < 2);
+    // the mark after his ship's name as well, in any window
+    let p = page(&m, &View { size: (720.0, 900.0), open: None, ..opened });
+    assert!(texts(&p).contains(&"低级炸鱼怪") && !texts(&p).contains(&"(虚高)"));
 }
 
 #[test]
@@ -816,18 +863,25 @@ fn only_a_hidden_profile_shows_what_was_seen_of_him() {
     assert_eq!(back.seen_text(false).as_deref(), Some("预估 PR 1,180(700–1,550) · 见过 3 局 · 队内经验后 1%"));
 
     let m = Model { battle: Some(b), ..Default::default() };
-    let roster = View { tab: Tab::Roster, size: (840.0, 900.0), ..view() };
+    // where his figures would be; the centre says 隐藏 for both hidden players
+    let roster = View { tab: Tab::Roster, size: (1060.0, 900.0), ..view() };
     let p = page(&m, &roster);
     let t = texts(&p);
     assert_eq!(t.iter().filter(|s| **s == "见3局 前30%").count(), 1, "{t:?}");
-    assert_eq!(t.iter().filter(|s| **s == "隐藏").count(), 1, "{t:?}");
+    assert_eq!(t.iter().filter(|s| **s == "隐藏").count(), 2, "{t:?}");
     assert_eq!(p.tips.iter().filter(|tip| tip.1 == "seen").count(), 1);
 
-    let narrow = page(&m, &View { size: (800.0, 900.0), ..roster });
+    // no room for the figures: the opened player tells it
+    let narrow = page(&m, &View { size: (840.0, 900.0), ..roster });
     assert!(!texts(&narrow).contains(&"见3局 前30%"));
     assert_eq!(texts(&narrow).iter().filter(|s| **s == "隐藏").count(), 2);
 
     let open = page(&m, &View { open: Some((true, 2)), ..roster });
+    // an estimated PR stands where a score would
+    let mut guessed = m.battle.clone().unwrap();
+    guessed.enemies.players[2].seen.as_mut().unwrap().pr = Some(SeenPr { estimate: 1184.6, low: 701.0, high: 1546.0 });
+    let p = page(&Model { battle: Some(guessed), ..Default::default() }, &View { size: (840.0, 900.0), ..roster });
+    assert!(texts(&p).contains(&"约1,180") && p.tips.iter().any(|tip| tip.1 == "seen"));
     assert!(texts(&open).contains(&"隐藏战绩 · 见过 3 局 · 队内经验前 30%"));
     assert_eq!(open.tips.iter().filter(|tip| tip.1 == "seen").count(), 2);
 }

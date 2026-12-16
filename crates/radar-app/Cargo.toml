@@ -1,6 +1,6 @@
 [package]
 name = "radar-app"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 
 [build-dependencies]
@@ -12,7 +12,7 @@ radar-core = { path = "../radar-core" }
 serde.workspace = true
 serde_json.workspace = true
 # the save and open dialogs (app/dialog.rs): the version the kit builds, so only the dialog's own bindings are new
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 # the self-update (update.rs); all three are in the exe already, for radar-core's requests and their TLS
 reqwest.workspace = true
 tokio.workspace = true

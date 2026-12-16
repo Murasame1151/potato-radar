@@ -1,48 +1,267 @@
-//! 阵容: both teams face to face, and the opened player.
+//! 阵容: the two teams side by side, each player on two lines, their scores face to face on the centre line (user,
+//! 2026-12-16: the 「中轴」 layout, target/proto/roster-c.html); a click opens that player under his row.
 use super::*;
+use crate::recent::{level, DMG, PR, WIN};
 
-/// A row's own redraw sections.
-const ROWS: [&str; 12] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"];
+/// A row's own redraw sections, ours then theirs.
+const ROWS: [[&str; 12]; 2] = [
+    ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11"],
+    ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10", "e11"],
+];
 
-/// 阵容: both teams face to face, ship against ship of the same class; a click opens that player.
+/// The eight levels of the stats page as text on white: its yellow, light green and cyan darkened until each reads at
+/// 4.5:1 (impeccable, 2026-12-16), the dark green pushed further to stay apart from the green.
+const LT: [u32; 8] = [0xcd3333, 0xc25400, 0x8f6b00, 0x2f8000, 0x1d5c00, 0x177a93, 0x793db6, 0x582b80];
+/// The damage bands (`BANDS`) as text on white, the same way.
+const BT: [u32; 7] = [0xcf3030, 0xc25400, 0x8f6b00, 0x24804a, 0x2368b8, 0x7c42c4, 0x47208c];
+/// A pull (points a 50:50 battle moves): where each of its eight colours starts, and the colours, grey in the middle.
+const PULL: [f64; 7] = [-8.0, -4.0, -1.5, 1.5, 4.0, 8.0, 12.0];
+const PULL_COLORS: [u32; 8] = [0xcd3333, 0xc25400, 0xb08a00, 0x9aa1a8, 0x2f8000, 0x177a93, 0x793db6, 0x582b80];
+
+const ROW: f32 = 46.0;
+/// 场次, 胜率, 场均 / 经验.
+const GRID: [f32; 3] = [48.0, 54.0, 54.0];
+const GAP: f32 = 3.0;
+/// Below this a half has no room for the six figures: the opened player shows them.
+const ROOMY: f32 = 330.0;
+const TIER_W: f32 = 30.0;
+const SOFT: Color = Color::hex(0x3d4650, 1.0);
+const LABEL: Color = Color::hex(0x6b747d, 1.0);
+const DIVIDER: Color = Color::hex(0xe3e6ea, 1.0);
+const SEPARATOR: Color = Color::hex(0xf0f2f4, 1.0);
+const TIER: Color = Color::hex(0x8a929b, 1.0);
+/// A good score; also the 转生 tag: not a beginner, not a star.
+const GOOD: Color = Color::hex(0x2f8000, 1.0);
+const BOSS: Color = Color::hex(0x793db6, 1.0);
+
+fn lt(l: Option<usize>) -> Color {
+    l.map_or(SOFT, |l| Color::hex(LT[l], 1.0))
+}
+
+/// A division as the roster draws it: its members (indices into the team), its pull and kind, and its 核心.
+struct Division {
+    members: Vec<usize>,
+    pull: Option<f64>,
+    kind: Option<&'static str>,
+    core: Option<usize>,
+}
+
+fn divisions(m: &Model, players: &[Player], enemy: bool) -> Vec<Division> {
+    use radar_core::live::divisions::Kind;
+    let Some(f) = &m.frame else { return Vec::new() };
+    let seat = |a: i64| players.iter().position(|p| account(p) == Some(a));
+    let mut out: Vec<Division> = f
+        .divisions
+        .iter()
+        .filter(|d| d.ally != enemy)
+        .map(|d| {
+            let mut members: Vec<usize> = d.accounts.iter().filter_map(|&a| seat(a)).collect();
+            members.sort_unstable();
+            let kind = match d.kind {
+                Kind::Boss => "大佬车",
+                Kind::Plain => "普通车",
+                Kind::Toy => "玩具车",
+            };
+            Division { members, pull: Some(d.points), kind: Some(kind), core: d.core.and_then(seat) }
+        })
+        .filter(|d| d.members.len() > 1)
+        .collect();
+    out.sort_by(|a, b| b.pull.unwrap_or(0.0).total_cmp(&a.pull.unwrap_or(0.0)));
+    out
+}
+fn pull(m: &Model, p: &Player) -> Option<f64> {
+    let account = account(p)?;
+    m.frame.as_ref()?.pulls.iter().find(|x| x.account == account).map(|x| x.points)
+}
+
+/// 阵容: both teams, ours on the left. Returns the bottom.
 pub(super) fn roster(pen: &mut Pen, m: &Model, b: &Battle, v: &View, top: f32) -> f32 {
-    let (a, e) = (&b.allies.players, &b.enemies.players);
     let (left, right) = (pen.pane.0 + 10.0, pen.pane.1 - 10.0);
     let half = (right - left - 20.0) / 2.0;
+    let roomy = half >= ROOMY;
+    let live = !m.did.is_empty();
     let card = pen.card(top);
     let mut y = top + 10.0;
-    pen.text("我方", left + 6.0, y + base(24.0, 16.0), Align::Left, (16.0, 600, US));
-    pen.text("敌方", right - 6.0, y + base(24.0, 16.0), Align::Right, (16.0, 600, THEM));
-    pen.hairline(left, y + 28.0, right - left);
-    y += 28.0 + pen.hair;
-    let kind = |i: usize| a.get(i).or(e.get(i)).map(|p| &p.ship.kind);
-    for i in 0..a.len().max(e.len()) {
-        pen.section(ROWS[i.min(ROWS.len() - 1)]);
-        if i > 0 && kind(i) != kind(i - 1) {
-            pen.hairline(left, y, right - left);
-            y += pen.hair;
+    for (enemy, team) in [(false, &b.allies), (true, &b.enemies)] {
+        head(pen, team, enemy, if enemy { left + half + 20.0 } else { left }, half, y, roomy, live);
+    }
+    y += if roomy { 28.0 + 32.0 } else { 28.0 };
+    for x in [left, left + half + 20.0] {
+        pen.fill(x, y, half, 1.0, 0.0, Color::hex(0xd9dde1, 1.0));
+    }
+    y += 1.0;
+    let mut bottom = y;
+    for (enemy, team) in [(false, &b.allies), (true, &b.enemies)] {
+        let x = if enemy { left + half + 20.0 } else { left };
+        let c = Column { x, w: half, enemy, roomy, live };
+        bottom = bottom.max(column(pen, m, v, &team.players, &divisions(m, &team.players, enemy), c, y));
+    }
+    // the centre line between the teams, under the heads
+    pen.fill(left + half + 10.0, y, 1.0, bottom - y, 0.0, LINE);
+    bottom += 10.0;
+    pen.grow(card, bottom - top);
+    bottom
+}
+
+/// Where a team's half is, and how it is drawn.
+#[derive(Clone, Copy)]
+struct Column {
+    x: f32,
+    w: f32,
+    enemy: bool,
+    roomy: bool,
+    live: bool,
+}
+impl Column {
+    /// The centre figure's width.
+    fn middle(self) -> f32 {
+        if self.live { 62.0 } else { 50.0 }
+    }
+    /// From the half's outer edge (the ship's name) inwards.
+    fn place(self, d: f32) -> f32 {
+        if self.enemy { self.x + self.w - d } else { self.x + d }
+    }
+    fn outer(self) -> Align {
+        if self.enemy { Align::Right } else { Align::Left }
+    }
+    /// The left edge of the six figures.
+    fn grid(self) -> f32 {
+        let w = GRID.iter().sum::<f32>() + 2.0 * GAP;
+        if self.enemy { self.x + 6.0 + self.middle() + 6.0 } else { self.x + self.w - 6.0 - self.middle() - 6.0 - w }
+    }
+    /// How far the name's room reaches from the outer edge.
+    fn names(self) -> f32 {
+        self.w - 6.0 - self.middle() - 6.0 - if self.roomy { GRID.iter().sum::<f32>() + 2.0 * GAP + 6.0 } else { 0.0 }
+    }
+}
+
+/// The team's name and averages, and the column heads over the six figures.
+#[allow(clippy::too_many_arguments)]
+fn head(pen: &mut Pen, team: &Team, enemy: bool, x: f32, w: f32, y: f32, roomy: bool, live: bool) {
+    let c = Column { x, w, enemy, roomy, live };
+    let line = y + base(28.0, 16.0);
+    let (name, color) = if enemy { ("敌方", THEM) } else { ("我方", US) };
+    let named = pen.width(name, (16.0, 600, color));
+    pen.text(name, c.place(6.0), line, c.outer(), (16.0, 600, color));
+    // the averages read left to right on both sides: put together first, then placed
+    // text, ink, the gap after it
+    let parts = [
+        ("均分".to_string(), (13.0, 400, MUTE), 4.0),
+        (int(team.avg_score), (14.0, 600, lt(level(team.avg_score, &PR))), 14.0),
+        ("账号胜率".to_string(), (13.0, 400, MUTE), 4.0),
+        (pct(team.avg_win_rate, 1), (14.0, 600, lt(level(team.avg_win_rate, &WIN))), 0.0),
+    ];
+    let span = |pen: &Pen, parts: &[(String, (f32, u16, Color), f32)]| parts.iter().map(|(t, ink, gap)| pen.width(t, *ink) + gap).sum::<f32>();
+    // a narrow half drops the win rate, then the score too
+    let room = w - 6.0 - named - 10.0 - 6.0;
+    let fits = (0..=2).rev().map(|n| n * 2).find(|&n| span(pen, &parts[..n]) <= room).unwrap_or(0);
+    let parts = &parts[..fits];
+    let total = span(pen, parts) - parts.last().map_or(0.0, |p| p.2);
+    let mut at = if enemy { c.place(6.0 + named + 10.0) - total } else { c.place(6.0 + named + 10.0) };
+    for (t, ink, gap) in parts {
+        pen.text(t, at, line, Align::Left, *ink);
+        at += pen.width(t, *ink) + gap;
+    }
+    if !roomy {
+        return;
+    }
+    // 单船 over 账号 beside the figures, then 场次 | 胜率 | 场均 over 经验, then the centre figure's name
+    let (top, small) = (y + 28.0 + 2.0, |color| (12.0, 500, color));
+    let (one, two) = (top + base(15.0, 12.0), top + 15.0 + base(15.0, 12.0));
+    let mid = (one + two) / 2.0;
+    let g = c.grid();
+    let lab = if enemy { g + GRID.iter().sum::<f32>() + 2.0 * GAP + 6.0 } else { g - 6.0 };
+    let lab_align = if enemy { Align::Left } else { Align::Right };
+    pen.text("单船", lab, one, lab_align, (12.0, 600, INK));
+    pen.text("账号", lab, two, lab_align, small(LABEL));
+    let right = |i: usize| g + GRID[..=i].iter().sum::<f32>() + i as f32 * GAP - 5.0;
+    pen.text("场次", right(0), mid, Align::Right, small(MUTE));
+    pen.text("胜率", right(1), mid, Align::Right, small(MUTE));
+    pen.text("场均", right(2), one, Align::Right, small(MUTE));
+    pen.text("经验", right(2), two, Align::Right, small(MUTE));
+    let centre = if enemy { x + 6.0 + c.middle() / 2.0 } else { x + w - 6.0 - c.middle() / 2.0 };
+    pen.text(if live { "本局" } else { "评分" }, centre, mid, Align::Center, small(MUTE));
+}
+
+/// A class divider with its name in the middle. Returns the bottom.
+fn divider(pen: &mut Pen, name: &str, x: f32, w: f32, y: f32) -> f32 {
+    let ink = (12.0, 400, LABEL);
+    let named = pen.width(name, ink) + 20.0;
+    let side = (w - named) / 2.0;
+    pen.fill(x, y + 10.5, side, 1.0, 0.0, DIVIDER);
+    pen.fill(x + side + named, y + 10.5, side, 1.0, 0.0, DIVIDER);
+    pen.text(name, x + w / 2.0, y + 2.0 + base(17.0, 12.0), Align::Center, ink);
+    y + 21.0
+}
+
+fn class_name(kind: &str) -> &'static str {
+    match kind {
+        "AirCarrier" => "航母",
+        "Battleship" => "战列",
+        "Cruiser" => "巡洋",
+        "Destroyer" => "驱逐",
+        "Submarine" => "潜艇",
+        _ => "其他",
+    }
+}
+
+/// One team: its divisions first, together (user, 2026-12-16: "组队的放在一起，一起染色"), then the solo players
+/// by class. Returns the bottom.
+fn column(pen: &mut Pen, m: &Model, v: &View, players: &[Player], divs: &[Division], c: Column, top: f32) -> f32 {
+    let mut y = top;
+    let row = |pen: &mut Pen, i: usize, x: f32, w: f32, y: f32, core: bool| {
+        pen.section(ROWS[usize::from(c.enemy)][i.min(11)]);
+        let at = Column { x, w, ..c };
+        let mut y = seat(pen, m, v, &players[i], i, at, core, y);
+        if v.open == Some((c.enemy, i)) {
+            y = detail(pen, m, &players[i], v.prefs, x, w, y + 2.0) + 6.0;
         }
-        for (enemy, p) in [(false, a.get(i)), (true, e.get(i))] {
-            let Some(p) = p else { continue };
-            let cell = Rect::new(if enemy { left + half + 20.0 } else { left }, y, half, 34.0);
-            if v.hover == Some(Hit::Player(enemy, i)) || v.open == Some((enemy, i)) {
-                pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, HOVER);
-            }
-            pen.hit(cell, Hit::Player(enemy, i));
-            pen.tip(cell, "roster");
-            seat(pen, m, p, enemy, cell, v.size.0 <= 800.0);
-        }
-        y += 34.0;
-        if let Some((enemy, row)) = v.open
-            && row == i
-            && let Some(p) = if enemy { e.get(i) } else { a.get(i) }
-        {
-            y = detail(pen, m, p, v.prefs, y + 2.0) + 6.0;
+        y
+    };
+    if !divs.is_empty() {
+        y = divider(pen, "车队", c.x, c.w, y);
+        for d in divs {
+            y = division(pen, d, c, y, |pen, i, x, w, y| row(pen, i, x, w, y, d.core == Some(i)));
         }
     }
-    y += 10.0;
-    pen.grow(card, y - top);
+    let mut last = None;
+    for i in (0..players.len()).filter(|i| !divs.iter().any(|d| d.members.contains(i))) {
+        let class = class_name(&players[i].ship.kind);
+        if last != Some(class) {
+            y = divider(pen, class, c.x, c.w, y);
+            last = Some(class);
+        } else {
+            pen.fill(c.x, y, c.w, 1.0, 0.0, SEPARATOR);
+        }
+        y = row(pen, i, c.x, c.w, y, false);
+    }
     y
+}
+
+/// A division: a line naming it, its members, and a bar down its outer side in the colour of its pull.
+fn division(pen: &mut Pen, d: &Division, c: Column, top: f32, mut row: impl FnMut(&mut Pen, usize, f32, f32, f32) -> f32) -> f32 {
+    // per head, so a division reads on the players' scale: three plain players add up to a purple whole otherwise
+    let head = d.pull.map(|p| p / d.members.len() as f64);
+    let color = Color::hex(level(head, &PULL).map_or(PULL_COLORS[3], |l| PULL_COLORS[l]), 1.0);
+    let line = top + 2.0 + base(16.0, 12.0);
+    let kind = format!("{}人{}", d.members.len(), d.kind.unwrap_or("车队"));
+    let ink = (12.0, 700, color);
+    pen.text(&kind, c.place(12.0), line, c.outer(), ink);
+    if let Some(p) = d.pull {
+        let figure = format!("分量 {p:+.1}");
+        pen.text(&figure, c.place(12.0 + pen.width(&kind, ink) + 8.0), line, c.outer(), (12.0, 600, MUTE));
+    }
+    pen.tip(Rect::new(c.x, top, c.w, 18.0), "division");
+    let mut y = top + 18.0;
+    let (x, w) = (if c.enemy { c.x } else { c.x + 4.0 }, c.w - 4.0);
+    for (k, &i) in d.members.iter().enumerate() {
+        if k > 0 {
+            pen.fill(x, y, w, 1.0, 0.0, SEPARATOR);
+        }
+        y = row(pen, i, x, w, y);
+    }
+    pen.fill(if c.enemy { c.x + c.w - 4.0 } else { c.x }, top, 4.0, y - top, 2.0, color);
+    y + 4.0
 }
 
 /// The player's live weight: None while nobody has one, Some(None) when he lost his, which means sunk.
@@ -81,89 +300,204 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
     pen.text(text, middle, line, Align::Center, (15.0, 600, if faint { color } else { WHITE }));
 }
 
-/// One player in the table: ship, damage or 战犯, score. The enemy's half is mirrored. In a `narrow` window the names
-/// need the room of the damage; the opened player still shows it.
-fn seat(pen: &mut Pen, m: &Model, p: &Player, enemy: bool, cell: Rect, narrow: bool) {
+fn roman(tier: u8) -> &'static str {
+    ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "★"].get(usize::from(tier)).copied().unwrap_or("")
+}
+
+/// The marks after a ship's name (AGENTS.md 「标记」): text, colour, tip. `core` = his division's 核心.
+fn tags(p: &Player, core: bool) -> Vec<(&'static str, Color, &'static str)> {
+    let f = &p.flags;
+    let rated = p.overall.is_some() && !f.afk_bot;
+    let score = p.score.filter(|_| rated);
+    [
+        (core, "核心", EVEN, "tag_core"),
+        (score.is_some_and(|s| s >= PR[5]), "大佬", BOSS, "tag_boss"),
+        (f.reroll, "转生", GOOD, "tag_reroll"),
+        (f.novice, "新手", WARN, "tag_novice"),
+        (f.low_tier_monster, "低级炸鱼怪", WARN, "tag_monster"),
+        (f.afk_bot, "脚本", WARN, "tag_script"),
+        (score.is_some_and(|s| s < PR[0]) && !f.novice, "不如脚本", WARN, "tag_worse"),
+        (f.division_carried, "靠车队", THEM, "tag_carried"),
+    ]
+    .into_iter()
+    .filter(|t| t.0)
+    .map(|(_, text, color, tip)| (text, color, tip))
+    .collect()
+}
+
+/// One player on two lines: tier, ship and marks over his name; the six figures; the centre figure. The enemy's half
+/// is mirrored, the figures are not. Returns the bottom.
+#[allow(clippy::too_many_arguments)]
+fn seat(pen: &mut Pen, m: &Model, v: &View, p: &Player, i: usize, c: Column, core: bool, top: f32) -> f32 {
     let did = did(m, p);
     let dead = matches!(weight(m, p), Some(None)) || did.is_some_and(|d| d.sunk.is_some());
     let or_dead = |color| if dead { DEAD } else { color };
-    let line = cell.y + 5.0 + base(24.0, 16.0);
-    // distances are counted from the cell's outer edge, where the ship's name is
-    let place = |x: f32| if enemy { cell.right() - x } else { cell.x + x };
-    let (outer, inner) = if enemy { (Align::Right, Align::Left) } else { (Align::Left, Align::Right) };
+    let cell = Rect::new(c.x, top, c.w, ROW);
+    if v.hover == Some(Hit::Player(c.enemy, i)) || v.open == Some((c.enemy, i)) {
+        pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, HOVER);
+    } else if p.is_self {
+        pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, Color { a: 0.08, ..US });
+    }
+    pen.hit(cell, Hit::Player(c.enemy, i));
+    pen.tip(cell, "roster");
+    let y = top + 5.0;
+    let (one, two) = (y + base(20.0, 15.0), y + 20.0 + base(17.0, 13.0));
 
-    let quiet = |text: &str| Some((text.to_string(), (16.0, 400, MUTE)));
+    // the tier slot, in the colour of his pull
+    let tier = roman(p.ship.tier);
+    let slot = Rect::new(if c.enemy { c.place(6.0 + TIER_W) } else { c.place(6.0) }, y + 1.0, TIER_W, 18.0);
+    match pull(m, p) {
+        Some(pl) => {
+            let l = level(Some(pl), &PULL).unwrap_or(3);
+            pen.fill(slot.x, slot.y, slot.w, slot.h, 3.0, Color::hex(PULL_COLORS[l], if dead { 0.4 } else { 1.0 }));
+            pen.text(tier, slot.x + slot.w / 2.0, slot.y + base(18.0, 11.0), Align::Center, (11.0, 700, WHITE));
+            pen.tip(slot, "pull");
+        }
+        None => pen.text(tier, c.place(6.0), one, c.outer(), (12.0, 600, or_dead(TIER))),
+    }
+
+    // the ship and its marks, then the player
+    let names = c.names() - (6.0 + TIER_W + 6.0);
+    let chip = |pen: &Pen, t: &str| pen.width(t, (11.0, 600, INK)) + 6.0;
+    let ink = (15.0, if p.is_self { 700 } else { 400 }, or_dead(INK));
+    // the ship keeps three characters; marks that do not fit beside it are left to the opened player
+    let keep = pen.width(p.ship_name(pen.zh), ink).min(45.0);
+    let mut marked = 0.0;
+    let marks: Vec<_> = tags(p, core)
+        .into_iter()
+        .filter(|m| {
+            let w = chip(pen, m.0) + 5.0;
+            let fits = keep + marked + w <= names;
+            if fits {
+                marked += w;
+            }
+            fits
+        })
+        .collect();
+    let ship = ellipsis(pen.measure, p.ship_name(pen.zh), names - marked, Style::face(()), ink.0, ink.1);
+    let from = 6.0 + TIER_W + 6.0;
+    pen.styled(&ship, c.place(from), one, c.outer(), ink, TextStyle { strike: dead, ..Default::default() });
+    let mut at = from + pen.width(&ship, ink) + 5.0;
+    for (text, color, tip) in marks {
+        let w = chip(pen, text);
+        let r = Rect::new(if c.enemy { c.place(at + w) } else { c.place(at) }, y + 2.5, w, 15.0);
+        let (ground, ink) = if text == "核心" { (or_dead(color), WHITE) } else { (Color { a: 0.1, ..color }, or_dead(color)) };
+        pen.fill(r.x, r.y, r.w, r.h, 3.0, ground);
+        pen.text(text, r.x + r.w / 2.0, r.y + base(15.0, 11.0), Align::Center, (11.0, 600, ink));
+        pen.tip(r, tip);
+        at += w + 5.0;
+    }
+    pen.ell(&p.name, c.place(from), two, names, c.outer(), (13.0, 400, or_dead(MUTE)));
+
+    // the six figures: the ship's over the account's
+    if c.roomy {
+        let g = c.grid();
+        let right = |k: usize| g + GRID[..=k].iter().sum::<f32>() + k as f32 * GAP - 5.0;
+        let plain = |size: f32, color| (size, 500, or_dead(color));
+        let colored = |size: f32, l: Option<usize>| (size, 600, or_dead(lt(l)));
+        let dash = |pen: &mut Pen, k: usize, line: f32, size: f32| pen.text("–", right(k), line, Align::Right, plain(size, SOFT));
+        match (&p.overall, p.ship_stats.as_ref()) {
+            (Some(o), s) => {
+                let battles = s.map_or(0.0, |s| s.battles);
+                let few = (14.0, 700, or_dead(Color::hex(LT[0], 1.0)));
+                pen.text(&int(Some(battles)), right(0), one, Align::Right, if battles < 20.0 { few } else { plain(14.0, SOFT) });
+                match s.filter(|s| s.battles > 0.0) {
+                    Some(s) => {
+                        pen.text(&pct(s.win_rate, 1), right(1), one, Align::Right, colored(14.0, level(s.win_rate, &WIN)));
+                        pen.text(&wan(s.avg_damage), right(2), one, Align::Right, colored(14.0, level(s.damage_ratio_adj, &DMG)));
+                    }
+                    None => {
+                        dash(pen, 1, one, 14.0);
+                        dash(pen, 2, one, 14.0);
+                    }
+                }
+                pen.text(&int(Some(o.battles)), right(0), two, Align::Right, plain(13.0, LABEL));
+                pen.text(&pct(Some(o.win_rate), 1), right(1), two, Align::Right, colored(13.0, level(Some(o.win_rate), &WIN)));
+                pen.text(&int(o.avg_xp), right(2), two, Align::Right, plain(13.0, LABEL));
+            }
+            // a hidden profile the local table has seen: what it saw, where his figures would be
+            (None, _) => match p.seen_text(true).filter(|t| !t.starts_with('约')) {
+                Some(text) => {
+                    let ink = (13.0, 400, or_dead(MUTE));
+                    let tw = pen.ell(&text, right(2), one, GRID.iter().sum::<f32>(), Align::Right, ink);
+                    pen.tip(Rect::new(right(2) - tw, y, tw, 20.0), "seen");
+                }
+                None => {
+                    for k in 0..3 {
+                        dash(pen, k, one, 14.0);
+                        dash(pen, k, two, 13.0);
+                    }
+                }
+            },
+        }
+    }
+
+    // the centre figure: his score, or once the battle runs his damage over it
+    let w = c.middle();
+    let (mx, malign) = if c.enemy { (c.x + 6.0, Align::Left) } else { (c.x + c.w - 6.0, Align::Right) };
+    let alone = top + (ROW - 22.0) / 2.0 + base(22.0, 19.0);
+    let quiet = |text: &str| Some((text.to_string(), (15.0, 400, MUTE)));
     let mut is_seen = false;
     let score = match p.status.as_str() {
         "bot" => quiet("人机"),
         _ if p.waits("stats") => None, // a spinner
-        "hidden" => match (!narrow).then(|| p.seen_text(true)).flatten() {
+        // the estimated PR stands where a score would; the longer 见n局 line goes by the figures
+        "hidden" => match p.seen_text(true).filter(|t| t.starts_with('约')) {
             Some(text) => {
                 is_seen = true;
-                Some((text, (16.0, 400, MUTE)))
+                Some((text, (15.0, 400, MUTE)))
             }
             None => quiet("隐藏"),
         },
         "not-found" => quiet("未找到"),
         "unavailable" => quiet("失败"),
-        _ if p.is_bot() => quiet("挂机"),
-        _ => p.score.map_or_else(|| quiet("–"), |s| Some((int(Some(s)), (16.0, 600, tone(s))))),
+        _ => p.score.map_or_else(|| quiet("–"), |s| Some((int(Some(s)), (19.0, 700, lt(level(Some(s), &PR)))))),
     };
-    let end = cell.w - 6.0;
-    let mut used = if let Some((text, (size, weight, color))) = score {
-        let ink = (size, weight, or_dead(color));
-        pen.text(&text, place(end), line, inner, ink);
-        let w = pen.width(&text, ink);
-        if is_seen {
-            pen.tip(Rect::new(place(end).min(place(end - w)), cell.y + 5.0, w, 24.0), "seen");
+    match did {
+        Some(d) => {
+            let (big, small) = (y + base(22.0, 19.0), y + 22.0 + base(14.0, 12.0));
+            if d.blame.is_some() {
+                pen.text("战犯", mx, big, malign, (19.0, 700, THEM));
+                pen.tip(Rect::new(if c.enemy { mx } else { mx - w }, y, w, 22.0), "blame");
+            } else {
+                let text = dealt(d);
+                // [our, their] players' damage is short by what their victims lost without a name on it
+                let faint = !d.exact && m.named.get(usize::from(c.enemy)).copied().flatten().is_some_and(|n| n < FAINT);
+                match d.band {
+                    Some(7) => {
+                        let tw = (pen.width(&text, (15.0, 600, WHITE)) + 10.0).min(w);
+                        let at = Rect::new(if c.enemy { mx } else { mx - tw }, y, tw, 22.0);
+                        pill(pen, &text, 7, faint, at, y + base(22.0, 15.0));
+                    }
+                    band => {
+                        let color = band.and_then(|b| BT.get(b as usize)).map_or(SOFT, |&h| Color::hex(h, if faint { 0.55 } else { 1.0 }));
+                        pen.text(&text, mx, big, malign, (19.0, 700, or_dead(color)));
+                    }
+                }
+                pen.tip(Rect::new(if c.enemy { mx } else { mx - w }, y, w, 22.0), "due");
+            }
+            if let Some((text, (_, _, color))) = &score {
+                pen.text(text, mx, small, malign, (12.0, 500, or_dead(*color)));
+            }
         }
-        w
-    } else {
-        pen.spin(place(end).min(place(end - 13.0)), line);
-        13.0
-    };
-    if let Some(d) = did {
-        used = used.max(40.0);
-        let (end, ink) = (end - used - 8.0, (15.0, 400, or_dead(MUTE)));
-        let line = cell.y + 5.75 + base(22.5, 15.0);
-        if d.blame.is_some() {
-            let w = pen.width("战犯", ink) + 10.0;
-            let tag = Rect::new(place(end).min(place(end - w)), cell.y + 5.75, w, 22.5);
-            pen.fill(tag.x, tag.y, tag.w, tag.h, 4.0, THEM);
-            pen.tip(tag, "blame");
-            pen.text("战犯", place(end - 5.0), line, inner, (15.0, 400, WHITE));
-            used += w + 8.0;
-        } else if let (false, Some(band)) = (narrow, d.band) {
-            let text = dealt(d);
-            let w = (pen.width(&text, (15.0, 600, WHITE)) + 12.0).max(52.0);
-            let at = Rect::new(place(end).min(place(end - w)), cell.y + 5.75, w, 22.5);
-            // [our, their] players' damage is short by what their victims lost without a name on it
-            let faint = !d.exact && m.named.get(usize::from(enemy)).copied().flatten().is_some_and(|n| n < FAINT);
-            pill(pen, &text, band, faint, at, line);
-            pen.tip(at, "due");
-            used += w + 8.0;
-        } else if !narrow {
-            pen.text(&dealt(d), place(end), line, inner, ink);
-            used += pen.width(&dealt(d), ink) + 8.0;
-        }
+        None => match score {
+            Some((text, ink)) => {
+                let ink = (ink.0, ink.1, or_dead(ink.2));
+                // a score is never cut: it may lean past the column into the gap beside it
+                let tw = if is_seen || p.score.is_some() && p.status == "ready" {
+                    pen.text(&text, mx, alone, malign, ink);
+                    pen.width(&text, ink)
+                } else {
+                    pen.ell(&text, mx, alone, w, malign, ink)
+                };
+                if is_seen {
+                    pen.tip(Rect::new(if c.enemy { mx } else { mx - tw }, y, tw, 36.0), "seen");
+                }
+            }
+            None => pen.spin(if c.enemy { mx } else { mx - 13.0 }, alone),
+        },
     }
-    let ink = (16.0, if p.is_self { 700 } else { 400 }, or_dead(INK));
-    let room = cell.w - 12.0 - 8.0 - used;
-    let name = ellipsis(pen.measure, p.ship_name(pen.zh), room, Style::face(()), ink.0, ink.1);
-    pen.styled(&name, place(6.0), line, outer, ink, TextStyle { strike: dead, ..Default::default() });
-}
-
-/// A good score; also the 转生 tag: not a beginner, not a star.
-const GOOD: Color = Color::hex(0x137243, 1.0);
-
-/// Score tone on white: weak, ordinary, good, very good.
-fn tone(s: f64) -> Color {
-    match s {
-        s if s < 750.0 => WARN,
-        s if s < 1350.0 => INK,
-        s if s < 1750.0 => GOOD,
-        _ => Color::hex(0x6a3cc4, 1.0),
-    }
+    top + ROW
 }
 
 /// The figures of the opened player, name and value; None while it is still being fetched.
@@ -206,6 +540,7 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
         add("本船场均", wan(s.and_then(|s| s.avg_damage)));
         add("总场次", int(Some(o.battles)));
         add("总胜率", pct(Some(o.win_rate), 1));
+        add("平均经验", int(o.avg_xp));
         add("PR", int(o.pr));
         add("单排胜率", pct(o.solo_win_rate, 1));
         let late = |none: &str| (!p.waits("extras")).then(|| none.to_string());
@@ -225,9 +560,10 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
     cells
 }
 
-/// The opened player under his row. Returns the bottom.
-fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, top: f32) -> f32 {
+/// The opened player under his row, across his team's half. Returns the bottom.
+fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, left: f32, width: f32, top: f32) -> f32 {
     let cells = cells(m, p, prefs);
+    let per = if width >= ROOMY { 3 } else { 2 };
     let mut seen_tip = false;
     let why: Option<String> = p.error.clone().or_else(|| match p.status.as_str() {
         _ if p.overall.is_some() || p.waits("stats") => None,
@@ -243,24 +579,13 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, top: f32) -> f32 {
         "unavailable" => Some("读取失败".into()),
         _ => None,
     });
-    let (left, width) = (pen.pane.0 + 10.0, pen.pane.1 - pen.pane.0 - 20.0);
-    let height = 20.0 + 24.0 + if why.is_some() { 30.0 } else { 0.0 } + cells.len().div_ceil(4) as f32 * 51.0;
+    let height = 20.0 + 24.0 + if why.is_some() { 30.0 } else { 0.0 } + cells.len().div_ceil(per) as f32 * 51.0;
     pen.fill(left, top, width, height, 5.0, HOVER);
     let (x, mut y) = (left + 12.0, top + 10.0);
-    let f = &p.flags;
-    let tags: Vec<_> = [
-        (f.novice, "新手", WARN, "tag_novice"),
-        (f.reroll, "转生", GOOD, "tag_reroll"),
-        (f.low_tier_monster, "低级炸鱼怪", WARN, "tag_monster"),
-        (f.division_carried, "靠车队", THEM, "tag_carried"),
-    ]
-    .into_iter()
-    .filter(|t| t.0)
-    .map(|(_, text, color, tip)| (text, (16.0, 600, color), tip))
-    .collect();
-    let room = tags.iter().map(|&(text, ink, _)| 8.0 + pen.width(text, ink)).sum::<f32>();
+    let marks: Vec<_> = tags(p, false).into_iter().map(|(text, color, tip)| (text, (15.0, 600, color), tip)).collect();
+    let room = marks.iter().map(|&(text, ink, _)| 8.0 + pen.width(text, ink)).sum::<f32>();
     let mut at = x + pen.ell(&p.name, x, y + base(24.0, 16.0), width - 24.0 - room, Align::Left, (16.0, 600, INK));
-    for (text, ink, tip) in tags {
+    for (text, ink, tip) in marks {
         at += 8.0;
         let w = pen.width(text, ink);
         pen.text(text, at, y + base(24.0, 16.0), Align::Left, ink);
@@ -269,15 +594,16 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, top: f32) -> f32 {
     }
     y += 30.0;
     if let Some(why) = why {
-        let w = pen.ell(&why, x, y + base(24.0, 16.0), width - 24.0, Align::Left, (16.0, 400, MUTE));
+        let w = pen.ell(&why, x, y + base(24.0, 16.0), width - 24.0, Align::Left, (15.0, 400, MUTE));
         if seen_tip {
             pen.tip(Rect::new(x, y, w, 24.0), "seen");
         }
         y += 30.0;
     }
+    let col = (width - 12.0) / per as f32;
     for (i, (name, value)) in cells.iter().enumerate() {
-        let (x, y) = (x + (width - 12.0) / 4.0 * (i % 4) as f32, y + 51.0 * (i / 4) as f32);
-        pen.text(name, x, y + base(19.5, 15.0), Align::Left, (15.0, 400, MUTE));
+        let (x, y) = (x + col * (i % per) as f32, y + 51.0 * (i / per) as f32);
+        pen.text(name, x, y + base(19.5, 14.0), Align::Left, (14.0, 400, MUTE));
         let tip = match *name {
             "剩余血量" | "本局伤害" | "本局经验" | "沉没时间" | "同水平沉于" | "同水平伤害" | "同期沉没经验" => "detail_battle",
             "按他平时" | "按同船平均" | "应得经验" | "表现" => "due",
@@ -286,17 +612,17 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, top: f32) -> f32 {
             n if n.starts_with("近7天") => "detail_recent",
             _ => "detail_account",
         };
-        pen.tip(Rect::new(x - 6.0, y - 2.0, (width - 12.0) / 4.0, 51.0), tip);
+        pen.tip(Rect::new(x - 6.0, y - 2.0, col, 51.0), tip);
         match value {
             Some(value) => pen.text(value, x, y + 19.5 + base(25.5, 17.0), Align::Left, (17.0, 600, INK)),
             None => pen.spin(x, y + 19.5 + base(25.5, 17.0)),
         }
-        // the account-wide numbers of a 低级炸鱼怪 were farmed in low tiers; in a narrow window his tag alone says it
+        // the account-wide numbers of a 低级炸鱼怪 were farmed in low tiers; in a narrow pane his tag alone says it
         if let (true, "总胜率" | "PR", Some(value)) = (p.flags.low_tier_monster, *name, value) {
-            let (at, ink) = (x + pen.width(value, (17.0, 600, INK)) + 3.0, (15.0, 400, WARN));
+            let (at, ink) = (x + pen.width(value, (17.0, 600, INK)) + 3.0, (14.0, 400, WARN));
             let w = pen.width("(虚高)", ink);
-            if at + w <= x + (width - 12.0) / 4.0 - 6.0 {
-                pen.text("(虚高)", at, y + 19.5 + base(25.5, 15.0), Align::Left, ink);
+            if at + w <= x + col - 6.0 {
+                pen.text("(虚高)", at, y + 19.5 + base(25.5, 14.0), Align::Left, ink);
                 pen.tip(Rect::new(at, y + 19.5, w, 25.5), "inflated");
             }
         }

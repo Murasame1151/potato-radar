@@ -533,8 +533,19 @@ pub struct FrameOut {
     /// The minute-5 model has been worked out (or given up): `FrameIn::m5` is no longer wanted.
     pub m5_done: bool,
     pub events: Vec<Event>,
+    pub pulls: Vec<Pull>,
 }
-wire!(FrameOut { p, risk, own, players, ship_weights, zone_weights, m5_done, events });
+wire!(FrameOut { p, risk, own, players, ship_weights, zone_weights, m5_done, events, pulls });
+
+#[derive(Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Debug))]
+pub struct Pull {
+    /// One account for a player, two or three for a division.
+    pub accounts: Vec<i64>,
+    pub ally: bool,
+    pub logit: f64,
+}
+wire!(Pull { accounts, ally, logit });
 
 #[derive(Clone, Default)]
 pub struct SeatPlayer {

@@ -161,7 +161,7 @@ mod tests {
     }
 
     const ACCOUNT: &str = r#"{"status":"ok","data":{"7":{"name":"Abc","statistics":{"basic":{"karma":12,"leveling_tier":17},
-        "pvp":{"battles_count":45,"wins":23,"damage_dealt":1432228,"frags":13,"survived":17},"pvp_solo":{"battles_count":40,"wins":20}}}}}"#;
+        "pvp":{"battles_count":45,"wins":23,"damage_dealt":1432228,"frags":13,"survived":17,"original_exp":45900,"premium_exp":81000},"pvp_solo":{"battles_count":40,"wins":20}}}}}"#;
     const SHIPS: &str = r#"{"status":"ok","data":{"7":{"name":"Abc","statistics":{
         "3679369200":{"pvp":{"battles_count":2,"wins":1,"damage_dealt":9000,"frags":1,"survived":0},"mastery_sign":{}},
         "3763288016":{"pvp":{},"mastery_sign":{}}}}}}"#;
@@ -182,6 +182,16 @@ mod tests {
         assert!(p.read_account(&json(ACCOUNT)["data"]["7"], on));
         assert_eq!((p.status, p.overall.battles, p.overall.survived, p.solo.wins, p.karma), (Status::Ready, 45, 17, 20, Some(12)));
         assert!(p.deep.is_none());
+        assert_eq!(p.base_xp, Some(45900)); // base experience, not the premium one
+        // the public API's account/info has the same shape but no base experience
+        let wg = json(r#"{"statistics":{"pvp":{"battles":45,"wins":23,"xp":81000}}}"#);
+        let mut from_wg = RawPlayer::new("Abc");
+        assert!(from_wg.read_account(&wg, on));
+        assert_eq!(from_wg.base_xp, None);
+        // a refresh from the public API keeps vortex's number
+        let mut cached = p.clone();
+        cached.apply(crate::fetch::Update::Stats(from_wg));
+        assert_eq!(cached.base_xp, Some(45900));
         assert!(p.read_account(&json(ACCOUNT)["data"]["7"], Options::default()) && p.karma.is_none()); // karma switched off
         assert!(p.read_account(&json(HIDDEN)["data"]["7"], on) && p.status == Status::Hidden);
         assert!(!p.read_account(&Value::Null, on));

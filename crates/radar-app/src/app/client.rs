@@ -110,6 +110,8 @@ pub(super) enum News {
     /// Bytes of the download so far; then whether it is in the running one's place.
     Loaded(u64),
     Taken(Result<(), &'static str>),
+    /// 匿名统计: the account, and whether a line took its count.
+    Counted(String, bool),
     /// Of the battle with this id, the live one once it is over or a past one.
     Review(String, crate::review::Review),
     /// 录像回放: the battle to step through, or why it could not be opened.
