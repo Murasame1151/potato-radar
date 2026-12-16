@@ -14,7 +14,7 @@ Turn on replays in the game, park the window on a second screen or in a corner, 
 
 Three seconds into loading, see whether MM gave you a freebie or stacked the lobby against you.
 
-![Roster tab: MM Balance and Opening Odds on the left, face-to-face player stats and PR down the centre](screenshots/roster.png)
+![Roster tab: MM Balance and Opening Odds on the left, face-to-face player stats and PR down the centre](screenshots/roster.en.png)
 
 *Player names in the screenshots are made up.*
 
@@ -40,7 +40,7 @@ Three seconds into loading, see whether MM gave you a freebie or stacked the lob
 **Damage Colours & Live Throwers**: Centre-line live damage is coloured against **that player's own ship average** (red to deep purple, rainbow for monster games; hidden profiles use server ship average). Unspotted totals carry a `+` and fade when too much is unseen; your own number is exact. Above-average players who sink way early with low impact get tagged **Thrower** live—allies, enemies, and yourself included.
 
 **Mini Window**
-![Mini window: dark see-through full-width colour bands, crosshair boxes on focus targets, progress band and red flashing alert](screenshots/mini.png)
+![Mini window: dark see-through full-width colour bands, crosshair boxes on focus targets, progress band and red flashing alert](screenshots/mini.en.png)
 
 Switch to **Mini** in the top right: dark see-through background with full-width colour bands (only the top odds and callout row takes the match tilt tint), white crosshair boxes on the two focus targets, a full-width **Still Need** progress band below, and a red alert line that flashes three times on new alerts. Hit the lock icon for click-through + always-on-top; click it again to unlock.
 
@@ -59,7 +59,7 @@ Only Randoms and Ranked are logged; Co-op, Operations, Events, Brawls, and Train
 
 ## Recent Stats
 
-![Recent tab: Kokomi-style daily cards, Today's MM luck two-row timeline, Solo/Div breakdown and per-ship table](screenshots/stats.png)
+![Recent tab: Kokomi-style daily cards, Today's MM luck two-row timeline, Solo/Div breakdown and per-ship table](screenshots/stats.en.png)
 
 Modeled on Kokomi bot cards from local replays, grouped by day (06:00 AM rollover) with **Last 7d** on top.
 
