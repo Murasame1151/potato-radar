@@ -65,7 +65,7 @@ pub fn random(group: Option<&str>, per_team: Option<u64>) -> bool {
     group == Some("pvp") && per_team.is_none_or(|n| n == 12)
 }
 
-/// co-op, operations, events and brawls are not (user, 2026-12-14: "训练房不记录"; "人机的记录也不记录"; "排位可以记录").
+/// Kept in the history and the stats: random battles without game-spawned bots, and ranked ones (shown as not
 pub fn recorded(group: Option<&str>, per_team: Option<u64>) -> bool {
     random(group, per_team) || group == Some("ranked")
 }
@@ -85,17 +85,20 @@ pub fn human_random_json(arena: &serde_json::Value) -> bool {
     random_json(arena) && !has_bots_json(arena)
 }
 
-/// `recorded` of an arena block as JSON (a replay's header).
+/// `recorded` of an arena block as JSON (a replay's header), excluding bot-filled random battles.
 pub fn recorded_json(arena: &serde_json::Value) -> bool {
-    recorded(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64())
+    recorded(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64()) && !(random_json(arena) && has_bots_json(arena))
 }
 
 impl Arena {
     pub fn random(&self) -> bool {
         random(self.match_group.as_deref(), self.players_per_team)
     }
+    pub fn has_bots(&self) -> bool {
+        self.vehicles.iter().any(Vehicle::is_bot)
+    }
     pub fn recorded(&self) -> bool {
-        recorded(self.match_group.as_deref(), self.players_per_team)
+        recorded(self.match_group.as_deref(), self.players_per_team) && !(self.random() && self.has_bots())
     }
 }
 
@@ -175,16 +178,16 @@ mod tests {
         let coop = make("cooperative", 9, &["Player_01", ":Bot_01:"]);
         let ranked = make("ranked", 7, &["Player_01", "Player_02"]);
 
-        for (v, r, bots, hum) in [
-            (&human, true, false, true),
-            (&padded, true, true, false),
-            (&room, false, false, false),
-            (&coop, false, true, false),
-            (&ranked, false, false, false),
+        for (v, r, bots, hum, rec) in [
+            (&human, true, false, true, true),
+            (&padded, true, true, false, false),
+            (&room, false, false, false, false),
+            (&coop, false, true, false, false),
+            (&ranked, false, false, false, true),
         ] {
             let typed = parse_arena_bytes(v.to_string().as_bytes()).unwrap();
-            assert_eq!(typed.random(), r);
-            assert_eq!((random_json(v), has_bots_json(v), human_random_json(v)), (r, bots, hum));
+            assert_eq!((typed.random(), typed.has_bots(), typed.recorded()), (r, bots, rec));
+            assert_eq!((random_json(v), has_bots_json(v), human_random_json(v), recorded_json(v)), (r, bots, hum, rec));
         }
     }
 }

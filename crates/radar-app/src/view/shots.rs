@@ -4,7 +4,7 @@ use super::tests::{answer, fixture, logged, long_day, play};
 use super::*;
 
 /// The pinned kit cannot measure text without a window: Chinese one em, brackets 0.3, the rest 0.54
-struct Approx;
+pub(super) struct Approx;
 impl TextMeasure for Approx {
     fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
         text.chars().map(|c| if "()（）·".contains(c) { 0.3 } else if c >= '\u{2e80}' { 1.0 } else if c == ' ' { 0.25 } else { 0.54 } * size).sum()
@@ -35,6 +35,25 @@ fn shoot(dir: &std::path::Path, name: &str, m: &Model, d: &Lists, v: View, h: Op
     let p = page(m, d, &View { size: (v.size.0, height), ..v }, &Approx);
     let png = kit::offscreen::png(&p.scene, v.size.0, 1.0, false).unwrap();
     std::fs::write(dir.join(format!("{name}-native.png")), png).unwrap();
+    say(dir, &format!("{name}-native"), &p);
+}
+
+/// What a page says, beside its picture: to search a language's pages for text left untranslated, and for texts that
+/// run into each other. A line each: left, top, width (as `Approx` measures it), size, region, text.
+pub(super) fn say(dir: &std::path::Path, name: &str, p: &Page) {
+    let said: Vec<String> = p.scene.items.iter().filter_map(|i| match &i.kind {
+        Kind::Text { text, x, y, align, size, weight, .. } => {
+            let w = Approx.width(text, Style::face(()), *size, *weight);
+            let left = match align {
+                Align::Left => *x,
+                Align::Center => x - w / 2.0,
+                Align::Right => x - w,
+            };
+            Some(format!("{left:.1}\t{y:.1}\t{w:.1}\t{size}\t{}\t{}", i.id.0, text.replace('\n', "\\n")))
+        }
+        _ => None,
+    }).collect();
+    std::fs::write(dir.join(format!("{name}.txt")), said.join("\n")).unwrap();
 }
 
 /// `RADAR_SHOTS`, or target/shots; made if missing.
@@ -119,10 +138,14 @@ fn a_finished_battle_as_a_picture() {
     let read = |name: &str| std::fs::read_to_string(std::path::Path::new(folder).join(name)).ok();
     let history: Vec<Past> = serde_json::from_str(&read("history.json").unwrap()).unwrap();
     let got = Got { answer: recent::parse(&read("recent.json").unwrap()).unwrap(), down: false };
-    let d = Lists { history: Some(&history), recent: Some(&got), ..Lists::default() };
+    let active = got.answer.account.and_then(|id| got.answer.accounts.iter().find(|a| a.id == id)).or_else(|| got.answer.accounts.first());
+    let account = active.filter(|_| got.answer.accounts.len() > 1);
+    let me = active.map(|a| a.name.as_str()).filter(|n| !n.is_empty());
+    let d = Lists { history: Some(&history), recent: Some(&got), me, account, ..Lists::default() };
     let dir = shots_dir();
     // 战绩 of the same answer, whole: 长期画像 is at its foot
-    let v = View { size: (840.0, 720.0), scale: 1.5, tab: Tab::Stats, ..Default::default() };
+    let prefs = Prefs { lang: lang(), ..Default::default() };
+    let v = View { size: (840.0, 720.0), scale: 1.5, tab: Tab::Stats, prefs, ..Default::default() };
     let tall = page(&Model::default(), &d, &v, &Approx).pane.map_or(720.0, |b| b.content + super::NAV).ceil();
     let p = page(&Model::default(), &d, &View { size: (840.0, tall), ..v }, &Approx);
     std::fs::write(dir.join("stats-840.png"), kit::offscreen::png(&p.scene, 840.0, v.scale, false).unwrap()).unwrap();
@@ -133,6 +156,7 @@ fn a_finished_battle_as_a_picture() {
         let tall = page(&Model::default(), &d, &v, &Approx).pane.map_or(720.0, |b| b.content + super::NAV).ceil();
         let p = page(&Model::default(), &d, &View { size: (840.0, tall), ..v }, &Approx);
         std::fs::write(dir.join(format!("stats-{key}-840.png")), kit::offscreen::png(&p.scene, 840.0, v.scale, false).unwrap()).unwrap();
+        say(&dir, &format!("stats-{key}"), &p);
     }
     for id in ids.split(',').filter(|id| !id.is_empty()) {
         fn part<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
@@ -144,13 +168,12 @@ fn a_finished_battle_as_a_picture() {
         m.did = part(read(&format!("{id}.players.json"))).unwrap_or_default();
         m.swings = part(read(&format!("{id}.swings.json"))).unwrap_or_default();
         for w in [840.0, 1000.0] {
-            let v = View { size: (w, 440.0), scale: 1.5, from: Tab::History, ..Default::default() };
+            let v = View { size: (w, 440.0), scale: 1.5, from: Tab::History, prefs, ..Default::default() };
             let tall = page(&m, &d, &View { size: (w, 441.0), ..v }, &Approx).pane.map_or(440.0, |b| b.content + super::NAV).ceil();
             let p = page(&m, &d, &View { size: (w, tall), ..v }, &Approx);
             std::fs::write(dir.join(format!("{id}-{w}.png")), kit::offscreen::png(&p.scene, w, v.scale, false).unwrap()).unwrap();
             // and what it says, to read against the battle
-            let said: Vec<&str> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect();
-            std::fs::write(dir.join(format!("{id}.txt")), said.join("\n")).unwrap();
+            say(&dir, id, &p);
         }
     }
 }
@@ -176,6 +199,7 @@ fn render_the_battle_pages() {
         shoot(&dir, &format!("numbers-{w}"), &live, &d, at(Tab::Numbers), None);
         shoot(&dir, &format!("settings-{w}"), &live, &d, at(Tab::Settings), None);
     }
+    shoot(&dir, "roster-ships-off-1060", &before, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { zh: false, ..base.prefs }, ..base }, None);
     let backed = Lists { backup: ["导出了 115 局 · 38.2 MB", "没导入成：不是海猴通鉴的备份"], ..Lists::default() };
     shoot(&dir, "settings-backup", &live, &backed, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
     // the map under its other two names, beside the clock as in a low window
@@ -196,7 +220,26 @@ fn render_the_battle_pages() {
         let id = |p: &Player| p.account_id.as_ref().and_then(|a| a.parse::<i64>().ok());
         let frame = divided.frame.as_mut().unwrap();
         (frame.ship_weights, frame.alerts) = (Vec::new(), Vec::new());
-        frame.pulls = b.everyone().filter_map(|p| Some(PlayerPull { account: id(p)?, points: (p.score? - 1150.0) / 50.0 })).collect();
+        frame.pulls = b
+            .everyone()
+            .filter_map(|p| {
+                p.score?;
+                let points = match p.name.as_str() {
+                    "Player_02" => 14.0,  // band 7 deep purple
+                    "Player_08" => 0.5,   // band 3 grey (1-line compact)
+                    "Player_04" => -10.0, // band 0 red
+                    "Player_01" => -6.0,  // band 1 orange
+                    "Player_10" => 5.5,   // band 5 cyan
+                    "Player_06" => 9.5,   // band 6 purple
+                    "Player_09" => 2.5,   // band 4 green (1-line compact)
+                    "Player_05" => -2.5,  // band 2 yellow (1-line compact)
+                    "Player_03" => -2.5,  // band 2 yellow
+                    "Player_12" => -9.5,  // band 0 red
+                    _ => 0.0,
+                };
+                Some(PlayerPull { account: id(p)?, points })
+            })
+            .collect();
         let pull = |a: i64| frame.pulls.iter().find(|p| p.account == a).map_or(0.0, |p| p.points);
         // the kind by the two-player cut-offs of radar_core::live::divisions, without a record
         let division = |ally: bool, players: &[&Player]| {
@@ -230,6 +273,7 @@ fn render_the_battle_pages() {
     opening.frame.as_mut().unwrap().alerts = vec![Alert { account, ally: false, kind: "burst".into(), value: 52_000.0 }];
     let p = mini(&opening, &View { size: MINI, ..base }, &Approx);
     std::fs::write(dir.join("mini-full-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+    say(&dir, "mini-full-native", &p);
     let p = mini(&live, &View { size: MINI, ..base }, &Approx);
     std::fs::write(dir.join("mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
 }
@@ -245,6 +289,42 @@ fn render_a_seen_hidden_player() {
     let v = View { size: (840.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 2)), ..Default::default() };
     shoot(&dir, "roster-seen", &live, &Lists::default(), v, None);
 }
+#[test]
+#[ignore = "writes PNGs; run by hand to inspect a ranked roster"]
+fn render_a_ranked_roster() {
+    let dir = shots_dir();
+    let mut b = fixture();
+    b.mode = "ranked".into();
+    // made-up numbers: a grinder in gold, a few rows short of ranked games, one without a league, one never asked
+    for (i, p) in b.allies.players.iter_mut().chain(b.enemies.players.iter_mut()).enumerate() {
+        if i == 5 {
+            continue;
+        }
+        let f = i as f64;
+        let league = match i % 4 {
+            0 => Some(League { league: 1, battles: 140.0 + f, wins: 78.0 }),
+            1 => Some(League { league: 1, battles: 12.0, wins: 4.0 }),
+            2 => Some(League { league: 2, battles: 60.0, wins: 31.0 + f }),
+            _ => None,
+        };
+        p.ranked = Some(Ranked {
+            solo: RankLine { battles: 3000.0 + 100.0 * f, wins: 1600.0, damage: 2.1e8, xp: 3.6e6 },
+            rank: RankLine { battles: 200.0 + 10.0 * f, wins: 110.0, damage: 1.2e7, xp: 2.9e5 },
+            ship: Some(RankBlend { win_rate: 48.0 + f, damage: 52_000.0 + 3000.0 * f, xp: 1400.0, rank_battles: if i % 3 == 0 { 6.0 } else { 45.0 }, solo_battles: 20.0 }),
+            league,
+            seasons: vec![
+                Season { name: "第24赛季".into(), tier: Some(10), league: Some(1), best_rank: Some(3), battles: 35.0, wins: 19.0, damage: 2.1e6 },
+                Season { name: "第23赛季".into(), tier: Some(8), league: Some(2), best_rank: None, battles: 12.0, wins: 5.0, damage: 0.0 },
+            ],
+            eq: Some(RankEquiv { win_rate: Some(47.0 + 0.8 * f), pr: Some(900.0 + 90.0 * f), score: p.score, ship_win_rate: Some(46.0 + 0.9 * f), xp: Some(950.0 + 30.0 * f) }),
+        });
+    }
+    let before = Model { battle: Some(b), ..Default::default() };
+    let v = View { size: (1060.0, 440.0), scale: 1.0, tab: Tab::Roster, ..Default::default() };
+    shoot(&dir, "roster-ranked-1060", &before, &Lists::default(), v, None);
+    shoot(&dir, "roster-ranked-open", &before, &Lists::default(), View { open: Some((true, 0)), size: (1060.0, 700.0), ..v }, None);
+}
+
 /// 设置 with its two update rows, and the window about a newer release: asking, fetching, and refused.
 #[test]
 #[ignore = "writes PNGs; run by hand after a change of the update window"]

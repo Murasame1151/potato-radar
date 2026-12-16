@@ -62,12 +62,12 @@ const FIGURE: f32 = 19.0;
 
 /// A line of 赛后分析 in `row`: what it is about, the sentence, the small print, the number. In a row of 40 the small
 /// print stands beside the sentence, in a taller one under it.
-fn line(pen: &mut Pen, l: &Line, row: Rect) {
+fn line(pen: &mut Pen, l: &Line, row: Rect, label: f32) {
     let c = row.y + row.h / 2.0 + pen.hair / 2.0;
     let (x, right) = (row.x + 12.0, row.right() - 12.0);
     let figure = (FIGURE, 600, inks(l.figure.1).1);
     mid(pen, &l.figure.0, right, c, Align::Right, figure);
-    let (at, end) = (x + LABEL, right - pen.width(&l.figure.0, figure) - 12.0);
+    let (at, end) = (x + label, right - pen.width(&l.figure.0, figure) - 12.0);
     if row.h <= 40.0 {
         mid(pen, l.label, x, c, Align::Left, SMALL);
         let w = mid_ell(pen, &l.title, at, c, end - at, SENTENCE);
@@ -102,14 +102,16 @@ fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
 /// The lines under one another from `at`, in a card that began at `top`. Returns the bottom.
 fn rows(pen: &mut Pen, lines: &[Line], top: f32, mut at: f32) -> f32 {
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
+    // the labels' column as wide as the widest of them: "Normal", "時間帯" are wider than "平时"
+    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + 10.0).fold(LABEL, f32::max);
     // every line in one row when all of them fit so, else every line in two
-    let fits = |l: &Line| LABEL + pen.width(&l.title, SENTENCE) + 10.0 + pen.width(&l.detail, SMALL) + 12.0 + pen.width(&l.figure.0, (FIGURE, 600, INK)) <= w - 24.0;
+    let fits = |l: &Line| label + pen.width(&l.title, SENTENCE) + 10.0 + pen.width(&l.detail, SMALL) + 12.0 + pen.width(&l.figure.0, (FIGURE, 600, INK)) <= w - 24.0;
     let h = if lines.iter().all(fits) { 40.0 } else { 56.0 };
     for (i, l) in lines.iter().enumerate() {
         if i > 0 || at > top {
             pen.hairline(left, at, w);
         }
-        line(pen, l, Rect::new(left, at, w, h));
+        line(pen, l, Rect::new(left, at, w, h), label);
         at += h;
     }
     at
@@ -189,7 +191,7 @@ fn stood(pen: &mut Pen, s: &Stood, b: &Battle, cell: Rect) {
     let figures = s.figures();
     pen.text(&figures, right, line, Align::Right, SMALL);
     let after = x + pen.width(word, (15.0, 600, color)) + 6.0;
-    pen.ell(&p.short_name(), after, line, right - pen.width(&figures, SMALL) - 10.0 - after, Align::Left, SMALL);
+    pen.cut(&p.short_name(), after, line, right - pen.width(&figures, SMALL) - 10.0 - after, Align::Left, SMALL);
 }
 
 /// 超常发挥 and 战犯 face to face: who carried and who is to blame, of both sides.

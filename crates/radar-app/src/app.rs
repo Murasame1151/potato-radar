@@ -7,7 +7,7 @@ use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
 use crate::view::{self, Bar, Day, Fx, GameRow, Got, Hit, Id, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
-use radar_core::game::{Found, Source};
+use radar_core::game::{self, Found, Source};
 use kit::scene::{Rect, Scene, TextMeasure};
 use kit::scroll::Scroll;
 use kit::window::{App, Op, Pointer, Start, Waker};
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// 1060 wide since 2026-12-16: the roster's two lines a player need it (user: "220加这个").
@@ -114,8 +114,10 @@ pub struct Radar {
     news: Receiver<News>,
     /// For the threads that ask something once; None in the tests, which ask nothing.
     post: Option<(Sender<News>, Waker)>,
-    /// The follow thread asks for /recent while this is set.
+    /// The follow thread asks for /recent while this is set, for `chosen_account` (>0) or the default (0).
     want_recent: Arc<AtomicBool>,
+    chosen_account: Arc<AtomicI64>,
+    account: Option<i64>,
     measure: Box<dyn TextMeasure>,
     live: Model,
     history: Option<Vec<Past>>,
@@ -134,6 +136,9 @@ pub struct Radar {
     owed: bool,
     /// 匿名统计: the account tried this run, counted or not; one that failed is tried at the next start.
     counting: Vec<String>,
+    /// by account, and the accounts still being asked for.
+    sevens: std::collections::HashMap<String, Option<crate::battle::Recent>>,
+    asking: std::collections::HashSet<String>,
     view: View,
     saved: Saved,
     /// The window started the server itself, and restarts it on another install.
@@ -141,6 +146,8 @@ pub struct Radar {
     /// The installs found, the one played last first, and their rows in 设置.
     games: Vec<Found>,
     game_rows: Vec<GameRow>,
+    /// Why the folder picked by hand was not taken; empty before any, and once one is.
+    game_pick: String,
     /// What 导出数据 and 导入数据 say on their right, and whether one of them is at work (its dialog included).
     backup: [String; 2],
     backing: Arc<AtomicBool>,
@@ -170,9 +177,10 @@ impl Radar {
     pub fn new(port: u16, own: bool, start: Start) -> Self {
         let (sender, news) = channel();
         let want = Arc::new(AtomicBool::new(false));
-        let (post, waker, wanted) = (sender.clone(), start.waker, want.clone());
+        let chosen_account = Arc::new(AtomicI64::new(0));
+        let (post, waker, wanted, acc) = (sender.clone(), start.waker, want.clone(), chosen_account.clone());
         std::thread::spawn(move || {
-            follow(port, &wanted, |n| {
+            follow(port, &wanted, &acc, |n| {
                 let heard = post.send(n).is_ok();
                 waker.wake();
                 heard
@@ -189,6 +197,7 @@ impl Radar {
         crate::lang::set(saved.prefs.lang);
         let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
         radar.want_recent = want;
+        radar.chosen_account = chosen_account;
         radar.own = own;
         radar.relist();
         if own {
@@ -200,10 +209,42 @@ impl Radar {
         radar
     }
 
-    /// Looks for the installs again, and words their rows.
+    /// Looks for the installs again, with the one picked by hand if nothing else finds it, and words their rows.
     fn relist(&mut self) {
-        self.games = radar_core::game::found_games();
+        self.games = game::found_games();
+        if let Some(picked) = self.saved.game.clone().filter(|p| game::is_game(p) && !self.games.iter().any(|g| g.path.as_os_str().eq_ignore_ascii_case(p.as_os_str()))) {
+            self.games.push(game::manual(picked));
+        }
         self.word_games();
+    }
+
+    /// 游戏目录's 手动选择: a dialog on a thread of its own (as `pick_replay`), starting in the install in use.
+    fn pick_game(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let (owner, lang, folder) = (dialog::owner(), self.view.prefs.lang, self.in_use().map(|i| self.games[i].path.clone()));
+        std::thread::spawn(move || {
+            crate::lang::set(lang);
+            if let Some(dir) = dialog::pick_folder(owner, folder) {
+                let _ = post.send(News::GameDir(dir));
+                waker.wake();
+            }
+        });
+    }
+
+    /// The folder picked by hand: followed from now on if it is a game's, else 设置 says why not.
+    fn take_game(&mut self, dir: PathBuf) {
+        if !game::is_game(&dir) {
+            self.game_pick = "这里没有 WorldOfWarships.exe，选游戏的安装文件夹".into();
+            return;
+        }
+        self.game_pick.clear();
+        self.saved.game = Some(dir);
+        self.save();
+        self.relist();
+        if let (Some(i), true) = (self.chosen(), self.own) {
+            crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
+            self.live = Model::default();
+        }
     }
 
     fn word_games(&mut self) {
@@ -228,6 +269,8 @@ impl Radar {
             news,
             post,
             want_recent: Arc::default(),
+            chosen_account: Arc::default(),
+            account: None,
             measure,
             live: Model::default(),
             history: None,
@@ -240,10 +283,13 @@ impl Radar {
             release: None,
             owed: false,
             counting: Vec::new(),
+            sevens: Default::default(),
+            asking: Default::default(),
             view: View { prefs: saved.prefs, locked: saved.locked, size: SIZE, scale: 1.0, ..Default::default() },
             own: false,
             games: Vec::new(),
             game_rows: Vec::new(),
+            game_pick: String::new(),
             backup: Default::default(),
             backing: Arc::default(),
             marks: Marks::default(),
@@ -276,6 +322,31 @@ impl Radar {
                 waker.wake();
             }
         });
+    }
+
+    /// 近7天 of the live battle's opened player, unless it is here or on its way, or the switch is off; bots have no account.
+    fn ask_seven(&mut self, enemy: bool, row: usize) {
+        let team = self.live.battle.as_ref().map(|b| if enemy { &b.enemies } else { &b.allies });
+        let Some(id) = team.and_then(|t| t.players.get(row)?.account_id.clone()) else { return };
+        if !self.view.prefs.yuyuko || self.sevens.contains_key(&id) || !self.asking.insert(id.clone()) {
+            return;
+        }
+        self.sevens_in();
+        self.fetch(move |port| Some(seven(port, id)));
+    }
+
+    /// Puts this battle's 近7天 answers into the live rows (the server sends none), with those still being asked for
+    /// waiting for "seven".
+    fn sevens_in(&mut self) {
+        let Some(b) = self.live.battle.as_mut() else { return };
+        for p in b.allies.players.iter_mut().chain(&mut b.enemies.players) {
+            let Some(id) = p.account_id.as_deref() else { continue };
+            p.recent = self.sevens.get(id).cloned().flatten();
+            p.pending.retain(|w| w != "seven");
+            if self.asking.contains(id) {
+                p.pending.push("seven".into());
+            }
+        }
     }
 
     /// Looks for a newer release, unless that or an update is under way.
@@ -395,7 +466,8 @@ impl Radar {
             self.marks.grow = Some(self.now);
         }
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
-            self.fetch(|port| Some(get_recent(port)));
+            let acc = self.account;
+            self.fetch(move |port| Some(get_recent(port, acc)));
         }
         self.want_recent.store(matches!(tab, Tab::Stats | Tab::History | Tab::Settings), Ordering::Relaxed);
         let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
@@ -553,6 +625,9 @@ impl Radar {
             Hit::Player(enemy, row) => {
                 let this = Some((enemy, row));
                 self.view.open = if self.view.open == this { None } else { this };
+                if self.view.open.is_some() && self.opened.is_none() {
+                    self.ask_seven(enemy, row);
+                }
             }
             Hit::Retry => self.fetch(|port| {
                 ask(port, "POST /refresh");
@@ -586,7 +661,11 @@ impl Radar {
                 }
             }
             Hit::Sort(by) => self.view.stats.sort = recent::next_sort(self.view.stats.sort, by),
-            Hit::Reload => self.fetch(|port| Some(get_recent(port))),
+            Hit::Reload => {
+                let acc = self.account;
+                self.fetch(move |port| Some(get_recent(port, acc)));
+            }
+            Hit::Account => self.cycle_account(),
             Hit::Toggle(which) => {
                 let p = &mut self.view.prefs;
                 match which {
@@ -619,10 +698,13 @@ impl Radar {
             Hit::GitHub => drop(std::process::Command::new("explorer").arg("https://github.com/Simohara/potato-radar").spawn()),
             // the newest exe over the first mirror, for whoever the program could not update
             Hit::Manual => drop(std::process::Command::new("explorer").arg(update::manual()).spawn()),
-            Hit::Import => self.fetch(|port| {
-                ask(port, "POST /import");
-                Some(get_recent(port))
-            }),
+            Hit::Import => {
+                let acc = self.account;
+                self.fetch(move |port| {
+                    ask(port, "POST /import");
+                    Some(get_recent(port, acc))
+                });
+            }
             Hit::Export => self.back_up(false),
             Hit::ImportData => self.back_up(true),
             Hit::Check if self.view.update == Update::Found => self.view.update = Update::Asking,
@@ -641,6 +723,7 @@ impl Radar {
                 self.word_games();
             }
             Hit::Game(_) => {}
+            Hit::GameDir => self.pick_game(),
             Hit::Mini => self.mini(true),
             Hit::Restore => self.mini(false),
             Hit::Lock => {
@@ -719,8 +802,37 @@ impl Radar {
     }
 
     fn lists(&self) -> Lists<'_> {
-        let me = self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str());
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, games: &self.game_rows, game: self.in_use(), backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay }
+        let answer = self.recent.as_ref().map(|g| &g.answer);
+        let active_acc = answer.and_then(|a| {
+            let want = self.account.or(a.account);
+            want.and_then(|id| a.accounts.iter().find(|x| x.id == id)).or_else(|| a.accounts.first())
+        });
+        let account = active_acc.filter(|_| answer.is_some_and(|a| a.accounts.len() > 1));
+        let me = if matches!(self.view.tab, Tab::Stats | Tab::History) {
+            active_acc.map(|a| a.name.as_str()).filter(|n| !n.is_empty())
+        } else {
+            None
+        }
+        .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay }
+    }
+
+    fn cycle_account(&mut self) {
+        let Some(g) = self.recent.as_ref() else { return };
+        let accounts = &g.answer.accounts;
+        if accounts.len() <= 1 {
+            return;
+        }
+        let cur = self.account.or(g.answer.account);
+        let next = match cur.and_then(|id| accounts.iter().position(|a| a.id == id)) {
+            Some(i) => accounts[(i + 1) % accounts.len()].id,
+            None => accounts[0].id,
+        };
+        self.account = Some(next);
+        self.chosen_account.store(next, Ordering::Relaxed);
+        (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
+        (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
+        self.fetch(move |port| Some(get_recent(port, Some(next))));
     }
 }
 
@@ -729,6 +841,8 @@ fn game_note(g: &Found, now: std::time::SystemTime, auto: bool) -> String {
     let source = match g.source {
         Source::GameCenter => "WG 游戏中心",
         Source::Steam => "Steam",
+        Source::Beside => "本程序所在的文件夹",
+        Source::Manual => "手动选的",
     };
     let days = g.played.and_then(|t| now.duration_since(t).ok()).map(|d| d.as_secs() / 86_400);
     let when = match days {
@@ -749,6 +863,7 @@ impl App for Radar {
         self.now = now;
         (self.view.size, self.view.scale) = (size, scale);
         self.view.turn = (now / 0.8).fract() as f32;
+        self.view.breath = (now / 2.4).fract() as f32;
         let [pane, list, rows, ships] = self.bars.get();
         let s = &mut self.view.stats;
         for (scroll, bar) in [(&mut self.view.pane, pane), (&mut self.view.list, list), (&mut s.rows, rows), (&mut s.ships, ships)] {
@@ -810,13 +925,26 @@ impl App for Radar {
             match news {
                 News::Battle(b, frames) => {
                     self.live = Model { battle: Some(b), ..Default::default() };
+                    // a new battle asks again; what the server kept from the last day answers at once
+                    (self.sevens, self.asking) = Default::default();
+                    self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
                     self.review_live(true);
                     if self.opened.is_none() {
                         self.view.open = None;
                     }
                 }
-                News::Update(b) => self.live.battle = Some(b),
+                News::Update(b) => {
+                    self.live.battle = Some(b);
+                    self.sevens_in();
+                }
+                News::Seven(id, recent) => {
+                    self.asking.remove(&id);
+                    if let Some(recent) = recent {
+                        self.sevens.insert(id, recent);
+                    }
+                    self.sevens_in();
+                }
                 News::Frame(f) if f.clock != self.live.clock => {
                     // once when the battle ends, and again when its results are in
                     let news = !self.live.ended || !f.live.players.is_empty();
@@ -837,6 +965,16 @@ impl App for Radar {
                     }
                 }
                 News::Recent(Some(answer)) => {
+                    // Drop a stale in-flight response for another account when the user just switched.
+                    if let (Some(want), Some(got)) = (self.account, answer.account) {
+                        if want != got && answer.accounts.iter().any(|a| a.id == want) {
+                            continue;
+                        }
+                    }
+                    if self.account.is_some_and(|want| !answer.accounts.iter().any(|a| a.id == want)) {
+                        self.account = answer.account;
+                        self.chosen_account.store(self.account.unwrap_or(0), Ordering::Relaxed);
+                    }
                     if let Some((id, m)) = self.opened.as_mut().filter(|o| o.1.brief.is_none()) {
                         m.brief = answer.battles.get(id).cloned();
                     }
@@ -883,6 +1021,7 @@ impl App for Radar {
                     self.show_replay(p);
                 }
                 News::Replay(Err(why)) => self.replay = why,
+                News::GameDir(dir) => self.take_game(dir),
                 News::Swings(Some(id), swings) => {
                     if let Some(m) = self.opened_as(&id) {
                         m.swings = swings;

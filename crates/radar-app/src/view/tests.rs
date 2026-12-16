@@ -84,7 +84,7 @@ pub(crate) fn answer() -> Got {
 }
 /// A log for every battle of the answer that the app logged, all of them the same battle.
 pub(crate) fn logged(a: &Got) -> Vec<Past> {
-    let mut v: Vec<Past> = a.answer.battles.values().filter(|b| recent::openable(b)).map(|b| Past { id: b.id.clone(), battle: fixture(), result: Some(if b.win == 1 { Outcome::Win } else { Outcome::Loss }), duration: b.duration }.settled()).collect();
+    let mut v: Vec<Past> = a.answer.battles.values().filter(|b| recent::openable(b)).map(|b| Past { id: b.id.clone(), battle: fixture(), result: Some(if b.win == 1 { Outcome::Win } else { Outcome::Loss }), duration: b.duration, account: None }.settled()).collect();
     v.reverse();
     v
 }
@@ -242,20 +242,18 @@ fn a_logged_moment_as_a_picture() {
     let first: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let mut m = Model { battle: Some(serde_json::from_value(first["battle"].clone()).unwrap()), ..Default::default() };
     lines.filter_map(|l| serde_json::from_str::<Frame>(l).ok()).take_while(|f| f.live.sec.is_none_or(|s| s <= sec)).for_each(|f| m.add(f));
-    struct Guess;
-    impl TextMeasure for Guess {
-        fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
-            text.chars().map(|c| size * if c >= '\u{2e80}' { 1.0 } else if "()".contains(c) { 0.3 } else { 0.54 }).sum()
-        }
-    }
+    let guess = super::shots::Approx;
     let mut v = View { size: (840.0, 440.0), scale: 1.5, ..Default::default() };
     if roster {
         (v.size.0, v.tab) = (1060.0, Tab::Roster);
     }
     v.prefs.lang = super::shots::lang();
     v.prefs.compact = parts.get(3) == Some(&"compact");
-    v.size.1 = super::page(&m, &Lists::default(), &v, &Guess).wanted;
-    std::fs::write(out, kit::offscreen::png(&super::page(&m, &Lists::default(), &v, &Guess).scene, v.size.0, v.scale, false).unwrap()).unwrap();
+    v.size.1 = super::page(&m, &Lists::default(), &v, &guess).wanted;
+    let p = super::page(&m, &Lists::default(), &v, &guess);
+    std::fs::write(out, kit::offscreen::png(&p.scene, v.size.0, v.scale, false).unwrap()).unwrap();
+    let out = std::path::Path::new(out);
+    super::shots::say(out.parent().unwrap(), &out.file_stem().unwrap().to_string_lossy(), &p);
 }
 
 /// The sample battle as a log, with a swing at 3:20 (a point taken) and one at 6:40 (a point lost).
@@ -280,16 +278,15 @@ fn a_replayed_moment_as_a_picture() {
     let swings = serde_json::from_value(serde_json::to_value(radar_core::history::swings(dir, id).unwrap()).unwrap()).unwrap();
     let mut p = Playback::of_log(&radar_core::history::read_log(dir, id).unwrap(), swings).unwrap();
     p.at = sec.parse().unwrap();
-    struct Guess;
-    impl TextMeasure for Guess {
-        fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
-            text.chars().map(|c| size * if c >= '\u{2e80}' { 1.0 } else if "()".contains(c) { 0.3 } else { 0.54 }).sum()
-        }
-    }
+    let guess = super::shots::Approx;
     let (m, d) = (p.model(), Lists { playback: Some(&p), ..Lists::default() });
     let mut v = View { size: (840.0, 440.0), scale: 1.5, from: Tab::Settings, ..Default::default() };
-    v.size.1 = super::page(&m, &d, &v, &Guess).wanted;
-    std::fs::write(out, kit::offscreen::png(&super::page(&m, &d, &v, &Guess).scene, v.size.0, v.scale, false).unwrap()).unwrap();
+    v.prefs.lang = super::shots::lang();
+    v.size.1 = super::page(&m, &d, &v, &guess).wanted;
+    let page = super::page(&m, &d, &v, &guess);
+    std::fs::write(out, kit::offscreen::png(&page.scene, v.size.0, v.scale, false).unwrap()).unwrap();
+    let out = std::path::Path::new(out);
+    super::shots::say(out.parent().unwrap(), &out.file_stem().unwrap().to_string_lossy(), &page);
 }
 
 #[test]
@@ -432,6 +429,8 @@ fn every_region_has_its_tip() {
             let stats = Stats { day, shown: day, pick, open: [true, true], ..Default::default() };
             views.push((lists(&got, &history), View { tab: Tab::Stats, stats, ..view() }));
         }
+        let two_acc = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
+        views.push((Lists { account: Some(&two_acc), ..lists(&got, &history) }, View { tab: Tab::Stats, ..view() }));
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
         // 设置 after an update failed: the link over a mirror
         views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), ..view() }));
@@ -502,6 +501,16 @@ fn every_region_has_its_tip() {
     m.brief = got.answer.battles.values().find(|b| recent::openable(b)).cloned();
     m.review = Some(told());
     look(&m);
+    // a ranked battle: its heads, the first ally's figures and, opened, his seasons
+    let mut ranked = Model { battle: m.battle.clone(), ..Default::default() };
+    {
+        let b = ranked.battle.as_mut().unwrap();
+        b.mode = "ranked".into();
+        let line = RankLine { battles: 100.0, wins: 55.0, damage: 6e6, xp: 1.4e5 };
+        let season = Season { name: "S24".into(), tier: Some(10), league: Some(1), best_rank: Some(3), battles: 35.0, wins: 19.0, damage: 2.1e6 };
+        b.allies.players[0].ranked = Some(Ranked { solo: line, rank: line, ship: Some(RankBlend { win_rate: 52.0, damage: 61_000.0, xp: 1500.0, rank_battles: 8.0, solo_battles: 20.0 }), league: Some(League { league: 1, battles: 120.0, wins: 65.0 }), seasons: vec![season], eq: Some(RankEquiv { win_rate: Some(53.0), pr: Some(1450.0), score: Some(1500.0), ship_win_rate: Some(51.5), xp: Some(1100.0) }) });
+    }
+    look(&ranked);
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
     let own = ["bar", "daily_win", "daily_wo", "day_tag", "group", "head", "lean_tile", "reason", "row", "scale"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
@@ -1053,4 +1062,128 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     // the small window only says so
     let small = |update| texts(&mini(&Model::default(), &View { size: MINI, update, ..view() }, &Flat)).contains(&"有新版，还原后更新");
     assert!(small(Update::Found) && !small(Update::Latest));
+}
+
+#[test]
+fn roster_pull_blocks_cover_names_with_dark_ink_on_light_bands() {
+    use radar_core::live::divisions::PlayerPull;
+    let b = fixture();
+    let id = |p: &Player| p.account_id.as_ref().unwrap().parse::<i64>().unwrap();
+    // 0: ally[0] red (-10, alive, 2-line), 1: ally[4] grey (+0.5, alive, compact 1-line),
+    // 2: enemy[0] yellow (-2.5, dead via weight, 2-line), 3: enemy[3] green (+2.5, alive, compact 1-line),
+    // 4: ally[3] (hidden, no pull)
+    let mut m = Model { battle: Some(b.clone()), ..Default::default() };
+    let pulls = vec![
+        PlayerPull { account: id(&b.allies.players[0]), points: -10.0 },
+        PlayerPull { account: id(&b.allies.players[4]), points: 0.5 },
+        PlayerPull { account: id(&b.enemies.players[0]), points: -2.5 },
+        PlayerPull { account: id(&b.enemies.players[3]), points: 2.5 },
+    ];
+    let mut weights: Vec<ShipWeight> = b.everyone().filter_map(|p| Some(ShipWeight { account: id(p), ally: true, hp: 1.0, seen: true, dp: 0.0 })).collect();
+    let dead_id = id(&b.enemies.players[0]);
+    weights.retain(|w| w.account != dead_id);
+    m.frame = Some(Live {
+        sec: Some(200.0),
+        my_team: Some(0),
+        p: Some(0.5),
+        risk: None,
+        score: vec![],
+        players: vec![],
+        named: vec![],
+        own: None,
+        ship_weights: weights,
+        zone_weights: vec![],
+        alerts: vec![],
+        pulls,
+        divisions: vec![],
+    });
+    let compact = View { tab: Tab::Roster, size: (1060.0, 1200.0), prefs: Prefs { compact: true, ..Default::default() }, ..view() };
+    let p = page(&m, &compact);
+    let fill_for = |hex: u32, alpha: f32, h: f32| {
+        p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Fill { rect, radius, color } if radius == 3.0 && (rect.h - h).abs() < 0.1 && color == Color::hex(hex, alpha))).count()
+    };
+    let text_color = |s: &str| {
+        p.scene.items.iter().find_map(|i| match &i.kind {
+            Kind::Text { text, color, .. } if text == s => Some(*color),
+            _ => None,
+        })
+    };
+    // red (band 0, 2-line): tier + name both 18px high, white text
+    assert_eq!(fill_for(0xcd3333, 1.0, 18.0), 2);
+    assert_eq!(text_color(&b.allies.players[0].name), Some(WHITE));
+    // grey (band 3, compact 1-line): tier 18px + name 16px, dark ink text on both
+    assert_eq!((fill_for(0x9aa1a8, 1.0, 18.0), fill_for(0x9aa1a8, 1.0, 16.0)), (1, 1));
+    assert_eq!(text_color(&b.allies.players[4].name), Some(INK));
+    // yellow (band 2, dead, 2-line): both tier + name at 0.4 alpha, dark ink text
+    assert_eq!(fill_for(0xb08a00, 0.4, 18.0), 2);
+    assert_eq!(text_color(&b.enemies.players[0].name), Some(INK));
+    // green (band 4, compact 1-line): tier 18px + name 16px, white text
+    assert_eq!((fill_for(0x2f8000, 1.0, 18.0), fill_for(0x2f8000, 1.0, 16.0)), (1, 1));
+    assert_eq!(text_color(&b.enemies.players[3].name), Some(WHITE));
+    // no pull: grey MUTE name, no pull fill
+    assert_eq!(text_color(&b.allies.players[3].name), Some(MUTE));
+    // both tier and name blocks register the "pull" tip
+    assert_eq!(p.tips.iter().filter(|t| t.1 == "pull").count(), 8);
+}
+
+#[test]
+fn traditional_ui_shows_chinese_ship_name_toggle_without_map_row() {
+    let tw_settings = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::Tw, ..Default::default() }, ..view() },
+        &Flat,
+    );
+    let en_settings = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &Flat,
+    );
+    let ja_settings = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
+        &Flat,
+    );
+    // Tw keeps 中文船名 and hides 地图名; check the Settings card bottom sits above 游戏目录
+    assert!(tw_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && texts(&tw_settings).contains(&"中文船名"));
+    assert!(!tw_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
+    let check_bottom = tw_settings.hits.iter().find(|h| h.1 == Hit::Check).unwrap().0.bottom();
+    let dir_y = tw_settings.scene.items.iter().find_map(|i| match &i.kind {
+        Kind::Text { text, y, .. } if text == "遊戲目錄" => Some(*y),
+        _ => None,
+    }).unwrap();
+    assert!(dir_y > check_bottom);
+
+    assert!(!en_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh) || matches!(h.1, Hit::Maps(_))));
+    assert!(ja_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && ja_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
+
+    // Roster in Tw switches between Traditional converted names (zh=true) and zh_tw client names (zh=false)
+    let m = Model { battle: Some(fixture()), ..Default::default() };
+    let on = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, size: (1060.0, 900.0), prefs: Prefs { lang: Lang::Tw, zh: true, ..Default::default() }, ..view() }, &Flat);
+    let off = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, size: (1060.0, 900.0), prefs: Prefs { lang: Lang::Tw, zh: false, ..Default::default() }, ..view() }, &Flat);
+    assert!(["極夜", "俾斯麥41", "愛宕"].iter().all(|s| texts(&on).contains(s)), "{:?}", texts(&on));
+    assert!(["Nuit Polaire", "Atago", "洛陽 B"].iter().all(|s| texts(&off).contains(s)), "{:?}", texts(&off));
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn account_switch_is_shown_on_stats_and_history_only_with_multiple_accounts() {
+    let acc = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
+    let got = answer();
+    let history = logged(&got);
+    let with_acc = Lists { account: Some(&acc), ..lists(&got, &history) };
+    let without = lists(&got, &history);
+    for tab in [Tab::Stats, Tab::History] {
+        let p = super::page(&Model::default(), &with_acc, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
+        assert!(p.hits.iter().any(|h| h.1 == Hit::Account), "{tab:?}");
+        assert!(texts(&p).contains(&"亚服 · gabale ▸"), "{:?}", texts(&p));
+        let none = super::page(&Model::default(), &without, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
+        assert!(!none.hits.iter().any(|h| h.1 == Hit::Account));
+    }
+    for tab in [Tab::Focus, Tab::Roster, Tab::Settings] {
+        let p = super::page(&Model::default(), &with_acc, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
+        assert!(!p.hits.iter().any(|h| h.1 == Hit::Account), "{tab:?}");
+    }
 }

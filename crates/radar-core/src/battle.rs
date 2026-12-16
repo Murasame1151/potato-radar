@@ -99,6 +99,9 @@ pub struct PlayerView {
     /// What the local table has seen of him before this battle (`seen`); filled by `radar-cli serve`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<crate::seen::Seen>,
+    /// Ranked battles only: solo and ranked numbers beside the random ones (`fetch::ranked`); filled by `radar-cli serve`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranked: Option<crate::fetch::ranked::Ranked>,
     #[serde(skip)]
     pub inputs: Inputs,
     /// What is still being fetched for this row (`radar-cli serve` fills rows as their data lands):
@@ -179,6 +182,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         score_band: None,
         flags: Flags::default(),
         seen: None,
+        ranked: None,
         inputs: Inputs::default(),
         pending: raw.pending,
     };

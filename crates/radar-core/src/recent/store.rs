@@ -43,6 +43,10 @@ impl Store {
         self
     }
 
+    pub fn seen_table(&self) -> Option<Arc<crate::seen::Table>> {
+        self.seen.clone()
+    }
+
     fn read(path: &Path) -> Result<Vec<Row>> {
         let bytes = match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -80,6 +84,7 @@ impl Store {
         for dir in replay_dirs {
             replays(dir, &mut files);
         }
+        let replay_by_id: HashMap<String, PathBuf> = files.iter().filter_map(|f| Some((replay_id(f.file_name()?.to_str()?)?.to_string(), f.clone()))).collect();
         // only the replays to open count, so a sync with nothing new shows 0 / 0 rather than 0 / every replay
         let todo: Vec<(PathBuf, (u64, SystemTime))> = files
             .into_iter()
@@ -123,9 +128,67 @@ impl Store {
             row.log.pre = log::facts(&log_dir.join(format!("{}.jsonl", row.id)), 0).pre.or(row.log.margin);
             reread = true;
         }
+        // Old rows without owner account / region / name get them from the replay header, else the live log;
+        // rows with neither fall back to the most recent battle's account.
+        let mut filled_any = false;
+        for row in self.rows.iter_mut().filter(|r| r.account.is_none() || r.region.is_none() || r.name.is_none()) {
+            if let Some(path) = replay_by_id.get(&row.id) {
+                if let Some((acc, name)) = replay::header_info(path) {
+                    if row.account.is_none() && acc.is_some() {
+                        row.account = acc;
+                        filled_any = true;
+                    }
+                    if row.name.is_none() && name.is_some() {
+                        row.name = name;
+                        filled_any = true;
+                    }
+                }
+            }
+            if row.account.is_none() || row.region.is_none() || row.name.is_none() {
+                if let Some(battle) = crate::history::first_battle(log_dir, &row.id) {
+                    let (acc, reg, name) = crate::history::battle_owner(&battle);
+                    if row.account.is_none() && acc.is_some() {
+                        row.account = acc;
+                        filled_any = true;
+                    }
+                    if row.region.is_none() && reg.is_some() {
+                        row.region = reg;
+                        filled_any = true;
+                    }
+                    if row.name.is_none() && name.is_some() {
+                        row.name = name;
+                        filled_any = true;
+                    }
+                }
+            }
+            if row.region.is_none() {
+                if let Some(reg) = row.account.and_then(crate::game::Region::from_account) {
+                    row.region = Some(reg);
+                    filled_any = true;
+                }
+            }
+        }
+        if let Some((acc, reg, name)) = self
+            .rows
+            .iter()
+            .filter(|r| r.account.is_some())
+            .max_by(|a, b| a.id.cmp(&b.id))
+            .map(|r| (r.account, r.region.or_else(|| r.account.and_then(crate::game::Region::from_account)), r.name.clone()))
+        {
+            for row in self.rows.iter_mut().filter(|r| r.account.is_none()) {
+                row.account = acc;
+                if row.region.is_none() {
+                    row.region = reg;
+                }
+                if row.name.is_none() {
+                    row.name = name.clone();
+                }
+                filled_any = true;
+            }
+        }
         let before = self.rows.len();
         self.rows.retain(|r| r.mode == "ranked" || r.mode == "pvp" && !seen.as_ref().is_some_and(|s| s.not_random(&r.id)));
-        if self.unsaved > 0 || reread || self.rows.len() < before {
+        if self.unsaved > 0 || reread || filled_any || self.rows.len() < before {
             self.save()?;
         }
         Ok(std::mem::take(&mut self.unsaved))
@@ -381,6 +444,46 @@ mod tests {
         std::fs::write(dir.join("20261214_012449_x.wowsreplay"), "done").unwrap();
         assert_eq!(store.sync_with(dirs, &dir, &read).unwrap(), 0);
         assert_eq!(ids_of(&open()), ["20261213_200000", "20261213_220000"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_rows_backfill_account_and_region_from_replay_log_and_latest() {
+        let dir = temp("backfill");
+        let (replays, logs) = (dir.join("replays"), dir.join("live-log"));
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let mk = |id: &str| {
+            let mut r: Row = serde_json::from_value(fixture["rows"][0].clone()).unwrap();
+            r.id = id.into();
+            (r.account, r.region, r.name) = (None, None, None);
+            r
+        };
+        // 1: has replay header (EU), 2: has live-log only (ASIA), 3: has neither -> falls back to newest (2, ASIA)
+        let rows = [mk("20261214_100000"), mk("20261216_120000"), mk("20261210_100000")];
+        let text: String = rows.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect();
+        std::fs::write(dir.join("recent.jsonl"), text).unwrap();
+
+        let mut rep = vec![0x12, 0x32, 0x34, 0x11];
+        rep.extend_from_slice(&3u32.to_le_bytes());
+        for blk in [&br#"{"playerName":"gabaleuro"}"#[..], b"{}", b"676290577.12345"] {
+            rep.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+            rep.extend_from_slice(blk);
+        }
+        std::fs::write(replays.join("20261214_100000_x.wowsreplay"), rep).unwrap();
+        std::fs::write(
+            logs.join("20261216_120000.jsonl"),
+            r#"{"battle":{"region":"ASIA","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale"}]}}}"#.to_string() + "\n",
+        )
+        .unwrap();
+
+        let mut store = Store::open(dir.join("recent.jsonl"));
+        assert_eq!(store.sync_with(&[replays], &logs, &|_| bail!("unused")).unwrap(), 0);
+        let got: HashMap<_, _> = store.rows().iter().map(|r| (r.id.as_str(), (r.account, r.region, r.name.as_deref()))).collect();
+        assert_eq!(got["20261214_100000"], (Some(676_290_577), Some(crate::game::Region::Eu), Some("gabaleuro")));
+        assert_eq!(got["20261216_120000"], (Some(2_031_646_775), Some(crate::game::Region::Asia), Some("gabale")));
+        assert_eq!(got["20261210_100000"], (Some(2_031_646_775), Some(crate::game::Region::Asia), Some("gabale")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

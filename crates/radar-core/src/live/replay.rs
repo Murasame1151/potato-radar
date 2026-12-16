@@ -25,6 +25,78 @@ pub fn next_packet<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Packet<'a>> {
     Some(Packet { kind: word(4), time: f32::from_bits(word(8)), data })
 }
 
+/// Parses `"<account id>.<digits>"` from the last block of a replay header (`bytes` starting at `MAGIC`).
+pub fn header_account(bytes: &[u8]) -> Option<i64> {
+    if bytes.get(..4) != Some(&MAGIC) {
+        return None;
+    }
+    let word = |at: usize| bytes.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize);
+    let n = word(4)?;
+    if !(2..=64).contains(&n) {
+        return None;
+    }
+    let mut off = 8;
+    let mut last = None;
+    for _ in 0..n {
+        let len = word(off)?;
+        if len > (4 << 20) {
+            return None;
+        }
+        let block = bytes.get(off + 4..off + 4 + len)?;
+        last = Some(block);
+        off += 4 + len;
+    }
+    parse_owner_block(last?)
+}
+
+fn parse_owner_block(block: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(block).ok()?.trim();
+    let (acc, rest) = text.split_once('.')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    acc.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+/// Reads only the replay header blocks from `path` (no decryption) and returns `(owner_account_id, arena.playerName)`.
+pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if head[..4] != MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+    if !(1..=64).contains(&n) {
+        return None;
+    }
+    let mut arena_name = None;
+    let mut last_block = Vec::new();
+    for i in 0..n {
+        let mut len_buf = [0u8; 4];
+        f.read_exact(&mut len_buf).ok()?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > (4 << 20) {
+            return None;
+        }
+        let mut block = vec![0u8; len];
+        f.read_exact(&mut block).ok()?;
+        if i == 0 {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&block) {
+                arena_name = v["playerName"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+        }
+        last_block = block;
+    }
+    let account = if n >= 2 { parse_owner_block(&last_block) } else { None };
+    Some((account, arena_name))
+}
+
+/// Recording player's account id from the replay header's last block (`"<account id>.<number>"`), without decrypting.
+pub fn owner_account(path: &Path) -> Option<i64> {
+    header_info(path)?.0
+}
+
 /// (arena JSON, packet stream) of a finished replay.
 pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
     let b = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
@@ -84,6 +156,20 @@ const DAMAGE_COLUMN: (usize, usize) = (550, 438);
 /// closest to `seen` among those that are nowhere below it, if it matches at least two players exactly. (741 replays of
 /// None when no column fits.
 pub fn final_damage(results: &serde_json::Value, seen: &[(i64, i64)]) -> Option<HashMap<i64, i64>> {
+    column(results, damage_column(results, seen)?)
+}
+
+pub fn final_spot(results: &serde_json::Value, seen: &[(i64, i64)]) -> Option<HashMap<i64, i64>> {
+    let damage = damage_column(results, seen).filter(|d| xp_column(results).is_some_and(|xp| xp + crate::review::KNOWN == *d))?;
+    column(results, damage - crate::review::SPOT_BACK)
+}
+
+/// Account -> what its row has in column `c`.
+fn column(results: &serde_json::Value, c: usize) -> Option<HashMap<i64, i64>> {
+    Some(results["playersPublicInfo"].as_object()?.values().filter_map(|row| Some((row[0].as_i64()?, row.get(c)?.as_f64()? as i64))).collect())
+}
+
+fn damage_column(results: &serde_json::Value, seen: &[(i64, i64)]) -> Option<usize> {
     let rows: HashMap<i64, &Vec<serde_json::Value>> = results["playersPublicInfo"].as_object()?.values().filter_map(|r| Some((r[0].as_i64()?, r.as_array()?))).collect();
     let seen: Vec<_> = seen.iter().filter_map(|(account, damage)| Some((*rows.get(account)?, *damage as f64))).collect();
     let columns = seen.first()?.0.len();
@@ -94,13 +180,16 @@ pub fn final_damage(results: &serde_json::Value, seen: &[(i64, i64)]) -> Option<
         let fits = (0..columns).filter_map(|c| Some((c, above(c).filter(|a| matches(a))?.iter().sum::<f64>())));
         fits.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(c, _)| c)
     };
-    let column = Some(DAMAGE_COLUMN.1).filter(|c| columns == DAMAGE_COLUMN.0 && above(*c).is_some()).or_else(closest)?;
-    Some(rows.iter().filter_map(|(account, row)| Some((*account, row.get(column)?.as_f64()? as i64))).collect())
+    Some(DAMAGE_COLUMN.1).filter(|c| columns == DAMAGE_COLUMN.0 && above(*c).is_some()).or_else(closest)
 }
 
 /// Account -> base experience, without the winners' bonus. Its column moves with the damage one and is found by what the
 /// next column holds: the same for the losers, 1.5 times as much for the winners. (794 replays of four versions: always the
 pub fn final_xp(results: &serde_json::Value) -> Option<HashMap<i64, i64>> {
+    column(results, xp_column(results)?)
+}
+
+fn xp_column(results: &serde_json::Value) -> Option<usize> {
     let winner = results["commonList"][3].as_i64()?;
     let rows: Vec<&Vec<serde_json::Value>> = results["playersPublicInfo"].as_object()?.values().filter_map(|r| r.as_array()).collect();
     let fits = |c: &usize| {
@@ -112,14 +201,25 @@ pub fn final_xp(results: &serde_json::Value) -> Option<HashMap<i64, i64>> {
             base >= 0.0 && (full - base * if won { 1.5 } else { 1.0 }).abs() <= 1.01 // rounding
         }) && raised >= 2
     };
-    let column = (7..rows.first()?.len()).find(fits)?;
-    Some(rows.iter().filter_map(|row| Some((row[0].as_i64()?, row[column].as_f64()? as i64))).collect())
+    (7..rows.first()?.len()).find(fits)
 }
 
 /// Account -> battle second he was sunk, None = survived. Also of those sunk after the player had left.
 pub fn final_sunk(results: &serde_json::Value) -> HashMap<i64, Option<i64>> {
     let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
     rows.filter_map(|r| Some((r[0].as_i64()?, if r[21].as_bool()? { None } else { Some(r[22].as_f64()? as i64) }))).collect()
+}
+
+/// Each player's account id by name from the roster in `stream`: a finished replay's, or what the game has written of
+/// temp.wowsreplay so far (empty until the roster is in). Bots, whose id is 0, are left out.
+pub fn accounts(defs: super::Defs, stream: &[u8]) -> HashMap<String, i64> {
+    let (mut decoder, mut pos) = (Decoder::new(defs), 0);
+    // entries may come before their ids (a China server replay of 15.11): read on until everyone has one
+    let done = |d: &Decoder| !d.players().is_empty() && d.players().iter().all(|p| p.account.is_some());
+    while let Some(p) = next_packet(stream, &mut pos).filter(|_| !done(&decoder)) {
+        let _ = decoder.packet(p.kind, p.data);
+    }
+    decoder.players().iter().filter_map(|p| Some((p.name.clone()?, p.account.filter(|a| *a > 0)?))).collect()
 }
 
 /// Feeds a `Decoder` from a stream that arrives in pieces (the temp file while a battle runs).
@@ -210,6 +310,33 @@ mod tests {
         assert_eq!(final_xp(&results(-1, 900)), None); // a draw has no winners to tell it by
     }
 
+    /// Over the replays of this machine's game (RADAR_REPLAYS, or the usual folder): prints everyone's spotting damage
+    /// of the newest ones, to hold against the game's own results screen.
+    #[test]
+    #[ignore = "reads the game's replay folder"]
+    fn spotting_damage_of_real_replays() {
+        let dir = std::env::var("RADAR_REPLAYS").unwrap_or_else(|_| r"D:\World_of_Warships\replays".into());
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wowsreplay")).collect();
+        files.sort();
+        let (mut with, mut all) = (0, 0);
+        for file in files.iter().rev().take(30) {
+            let Some(results) = read(file).ok().and_then(|(_, stream)| results(&stream)) else { continue };
+            let seen: Vec<_> = results["playersPublicInfo"].as_object().unwrap().values().filter_map(|r| Some((r[0].as_i64()?, r.get(DAMAGE_COLUMN.1)?.as_i64()?))).collect();
+            all += 1;
+            let Some(spot) = final_spot(&results, &seen) else {
+                assert_eq!(xp_column(&results), None);
+                continue;
+            };
+            with += 1;
+            let me = results["accountDBID"].as_i64().and_then(|a| spot.get(&a));
+            let mut top: Vec<_> = spot.values().collect();
+            top.sort();
+            println!("{} | {} 人 | 本人 {me:?} | 最高 {:?} | 中位 {:?}", file.file_name().unwrap().to_string_lossy(), spot.len(), top.last(), top.get(top.len() / 2));
+            assert!(spot.values().all(|v| (0..2_000_000).contains(v)));
+        }
+        assert!(with * 2 > all, "{with} of {all}");
+    }
+
     #[test]
     fn packets_only_when_complete() {
         let mut buf = Vec::new();
@@ -232,5 +359,39 @@ mod tests {
         let mut f = Follower::new(Decoder::new(serde_json::from_str(defs).unwrap()));
         assert_eq!([f.feed(&buf[..5]), f.feed(&buf[5..20]), f.feed(&buf[20..])], [0, 1, 1]);
         assert!(f.buf.is_empty() && f.clock == 1.5);
+    }
+
+    #[test]
+    fn owner_account_from_replay_header() {
+        let make = |blocks: &[&[u8]]| {
+            let mut out = MAGIC.to_vec();
+            out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+            for b in blocks {
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            out
+        };
+        let arena = br#"{"playerName":"gabale","vehicles":[]}"#;
+        let asia = make(&[arena, b"{}", b"2031646775.2257840335098075"]);
+        let eu = make(&[br#"{"playerName":"gabaleuro"}"#, b"{}", b"676290577.2672910269405981"]);
+        let one_block = make(&[arena]);
+        let bad_last = make(&[arena, b"not_an_id"]);
+        assert_eq!(header_account(&asia), Some(2_031_646_775));
+        assert_eq!(header_account(&eu), Some(676_290_577));
+        assert_eq!(header_account(&one_block), None);
+        assert_eq!(header_account(&bad_last), None);
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-header-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_asia = dir.join("asia.wowsreplay");
+        let p_one = dir.join("one.wowsreplay");
+        std::fs::write(&p_asia, &asia).unwrap();
+        std::fs::write(&p_one, &one_block).unwrap();
+        assert_eq!(header_info(&p_asia), Some((Some(2_031_646_775), Some("gabale".into()))));
+        assert_eq!(owner_account(&p_asia), Some(2_031_646_775));
+        assert_eq!(header_info(&p_one), Some((None, Some("gabale".into()))));
+        assert_eq!(owner_account(&p_one), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

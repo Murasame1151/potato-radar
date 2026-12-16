@@ -4,6 +4,7 @@
 mod full;
 mod parse;
 mod progressive;
+pub mod ranked;
 mod requests;
 
 pub use full::{fetch_clan_infos, fetch_full_inputs, FullFetch, FULL_TRIES};
@@ -47,6 +48,11 @@ pub struct Recent {
     pub win_rate: f64,
     pub avg_damage: f64,
     pub pr: Option<f64>,
+}
+
+/// One account's Yuyuko seven-day stats, asked for when the user opens his row (`cache::seven_days`).
+pub async fn seven_days(region: crate::game::Region, id: &str) -> Result<Option<Recent>> {
+    requests::yuyuko_recent(&Http::new(ApiConfig::default())?, region, id).await
 }
 
 pub use radar_model_sys::{ClanInfo, DeepStats, PlayerClan};
@@ -190,6 +196,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Account ids from the replay's roster (`live::accounts`): who is in it is looked up by id, without the name search.
+    pub fn know(&mut self, ids: &HashMap<String, i64>) {
+        for p in &mut self.players {
+            if let Some(id) = ids.get(&p.name) {
+                p.account_id = Some(id.to_string());
+            }
+        }
+    }
+
     /// Sets every player's `pending` from the need flags.
     pub fn marked(mut self) -> Self {
         for ((p, stats), extras) in self.players.iter_mut().zip(&self.need_stats).zip(&self.need_extras) {

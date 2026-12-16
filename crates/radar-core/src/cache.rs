@@ -1,7 +1,7 @@
 //! Players already seen, kept for 7 days under region + lower-case name and persisted as JSON between runs.
 //! The cache is a way to fill rows at once, not a source of truth: `radar-cli serve` shows what it has, however
 //! old, and fetches those players again during the battle (`Plan::refresh`, `PlayerCache::refreshed`).
-use crate::fetch::{fetch_progressive, ClanInfo, Clients, Options, Plan, RawPlayer, Status};
+use crate::fetch::{fetch_progressive, ClanInfo, Clients, Options, Plan, RawPlayer, Recent, Status};
 use crate::game::Region;
 use crate::plan_a::Mode;
 use anyhow::Result;
@@ -186,6 +186,42 @@ impl ClanCache {
     }
 }
 
+/// Yuyuko's seven-day stats change once a day: asked for when the user opens a player, kept a day (`recent7.json`)
+/// (user, 2026-12-16: "七天战绩几小时内查过的对局中就别重查了，每天才更新一次吧"；"点开才查").
+pub const SEVEN_DAYS_SECS: u64 = 24 * 3600;
+
+#[derive(Serialize, Deserialize)]
+struct SevenEntry {
+    at: u64,
+    /// None: Yuyuko answered, with no random battles in the last seven days.
+    recent: Option<Recent>,
+}
+
+/// One read-modify-write of `recent7.json` at a time: rows opened together ask from threads of their own.
+static SEVEN_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A player's seven-day stats from `path` when asked for less than a day ago, otherwise from `ask`, whose answer is
+/// kept there; a failed `ask` keeps nothing, so the next opening asks again.
+pub fn seven_days(path: &Path, region: Region, id: &str, ask: impl FnOnce() -> Result<Option<Recent>>) -> Result<Option<Recent>> {
+    let key = format!("{}:{id}", region.code());
+    let held = || SEVEN_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let read_all = || read::<HashMap<String, SevenEntry>>(Some(&path.to_path_buf()));
+    {
+        let _held = held();
+        if let Some(e) = read_all().remove(&key).filter(|e| now().saturating_sub(e.at) < SEVEN_DAYS_SECS) {
+            return Ok(e.recent);
+        }
+    }
+    let recent = ask()?; // the lock is not held over the request: Yuyuko takes up to a minute at times
+    let _held = held();
+    let mut all = read_all();
+    let at = now();
+    all.retain(|_, e| at.saturating_sub(e.at) < SEVEN_DAYS_SECS);
+    all.insert(key, SevenEntry { at, recent: recent.clone() });
+    replace(path, serde_json::to_vec(&all)?)?;
+    Ok(recent)
+}
+
 /// The whole roster at once (the one-shot CLI): only asks the network for what was not stored in the
 /// last 6 hours, or for everything when `force`. One entry per input name, in the same order.
 pub async fn fetch_cached(clients: &Clients, region: Region, names: &[String], opts: Options, cache: &mut PlayerCache, force: bool) -> Vec<RawPlayer> {
@@ -289,6 +325,35 @@ mod tests {
         players[1].karma = None;
         c.store(Region::Asia, &plan, &players, karma, true);
         assert_eq!(c.plan(Region::Asia, &names, karma, KEEP_SECS).need_extras, [false, true, false]);
+    }
+
+    #[test]
+    fn seven_day_stats_are_asked_for_once_a_day() {
+        let dir = std::env::temp_dir().join(format!("radar-seven-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recent7.json");
+        let _ = std::fs::remove_file(&path);
+        let recent = |battles| Some(Recent { days: 1, battles, win_rate: 50.0, avg_damage: 1.0, pr: None });
+        let asked = std::cell::Cell::new(0);
+        let ask = |answer: Result<Option<Recent>>| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        // a failure keeps nothing; an answer, "no battles" too, is kept and given without asking
+        assert!(seven_days(&path, Region::Asia, "1", || ask(Err(anyhow::anyhow!("超时")))).is_err());
+        assert_eq!(seven_days(&path, Region::Asia, "1", || ask(Ok(recent(5)))).unwrap().unwrap().battles, 5);
+        assert_eq!(seven_days(&path, Region::Asia, "1", || ask(Ok(recent(9)))).unwrap().unwrap().battles, 5);
+        assert!(seven_days(&path, Region::Asia, "2", || ask(Ok(None))).unwrap().is_none());
+        assert!(seven_days(&path, Region::Asia, "2", || ask(Ok(recent(3)))).unwrap().is_none());
+        assert_eq!(asked.get(), 3);
+        // the same id on another server is somebody else; a day-old answer is asked for again
+        assert_eq!(seven_days(&path, Region::Eu, "1", || ask(Ok(recent(7)))).unwrap().unwrap().battles, 7);
+        let mut all: HashMap<String, SevenEntry> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        all.get_mut("asia:1").unwrap().at -= SEVEN_DAYS_SECS;
+        std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+        assert_eq!(seven_days(&path, Region::Asia, "1", || ask(Ok(recent(8)))).unwrap().unwrap().battles, 8);
+        assert_eq!(asked.get(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

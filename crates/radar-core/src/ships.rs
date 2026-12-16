@@ -41,9 +41,14 @@ pub struct Catalog {
     strength: std::sync::Arc<crate::shiptool::Strength>,
 }
 
-/// An encyclopedia/ships request; the Russian server has none, the European one answers for it.
+/// An encyclopedia/ships request; Lesta's and the China server have none of their own here: the European and the
+/// Asian one answer for them (ships only they have stay unknown).
 fn encyclopedia(http: &Http, region: Region, params: &[(&str, &str)]) -> Result<String> {
-    let region = if region == Region::Ru { Region::Eu } else { region };
+    let region = match region {
+        Region::Ru => Region::Eu,
+        Region::Cn => Region::Asia,
+        other => other,
+    };
     let params: Vec<(&str, &str)> = [("fields", "ship_id,name,nation,tier,type"), ("language", "en")].into_iter().chain(params.iter().copied()).collect();
     http.wg_url(region, "encyclopedia/ships", &params)
 }

@@ -90,6 +90,10 @@ impl Backup {
         let names = zip.names();
         let known = |n: &str| [RECENT, RESULTS, SEEN, UI].contains(&n) || account(n).is_some() || is_log(n);
         if !names.iter().any(|n| known(n)) {
+            // a zip of the game's replays, taken for a backup (seen 2026-12-16)
+            if names.iter().any(|n| n.ends_with(".wowsreplay")) {
+                bail!("这是录像压缩包，不是备份；解压到游戏的 replays 目录，再点「导入录像」");
+            }
             bail!("不是海猴通鉴的备份");
         }
         let mut read = |name: &str| zip.read(name).with_context(|| format!("备份里的 {name} 坏了"));

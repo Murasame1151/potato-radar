@@ -41,16 +41,19 @@ pub fn wg_base(region: Region) -> Option<&'static str> {
         Region::Asia => Some("https://api.worldofwarships.asia/wows/"),
         Region::Na => Some("https://api.worldofwarships.com/wows/"),
         Region::Eu => Some("https://api.worldofwarships.eu/wows/"),
-        Region::Ru => None,
+        // api.wowsgame.cn answers, but only to an application id of its own portal
+        Region::Ru | Region::Cn => None,
     }
 }
 
+/// ids in the replay's roster.
 pub fn vortex_base(region: Region) -> &'static str {
     match region {
         Region::Asia => "https://vortex.worldofwarships.asia/api/accounts/",
         Region::Na => "https://vortex.worldofwarships.com/api/accounts/",
         Region::Eu => "https://vortex.worldofwarships.eu/api/accounts/",
         Region::Ru => "https://vortex.korabli.su/api/accounts/",
+        Region::Cn => "https://vortex.wowsgame.cn/api/accounts/",
     }
 }
 
@@ -59,7 +62,7 @@ pub fn clans_base(region: Region) -> Option<&'static str> {
         Region::Asia => Some("https://clans.worldofwarships.asia/api/clanbase/"),
         Region::Na => Some("https://clans.worldofwarships.com/api/clanbase/"),
         Region::Eu => Some("https://clans.worldofwarships.eu/api/clanbase/"),
-        Region::Ru => None,
+        Region::Ru | Region::Cn => None,
     }
 }
 

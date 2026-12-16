@@ -67,7 +67,7 @@ pub(crate) fn http(listener: TcpListener, state: &Mutex<Served>, history: impl F
                     import();
                     "202 Accepted"
                 }
-                ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view", false) => "403 Forbidden",
+                ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7", false) => "403 Forbidden",
                 _ => "404 Not Found",
             };
             let _ = conn.write_all(format!("HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
@@ -75,7 +75,7 @@ pub(crate) fn http(listener: TcpListener, state: &Mutex<Served>, history: impl F
         }
         let head = "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n";
         let mut etag = String::new();
-        let body = if path.starts_with("/history") || path == "/recent" {
+        let body = if path.starts_with("/history") || path == "/recent" || path.starts_with("/recent?") {
             history(path)
         } else {
             let s = state.lock().unwrap();

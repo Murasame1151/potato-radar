@@ -16,9 +16,13 @@ pub struct Lists<'a> {
     pub recent: Option<&'a Got>,
     /// The recording player's name, for the day list: /recent does not carry it.
     pub me: Option<&'a str>,
+    /// Active account for the top-bar account switch, set only when more than one account exists.
+    pub account: Option<&'a recent::Account>,
     /// The game installs found, for 设置, and which one the server follows.
     pub games: &'a [GameRow],
     pub game: Option<usize>,
+    /// Why the folder picked by hand was not taken; empty when there is nothing to say.
+    pub game_pick: &'a str,
     /// What 导出数据 and 导入数据 say on their right: that one is running, or how the last one went; empty before any.
     pub backup: [&'a str; 2],
     /// The newer release found, for 设置 and the window about it.
@@ -118,9 +122,12 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, week: &Card, v: &View, top: f3
         let card = key.map_or(week, |k| &a.summary.days[k]);
         let r = recent::day_row(key.map(String::as_str), card, &today, narrow);
         let c = y + 20.0 + pen.hair / 2.0;
-        mid_ell(pen, &r.name, col[0].0, c, col[0].1 - col[0].0, (size, 600, INK));
+        // the count is right-aligned and may be wider than its column ("26 games"): the name gives way
+        let count_x = col[1].1 - pen.width(&r.count, (15.0, 500, MUTE)) - 8.0;
+        mid_ell(pen, &r.name, col[0].0, c, (col[0].1 - col[0].0).min(count_x - col[0].0), (size, 600, INK));
         mid(pen, &r.count, col[1].1, c, Align::Right, (15.0, 500, MUTE));
-        let t = tag(pen, col[2].0 + if narrow { 8.0 } else { 12.0 }, c, &r.tag, r.tone, if narrow { 5.0 } else { 8.0 }, false);
+        let tx = col[2].0 + if narrow { 8.0 } else { 12.0 };
+        let t = tag(pen, tx, c, &r.tag, r.tone, if narrow { 5.0 } else { 8.0 }, false, col[2].1 - tx);
         let ink = (size, 600, if on { MUTE } else { INK });
         mid(pen, &r.win, col[3].1, c, Align::Right, ink);
         mid(pen, &r.damage, col[4].1, c, Align::Right, ink);
@@ -238,11 +245,16 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, v: &View, top: f32) -> f32 {
     let oy = legend(pen, ox, wd, top + 10.0, &items);
     let quiet = (15.0, 500, MUTE);
     // the row names' column, a tile's height, the gap between tiles
-    let (l, th, gap) = (36.0, 26.0, 2.0);
+    // the row names' column is as wide as its longer name ("マッチ" is wider than "分房")
+    let l = recent::HAND_ROWS.iter().map(|t| pen.width(t, quiet) + 6.0).fold(36.0, f32::max);
+    let (th, gap) = (26.0, 2.0);
     let (per, slot) = recent::tile_lines(card.rows.len(), f64::from(wd - l));
     // a narrow slot takes smaller figures; the two-character word under a column leaves 3 between it and its neighbour's
     let (slot, size, small) = (slot as f32, if slot >= 32.0 { 15.0 } else { 13.0 }, ((slot as f32 - 3.0) / 2.0).floor().clamp(11.0, 13.0));
-    let word_h = if card.rows.iter().any(|r| recent::upset(r).is_some()) { 16.0 } else { 0.0 };
+    // a word wider than its column ("Clutch") goes on a second line under every other column, so neighbours do not meet
+    let words: Vec<&str> = card.rows.iter().filter_map(recent::upset).collect();
+    let staggered = words.iter().any(|w| pen.width(w, (small, 600, INK)) > slot - 3.0);
+    let word_h = if words.is_empty() { 0.0 } else if staggered { 30.0 } else { 16.0 };
     let (plain, n) = (recent::Tone::Neutral.colors(), card.rows.len() as f32);
     let lines = card.rows.len().div_ceil(per);
     let mut y = oy + 4.0;
@@ -261,7 +273,8 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, v: &View, top: f32) -> f32 {
             pen.fill(x, low, w, th, 3.0, result);
             mid(pen, recent::result(row), x + w / 2.0, low + th / 2.0, Align::Center, (size, 600, WHITE));
             if let Some(word) = recent::upset(row) {
-                mid(pen, word, x + w / 2.0, low + th + word_h / 2.0 + 1.0, Align::Center, (small, 600, result));
+                let down = if staggered && i % 2 == 1 { 14.0 } else { 0.0 };
+                mid(pen, word, x + w / 2.0, low + th + 9.0 + down, Align::Center, (small, 600, result));
             }
             let column = Rect::new(x, y, w, 2.0 * th + gap);
             if v.stats.pick == Some(id) {
@@ -646,6 +659,14 @@ fn figures(pen: &mut Pen, g: &Group, spans: &[(f32, f32)], n: usize, size: f32, 
         } else {
             text
         };
+        if j == 1 {
+            // still too wide without it ("Super Unicum" in the narrowest table): smaller, down to 11
+            let room = spans[2].1 - spans[2].0;
+            let ink = ((ink.0 * room / pen.width(text, ink)).clamp(11.0, ink.0), ink.1, ink.2);
+            let lh = ink.0 * 1.5;
+            pen.ell(text, x, c - lh / 2.0 + base(lh, ink.0), room, Align::Center, ink);
+            continue;
+        }
         mid(pen, text, x, c, align, ink);
     }
 }

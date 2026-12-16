@@ -11,7 +11,6 @@ pub const YUYUKO_URL: &str = "https://v3-api.wows.shinoaki.com/public/wows/accou
 
 /// account/list of the public API: the account ids of a comma-separated list of names.
 pub(super) async fn account_list(http: &Http, region: Region, names: &str) -> Result<Value> {
-    anyhow::ensure!(region != Region::Ru, "俄服暂不支持");
     http.wg_json(&http.wg_url(region, "account/list", &[("type", "exact"), ("search", names)])?).await
 }
 
@@ -28,7 +27,6 @@ pub(super) async fn accounts(http: &Http, region: Region, ids: &str, full: bool)
 
 /// WG `clans/accountinfo` for a comma-separated list of account ids.
 pub(super) async fn wg_account_clans(http: &Http, region: Region, ids: &str) -> Result<Value> {
-    anyhow::ensure!(region != Region::Ru, "俄服暂不支持");
     http.wg_json(&http.wg_url(region, "clans/accountinfo", &[("account_id", ids)])?).await
 }
 

@@ -22,7 +22,19 @@ fn day_of(date: &str) -> (String, String) {
 /// What /recent and /history know, by day, newest first. A logged battle /recent has no line for gets one from its
 /// log, without verdict, damage and rank; a battle /recent has and the app did not log stays grey.
 pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
-    let logged: HashMap<&str, &Past> = d.history.unwrap_or(&[]).iter().map(|p| (p.id.as_str(), p)).collect();
+    let acc_filter = d.recent.and_then(|g| {
+        let a = &g.answer;
+        let id = a.account.or_else(|| a.accounts.first().map(|x| x.id))?;
+        let is_default = a.accounts.first().is_none_or(|x| x.id == id);
+        Some((id, is_default))
+    });
+    let logged: HashMap<&str, &Past> = d
+        .history
+        .unwrap_or(&[])
+        .iter()
+        .filter(|p| acc_filter.is_none_or(|(id, is_default)| p.account == Some(id) || (p.account.is_none() && is_default)))
+        .map(|p| (p.id.as_str(), p))
+        .collect();
     let waiting: std::collections::HashSet<&str> = d.recent.and_then(|g| g.answer.import.as_ref()).map(|i| i.waiting.iter().map(String::as_str).collect()).unwrap_or_default();
     let mut all: Vec<Entry> = d.recent.map_or(Vec::new(), |g| {
         g.answer
@@ -35,7 +47,7 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
             .collect()
     });
     let known: std::collections::HashSet<String> = all.iter().map(|e| e.brief.id.clone()).collect();
-    for p in d.history.unwrap_or(&[]).iter().filter(|p| !known.contains(&p.id)) {
+    for p in logged.values().copied().filter(|p| !known.contains(&p.id)) {
         let (day, t) = day_of(&p.battle.date_time);
         let brief = Brief {
             id: p.id.clone(),
@@ -162,7 +174,7 @@ fn day_head(pen: &mut Pen, a: &Answer, day: &str, row: Rect, v: &View) {
     if let Some(card) = card {
         let x = row.x + 12.0 + pen.width(&name, ink) + 4.0;
         let label = recent::day_tag(&card.verdict, day == today(a), narrow);
-        let t = tag(pen, x, c, label, recent::day_tone(&card.verdict), if narrow { 5.0 } else { 8.0 }, false);
+        let t = tag(pen, x, c, label, recent::day_tone(&card.verdict), if narrow { 5.0 } else { 8.0 }, false, f32::INFINITY);
         pen.say(t, "day_tag", Words::Text(recent::day_tip(&card.verdict)), false, 0.0);
         // beside the day, clear of the figures' columns
         let at = t.right() + 10.0;
@@ -195,7 +207,7 @@ pub(super) fn verdict(pen: &mut Pen, b: &Brief, d: &Lists, v: &View, y: f32) -> 
     let lines = wrap(&crate::lang::t(&reason), room, &|t| pen.wide(t, say)).len().max(1) as f32;
     let h = 24.0 + 24.0 * lines;
     pen.fill(left, top, right - left, h, 8.0, WHITE);
-    let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false);
+    let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false, tw);
     pen.say(t, "reason", Words::Text(reason.clone()), true, NAV - 17.0);
     flow(pen, &[(reason, false)], tx, top + 12.0 + base(24.0, 15.0), room, 24.0, say, say);
 

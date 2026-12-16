@@ -18,6 +18,11 @@ const BT: [u32; 7] = [0xcf3030, 0xc25400, 0x8f6b00, 0x24804a, 0x2368b8, 0x7c42c4
 const PULL: [f64; 7] = [-8.0, -4.0, -1.5, 1.5, 4.0, 8.0, 12.0];
 const PULL_COLORS: [u32; 8] = [0xcd3333, 0xc25400, 0xb08a00, 0x9aa1a8, 0x2f8000, 0x177a93, 0x793db6, 0x582b80];
 
+/// Text colour on a pull block: dark ink on the light middle bands (yellow, grey), white on the rest.
+fn pull_ink(band: usize) -> Color {
+    if matches!(band, 2 | 3) { INK } else { WHITE }
+}
+
 const ROW: f32 = 46.0;
 /// A player who is not key in the 简约 roster: one line.
 const SHORT: f32 = 26.0;
@@ -82,10 +87,11 @@ pub(super) fn roster(pen: &mut Pen, m: &Model, b: &Battle, v: &View, top: f32) -
     let half = (right - left - 20.0) / 2.0;
     let roomy = half >= ROOMY;
     let live = !m.did.is_empty();
+    let ranked = b.mode == "ranked";
     let card = pen.card(top);
     let mut y = top + 10.0;
     for (enemy, team) in [(false, &b.allies), (true, &b.enemies)] {
-        head(pen, team, enemy, if enemy { left + half + 20.0 } else { left }, half, y, roomy, live);
+        head(pen, team, Column { x: if enemy { left + half + 20.0 } else { left }, w: half, enemy, roomy, live, ranked }, y);
     }
     y += if roomy { 28.0 + 32.0 } else { 28.0 };
     for x in [left, left + half + 20.0] {
@@ -95,7 +101,7 @@ pub(super) fn roster(pen: &mut Pen, m: &Model, b: &Battle, v: &View, top: f32) -
     let mut bottom = y;
     for (enemy, team) in [(false, &b.allies), (true, &b.enemies)] {
         let x = if enemy { left + half + 20.0 } else { left };
-        let c = Column { x, w: half, enemy, roomy, live };
+        let c = Column { x, w: half, enemy, roomy, live, ranked };
         bottom = bottom.max(column(pen, m, v, &team.players, &divisions(m, &team.players, enemy), c, y));
     }
     // the centre line between the teams, under the heads
@@ -113,6 +119,8 @@ struct Column {
     enemy: bool,
     roomy: bool,
     live: bool,
+    /// A ranked battle: the six figures are this ship's ranked-and-solo blend over the best league's (`fetch::ranked`).
+    ranked: bool,
 }
 impl Column {
     /// The centre figure's width.
@@ -138,9 +146,8 @@ impl Column {
 }
 
 /// The team's name and averages, and the column heads over the six figures.
-#[allow(clippy::too_many_arguments)]
-fn head(pen: &mut Pen, team: &Team, enemy: bool, x: f32, w: f32, y: f32, roomy: bool, live: bool) {
-    let c = Column { x, w, enemy, roomy, live };
+fn head(pen: &mut Pen, team: &Team, c: Column, y: f32) {
+    let Column { x, w, enemy, roomy, live, .. } = c;
     let line = y + base(28.0, 16.0);
     let (name, color) = if enemy { ("敌方", THEM) } else { ("我方", US) };
     let named = pen.width(name, (16.0, 600, color));
@@ -174,13 +181,18 @@ fn head(pen: &mut Pen, team: &Team, enemy: bool, x: f32, w: f32, y: f32, roomy: 
     let g = c.grid();
     let lab = if enemy { g + GRID.iter().sum::<f32>() + 2.0 * GAP + 6.0 } else { g - 6.0 };
     let lab_align = if enemy { Align::Left } else { Align::Right };
-    pen.text("单船", lab, one, lab_align, (12.0, 600, INK));
-    pen.text("账号", lab, two, lab_align, small(LABEL));
+    let (upper, lower) = if c.ranked { ("本船", "联赛") } else { ("单船", "账号") };
+    pen.text(upper, lab, one, lab_align, (12.0, 600, INK));
+    pen.text(lower, lab, two, lab_align, small(LABEL));
+    if c.ranked {
+        let w = pen.width("本船", (12.0, 600, INK)).max(pen.width("联赛", small(LABEL)));
+        pen.tip(Rect::new(if enemy { lab } else { lab - w }, top, w, 30.0), "ranked_head");
+    }
     let right = |i: usize| g + GRID[..=i].iter().sum::<f32>() + i as f32 * GAP - 5.0;
     pen.text("场次", right(0), mid, Align::Right, small(MUTE));
     pen.text("胜率", right(1), mid, Align::Right, small(MUTE));
     pen.text("场均", right(2), one, Align::Right, small(MUTE));
-    pen.text("经验", right(2), two, Align::Right, small(MUTE));
+    pen.text(if c.ranked { "裸经验" } else { "经验" }, right(2), two, Align::Right, small(MUTE));
     let centre = if enemy { x + 6.0 + c.middle() / 2.0 } else { x + w - 6.0 - c.middle() / 2.0 };
     pen.text(if live { "本局" } else { "评分" }, centre, mid, Align::Center, small(MUTE));
 }
@@ -302,6 +314,18 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
     pen.text(text, middle, line, Align::Center, (15.0, 600, if faint { color } else { WHITE }));
 }
 
+/// The league's metal: gold, silver, bronze.
+fn league_color(league: u8) -> Color {
+    Color::hex(
+        match league {
+            1 => 0xb8860b,
+            2 => 0x7d8a96,
+            _ => 0xa0623a,
+        },
+        1.0,
+    )
+}
+
 fn roman(tier: u8) -> &'static str {
     ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "★"].get(usize::from(tier)).copied().unwrap_or("")
 }
@@ -363,11 +387,11 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, p: &Player, i: usize, c: Column, cor
     // the tier slot, in the colour of his pull
     let tier = roman(p.ship.tier);
     let slot = Rect::new(if c.enemy { c.place(6.0 + TIER_W) } else { c.place(6.0) }, y + 1.0, TIER_W, 18.0);
-    match pull(m, p) {
-        Some(pl) => {
-            let l = level(Some(pl), &PULL).unwrap_or(3);
+    let pull_band = pull(m, p).map(|pl| level(Some(pl), &PULL).unwrap_or(3));
+    match pull_band {
+        Some(l) => {
             pen.fill(slot.x, slot.y, slot.w, slot.h, 3.0, Color::hex(PULL_COLORS[l], if dead { 0.4 } else { 1.0 }));
-            pen.text(tier, slot.x + slot.w / 2.0, slot.y + base(18.0, 11.0), Align::Center, (11.0, 700, WHITE));
+            pen.text(tier, slot.x + slot.w / 2.0, slot.y + base(18.0, 11.0), Align::Center, (11.0, 700, pull_ink(l)));
             pen.tip(slot, "pull");
         }
         None => pen.text(tier, c.place(6.0), one, c.outer(), (12.0, 600, or_dead(TIER))),
@@ -412,11 +436,28 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, p: &Player, i: usize, c: Column, cor
     for m in marks {
         at = put(pen, at, y + 2.5, m);
     }
+    let name_cell = |pen: &mut Pen, start: f32, avail: f32, line: f32, by: f32, bh: f32| match pull_band {
+        Some(l) => {
+            let ink = (13.0, 400, pull_ink(l));
+            let cut = ellipsis(pen.measure, &p.name, (avail - 8.0).max(0.0), Style::face(()), ink.0, ink.1);
+            let tw = pen.wide(&cut, ink);
+            if tw <= 0.0 {
+                return 0.0;
+            }
+            let bw = tw + 8.0;
+            let r = Rect::new(if c.enemy { c.place(start + bw) } else { c.place(start) }, by, bw, bh);
+            pen.fill(r.x, r.y, r.w, r.h, 3.0, Color::hex(PULL_COLORS[l], if dead { 0.4 } else { 1.0 }));
+            pen.put(&cut, r.x + r.w / 2.0, by + base(bh, 13.0), Align::Center, ink);
+            pen.tip(r, "pull");
+            bw
+        }
+        None => pen.cut(&p.name, c.place(start), line, avail, c.outer(), (13.0, 400, or_dead(MUTE))),
+    };
     if short {
         let shipped = pen.width(&ship, ink) + 8.0;
-        pen.ell(&p.name, c.place(from + shipped), one, names - shipped, c.outer(), (13.0, 400, or_dead(MUTE)));
+        name_cell(pen, from + shipped, names - shipped, one, y + 2.0, 16.0);
     } else {
-        let named = pen.ell(&p.name, c.place(from), two, names - moved, c.outer(), (13.0, 400, or_dead(MUTE)));
+        let named = name_cell(pen, from, names - moved, two, y + 19.5, 18.0);
         let mut at = from + named + 5.0;
         for m in later {
             at = put(pen, at, y + 21.0, m);
@@ -430,7 +471,45 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, p: &Player, i: usize, c: Column, cor
         let plain = |size: f32, color| (size, 500, or_dead(color));
         let colored = |size: f32, l: Option<usize>| (size, 600, or_dead(lt(l)));
         let dash = |pen: &mut Pen, k: usize, line: f32, size: f32| pen.text("–", right(k), line, Align::Right, plain(size, SOFT));
+        // a ranked battle: the win rate and base experience put on the random scale (`fetch::ranked`), so the eight bands hold;
+        // the damage stays raw (no curve for it)
+        let ranked = p.ranked.as_ref().filter(|_| c.ranked);
         match (&p.overall, p.ship_stats.as_ref()) {
+            (_, _) if ranked.is_some() => {
+                let r = ranked.unwrap();
+                let eq = r.eq.unwrap_or_default();
+                let few = (14.0, 700, or_dead(Color::hex(LT[0], 1.0)));
+                match r.ship {
+                    Some(s) => {
+                        pen.text(&int(Some(s.rank_battles)), right(0), one, Align::Right, if s.rank_battles < 20.0 { few } else { plain(14.0, INK) });
+                        let wr = eq.ship_win_rate.or(Some(s.win_rate));
+                        pen.text(&pct(wr, 1), right(1), one, Align::Right, colored(14.0, level(wr, &WIN)));
+                        pen.text(&wan(Some(s.damage)), right(2), one, Align::Right, plain(14.0, INK));
+                    }
+                    None => (0..3).for_each(|k| dash(pen, k, one, 14.0)),
+                }
+                match r.league {
+                    Some(l) => {
+                        let grey = l.battles < 20.0;
+                        let ink = if grey { plain(13.0, SOFT) } else { (13.0, 700, or_dead(league_color(l.league))) };
+                        pen.text(&int(Some(l.battles)), right(0), two, Align::Right, ink);
+                        pen.text(&pct(Some(l.wins * 100.0 / l.battles.max(1.0)), 1), right(1), two, Align::Right, if grey { plain(13.0, SOFT) } else { plain(13.0, LABEL) });
+                    }
+                    None => {
+                        dash(pen, 0, two, 13.0);
+                        dash(pen, 1, two, 13.0);
+                    }
+                }
+                pen.text(&int(eq.xp.or(r.rank.avg(r.rank.xp))), right(2), two, Align::Right, plain(13.0, LABEL));
+                pen.tip(Rect::new(right(0) - GRID[0], y, GRID.iter().sum::<f32>() + 2.0 * GAP, 40.0), "ranked_row");
+            }
+            // the heads say 本船 / 联赛: random numbers under them would read as ranked ones
+            (Some(_), _) if c.ranked => {
+                for k in 0..3 {
+                    dash(pen, k, one, 14.0);
+                    dash(pen, k, two, 13.0);
+                }
+            }
             (Some(o), s) => {
                 let battles = s.map_or(0.0, |s| s.battles);
                 let few = (14.0, 700, or_dead(Color::hex(LT[0], 1.0)));
@@ -556,6 +635,9 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
         if d.due_xp.is_some() {
             add("应得经验", int(d.due_xp));
         }
+        if d.spot.is_some() {
+            add("点亮伤害", wan(d.spot));
+        }
         if let Some(r) = d.ratio {
             add("表现", pct(Some(r * 100.0), 0));
         }
@@ -569,6 +651,34 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
                 None => add("同水平伤害", wan(Some(damage))),
             }
         }
+    }
+    // ranked battles: the blend, the best league, the account's ranked and solo numbers (base experience, not with premium)
+    if let Some(r) = &p.ranked {
+        let eq = r.eq.unwrap_or_default();
+        if let Some(s) = r.ship {
+            add("本船排位", int(Some(s.rank_battles)));
+            add("加权胜率", pct(eq.ship_win_rate.or(Some(s.win_rate)), 1));
+            add("加权场均", wan(Some(s.damage)));
+        }
+        // the account on the random scale, mixed with the random numbers: what the models read in a ranked battle
+        if r.eq.is_some() {
+            add("折算胜率", pct(eq.win_rate, 1));
+            add("折算PR", int(eq.pr));
+            add("折算裸经验", int(eq.xp));
+        }
+        if let Some(l) = r.league {
+            add("最高联赛", league_name(l.league).into());
+            add("联赛场次", int(Some(l.battles)));
+            add("联赛胜率", pct(Some(l.wins * 100.0 / l.battles.max(1.0)), 1));
+        }
+        add("排位场次", int(Some(r.rank.battles)));
+        add("排位胜率", pct(r.rank.win_rate(), 1));
+        add("排位场均", wan(r.rank.avg(r.rank.damage)));
+        add("排位裸经验", int(r.rank.avg(r.rank.xp)));
+        add("单野场次", int(Some(r.solo.battles)));
+        add("单野胜率", pct(r.solo.win_rate(), 1));
+        add("单野场均", wan(r.solo.avg(r.solo.damage)));
+        add("单野裸经验", int(r.solo.avg(r.solo.xp)));
     }
     if let Some(o) = &p.overall {
         let s = p.ship_stats.as_ref();
@@ -591,7 +701,9 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
                 cells.push(("近7天胜率", Some(pct(Some(r.win_rate), 1))));
                 cells.push(("近7天场均", Some(wan(Some(r.avg_damage)))));
             }
-            None => cells.push(("近7天", late("无数据"))),
+            // a past battle's log has what was asked for then
+            None if m.past.is_some() => {}
+            None =>cells.push(("近7天", (!p.waits("seven")).then(|| "无数据".to_string()))),
         }
     }
     cells
@@ -611,6 +723,9 @@ fn tone(m: &Model, p: &Player, name: &str) -> Color {
         "单排胜率" => lt(level(o.and_then(|o| o.solo_win_rate), &WIN)),
         "PR" => lt(level(o.and_then(|o| o.pr), &PR)),
         "近7天胜率" => lt(level(p.recent.as_ref().map(|r| r.win_rate), &WIN)),
+        "加权胜率" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.ship_win_rate), &WIN)),
+        "折算胜率" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.win_rate), &WIN)),
+        "折算PR" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.pr), &PR)),
         _ => INK,
     }
 }
@@ -634,12 +749,13 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, left: f32, width: 
         "unavailable" => Some("读取失败".into()),
         _ => None,
     });
-    let height = 20.0 + 24.0 + if why.is_some() { 30.0 } else { 0.0 } + cells.len().div_ceil(per) as f32 * 51.0;
+    let seasons: Vec<String> = p.ranked.iter().flat_map(|r| &r.seasons).map(season_line).collect();
+    let height = 20.0 + 24.0 + if why.is_some() { 30.0 } else { 0.0 } + cells.len().div_ceil(per) as f32 * 51.0 + if seasons.is_empty() { 0.0 } else { 8.0 + 24.0 * (seasons.len() + 1) as f32 };
     pen.fill(left, top, width, height, 5.0, HOVER);
     let (x, mut y) = (left + 12.0, top + 10.0);
     let marks: Vec<_> = tags(p, false).into_iter().map(|(text, color, tip)| (text, (15.0, 600, color), tip)).collect();
     let room = marks.iter().map(|&(text, ink, _)| 8.0 + pen.width(text, ink)).sum::<f32>();
-    let mut at = x + pen.ell(&p.name, x, y + base(24.0, 16.0), width - 24.0 - room, Align::Left, (16.0, 600, INK));
+    let mut at = x + pen.cut(&p.name, x, y + base(24.0, 16.0), width - 24.0 - room, Align::Left, (16.0, 600, INK));
     for (text, ink, tip) in marks {
         at += 8.0;
         let w = pen.width(text, ink);
@@ -663,6 +779,8 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, left: f32, width: 
             "剩余血量" | "本局伤害" | "本局经验" | "沉没时间" | "同水平沉于" | "同水平伤害" | "同期沉没经验" => "detail_battle",
             "按他平时" | "按同船平均" | "应得经验" | "表现" => "due",
             "人品" => "detail_karma",
+            "本船排位" | "加权胜率" | "加权场均" | "折算胜率" | "折算PR" | "折算裸经验" => "ranked_row",
+            n if ["排位", "单野", "联赛", "最高联赛"].iter().any(|k| n.starts_with(k)) => "ranked_row",
             n if n.starts_with("本船") => "detail_ship",
             n if n.starts_with("近7天") => "detail_recent",
             _ => "detail_account",
@@ -682,5 +800,26 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, prefs: Prefs, left: f32, width: 
             }
         }
     }
+    // the seasons, newest first, one line each across the width
+    if !seasons.is_empty() {
+        let mut y = y + 51.0 * cells.len().div_ceil(per) as f32 + 8.0;
+        pen.text("历届排位", x, y + base(24.0, 14.0), Align::Left, (14.0, 400, MUTE));
+        pen.tip(Rect::new(x, y, width - 24.0, 24.0 * (seasons.len() + 1) as f32), "ranked_seasons");
+        for line in &seasons {
+            y += 24.0;
+            pen.ell(line, x, y + base(24.0, 15.0), width - 24.0, Align::Left, (15.0, 400, INK));
+        }
+    }
     top + height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_ink_uses_dark_text_on_light_bands() {
+        let got: Vec<Color> = (0..PULL_COLORS.len()).map(pull_ink).collect();
+        assert_eq!(got, vec![WHITE, WHITE, INK, INK, WHITE, WHITE, WHITE, WHITE]);
+    }
 }

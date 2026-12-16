@@ -75,11 +75,15 @@ pub fn shrink(n: f64, ship: f64, k: f64, prior: f64) -> f64 {
     (n * ship + k * prior) / (n + k)
 }
 
+fn valid_expected(e: &Expected) -> bool {
+    e.damage > 0.0 && e.frags > 0.0 && e.win_rate > 0.0
+}
+
 /// Account-wide ratios summed over ships that have expected values, as wows-numbers does.
 pub fn overall_ratios(ships: &HashMap<String, Combat>, expected: &ExpectedMap) -> Option<Ratios> {
     let (mut act, mut exp) = ([0.0f64; 3], [0.0f64; 3]);
     for (id, c) in ships {
-        let Some(e) = expected.get(id) else { continue };
+        let Some(e) = expected.get(id).filter(|e| valid_expected(e)) else { continue };
         let b = c.battles as f64;
         act[0] += c.damage as f64;
         act[1] += c.frags as f64;
@@ -93,7 +97,7 @@ pub fn overall_ratios(ships: &HashMap<String, Combat>, expected: &ExpectedMap) -
 
 /// Battles on the ships `overall_ratios` counts.
 pub fn counted(ships: &HashMap<String, Combat>, expected: &ExpectedMap) -> f64 {
-    ships.iter().filter(|(id, _)| expected.contains_key(*id)).map(|(_, c)| c.battles as f64).sum()
+    ships.iter().filter(|(id, _)| expected.get(*id).is_some_and(valid_expected)).map(|(_, c)| c.battles as f64).sum()
 }
 
 pub fn padded(n: f64, value: f64, average: f64) -> f64 {
@@ -144,7 +148,7 @@ pub struct ShipScore {
 /// `prior_wr` is a percent (solo win rate when available).
 pub fn ship_score(ship: Combat, e: Expected, prior: Option<Ratios>, prior_wr: f64) -> Option<ShipScore> {
     let n = ship.battles as f64;
-    if e.damage <= 0.0 || e.frags <= 0.0 || e.win_rate <= 0.0 {
+    if !valid_expected(&e) {
         return None;
     }
     let own = (n > 0.0).then(|| Ratios { damage: ship.damage as f64 / n / e.damage, frags: ship.frags as f64 / n / e.frags, wins: 0.0 });
@@ -225,5 +229,34 @@ mod tests {
         assert!((account_ratios(&ships, &exp).unwrap().damage - 35.0 / 30.0).abs() < 1e-9);
         assert_eq!(padded_win_rate(0.0, 0), 50.0);
         assert!((padded_win_rate(1.0, 1) - 1100.0 / 21.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_expected_ship_is_skipped() {
+        let valid_only = HashMap::from([("a".to_string(), combat(10, 5, 500_000, 10))]);
+        let mut ships = valid_only.clone();
+        ships.insert("z_all".to_string(), combat(20, 15, 2_000_000, 30));
+        ships.insert("z_dmg".to_string(), combat(5, 5, 500_000, 10));
+        ships.insert("neg_wr".to_string(), combat(5, 5, 500_000, 10));
+        let exp = ExpectedMap::from([
+            ("a".to_string(), E),
+            ("z_all".to_string(), Expected { damage: 0.0, frags: 0.0, win_rate: 0.0 }),
+            ("z_dmg".to_string(), Expected { damage: 0.0, frags: 1.0, win_rate: 50.0 }),
+            ("neg_wr".to_string(), Expected { damage: 50_000.0, frags: 1.0, win_rate: -1.0 }),
+        ]);
+
+        let r = overall_ratios(&ships, &exp).unwrap();
+        let vr = overall_ratios(&valid_only, &exp).unwrap();
+        assert!((r.damage - vr.damage).abs() < 1e-9 && (r.frags - vr.frags).abs() < 1e-9 && (r.wins - vr.wins).abs() < 1e-9);
+        assert!((r.damage - 1.0).abs() < 1e-9 && (r.frags - 1.0).abs() < 1e-9 && (r.wins - 1.0).abs() < 1e-9);
+        assert_eq!(counted(&ships, &exp), 10.0);
+        assert_eq!(account_ratios(&ships, &exp), account_ratios(&valid_only, &exp));
+
+        let mut invalid_only = ships.clone();
+        invalid_only.remove("a");
+        assert!(overall_ratios(&invalid_only, &exp).is_none());
+        assert_eq!(counted(&invalid_only, &exp), 0.0);
+        assert!(account_ratios(&invalid_only, &exp).is_none());
+        assert!(ship_score(combat(10, 5, 500_000, 10), Expected { damage: 0.0, frags: 0.0, win_rate: 0.0 }, None, 50.0).is_none());
     }
 }

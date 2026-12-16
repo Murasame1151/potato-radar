@@ -10,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// Unfinished replays older than a day never receive a results packet (game closed mid-battle).
+const STALE: Duration = Duration::from_secs(86_400);
 
 /// Runs `learn` on its own thread when asked, one run at a time.
 #[derive(Clone)]
@@ -112,14 +116,35 @@ pub fn learn(game_dir: &Path, data: &Path, region: game::Region, models: &Path, 
     Ok(taken)
 }
 
-/// One replay: Some(true) taken, Some(false) nothing to take (not a random battle, or taken before), None unfinished.
+/// One replay: Some(true) taken, Some(false) nothing to take (not a random battle, stale without results, or taken before), None unfinished.
 #[allow(clippy::too_many_arguments)]
 fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, models: &Path, catalog: &ships::Catalog, expected: &expected::ExpectedMap, players: &cache::PlayerCache, log_dir: &Path, results_cache: &Path, data: &Path, mine: &mut HashMap<i64, Personal>) -> Result<Option<bool>> {
     let (arena_json, stream) = replay::read(file)?;
-    let Some(results) = replay::results(&stream) else { return Ok(None) };
-    // only human-only random battles teach it; bot-padded random battles and other modes are passed over below
-    let learnable = arena::human_random_json(&arena_json);
-    let row = if learnable { Some(digest::row(&arena_json, &results, id).context("结算读不懂")?) } else { None };
+    let Some(results) = replay::results(&stream) else {
+        let stale = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age >= STALE);
+        if !arena::human_random_json(&arena_json) || stale {
+            if let Some(account) = replay::owner_account(file) {
+                let file_of = personal::file(data, account);
+                if !mine.contains_key(&account) {
+                    mine.insert(account, personal::read(&file_of, hyper)?);
+                }
+                if mine[&account].pre.seen.iter().any(|s| s == id) {
+                    return Ok(Some(false));
+                }
+                let mut me = mine[&account].clone();
+                me.pre.pass(id);
+                personal::save(&me, &file_of)?;
+                mine.insert(account, me);
+                return Ok(Some(false));
+            }
+        }
+        return Ok(None);
+    };
     let account = results["accountDBID"].as_i64().context("结算里没有本人")?;
     let file_of = personal::file(data, account);
     if !mine.contains_key(&account) {
@@ -131,14 +156,22 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, mode
     }
     // changed on a copy, kept only once on disk: a failed save leaves the battle to the next run
     let mut me = kept.clone();
-    let Some(row) = row else {
-        // passed over, kept with the battles taken so that no later start opens it again
+    let took = teach_battle(&arena_json, &stream, &results, file, id, account, region, models, catalog, expected, players, log_dir, results_cache, &mut me)?;
+    personal::save(&me, &file_of)?;
+    mine.insert(account, me);
+    Ok(Some(took))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn teach_battle(arena_json: &serde_json::Value, stream: &[u8], results: &serde_json::Value, file: &Path, id: &str, account: i64, region: game::Region, models: &Path, catalog: &ships::Catalog, expected: &expected::ExpectedMap, players: &cache::PlayerCache, log_dir: &Path, results_cache: &Path, me: &mut Personal) -> Result<bool> {
+    // only human-only random battles teach it; bot-padded random battles and other modes are passed over below
+    if !arena::human_random_json(arena_json) {
         me.pre.pass(id);
-        personal::save(&me, &file_of)?;
-        mine.insert(account, me);
-        return Ok(Some(false));
-    };
-    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena_json)?)?;
+        return Ok(false);
+    }
+    let row = digest::row(arena_json, results, id).context("结算读不懂")?;
+    let arena = arena::parse_arena_bytes(&serde_json::to_vec(arena_json)?)?;
+    let region = crate::import::replay_region(file, region, id);
     // the players as the cache has them now (a battle long gone has no stats of its own any more), as the battle shows them
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     let raws = players.plan(region, &names, fetch::Options::default(), u64::MAX).players;
@@ -147,7 +180,7 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, mode
     // the roster and the battle up to 5:00 (no definitions for an older client: the pre-battle part alone)
     let decoded = arena.client_version_from_xml.as_deref().and_then(|v| live::Defs::load(&models.join("defs"), v).ok()).map(|defs| {
         let mut f = live::Follower::new(live::Decoder::new(defs));
-        f.feed(&stream);
+        f.feed(stream);
         f
     });
     // without the user's team from the stream the minute-5 part is left out: its sides would be a guess
@@ -163,9 +196,7 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, mode
     let learned = call::<_, Option<LearnOut>>(op::LEARN, &ask).context("方案 A 模型没算出来")?.context("阵容里没有本人")?;
     if !learned.z_pre.is_finite() {
         me.pre.pass(id);
-        personal::save(&me, &file_of)?;
-        mine.insert(account, me);
-        return Ok(Some(false));
+        return Ok(false);
     }
     let (cls, div) = (learned.cls, learned.in_div);
     let (took, pre) = step(&me.pre, learned.z_pre, row.win, &cls, div, None, id)?;
@@ -176,9 +207,40 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, region: game::Region, mode
     if let Some((z, worth)) = learned.m5.filter(|(z, _)| z.is_finite()) {
         me.m5 = step(&me.m5, z, row.win, &cls, div, worth.filter(|w| w.is_finite()), id)?.1;
     }
-    personal::save(&me, &file_of)?;
-    mine.insert(account, me);
-    Ok(Some(took))
+    Ok(took)
+}
+
+pub(crate) fn rebuild_personal(account: i64, seen_ids: &[String], replay_dirs: &[PathBuf], data: &Path, fallback_region: game::Region, models: &Path) -> Result<Personal> {
+    if !Mode::NoApi.available() {
+        bail!("没有方案 A 模型");
+    }
+    let hyper = Mode::NoApi.hyper();
+    let mut files = Vec::new();
+    for dir in replay_dirs {
+        store::replays(dir, &mut files);
+    }
+    let by_id: HashMap<String, PathBuf> = files.into_iter().filter_map(|f| Some((store::replay_id(f.file_name()?.to_str()?)?.to_string(), f))).collect();
+    let catalog = ships::Catalog::load(Some(data.join("ships-extra.json")));
+    let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
+    let players = cache::PlayerCache::load(Some(data.join("players.json")));
+    let (log_dir, results) = (data.join("live-log"), data.join("history-results.json"));
+    let mut ids = seen_ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut me = Personal::new(hyper);
+    for id in ids {
+        let file = by_id.get(&id).with_context(|| format!("{id}: 找不到录像文件，无法精确重算"))?;
+        let (arena_json, stream) = replay::read(file)?;
+        match replay::results(&stream) {
+            Some(res) => {
+                teach_battle(&arena_json, &stream, &res, file, &id, account, fallback_region, models, &catalog, &expected, &players, &log_dir, &results, &mut me)?;
+            }
+            None => {
+                me.pre.pass(&id);
+            }
+        }
+    }
+    Ok(me)
 }
 
 fn step(adapter: &Adapter, z: f64, won: bool, cls: &str, in_div: bool, worth: Option<f64>, id: &str) -> Result<(bool, Adapter)> {
@@ -253,5 +315,61 @@ mod tests {
         assert_eq!(me.pre.n_battles, 0);
         assert!(me.pre.s0.is_finite() && me.pre.h0.is_finite());
         assert!(me.pre.seen.iter().any(|s| s == "20261215_000002"));
+    }
+
+    #[test]
+    fn unfinished_non_random_or_stale_replays_are_passed_and_not_reopened() {
+        let make_unfinished = |arena_json: &[u8]| {
+            // Blowfish-ECB encrypted zlib stream of empty payload (replay::results returns None).
+            const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];
+            let mut out = vec![0x12, 0x32, 0x34, 0x11];
+            out.extend_from_slice(&3u32.to_le_bytes());
+            for blk in [arena_json, b"{}", b"2900000001.12345"] {
+                out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+                out.extend_from_slice(blk);
+            }
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&EMPTY_STREAM);
+            out
+        };
+
+        let root = std::env::temp_dir().join(format!("potato-radar-learn-unfinished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, data, models) = (root.join("game"), root.join("data"), root.join("models"));
+        std::fs::create_dir_all(game.join("replays")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+
+        let pve = make_unfinished(br#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}],"matchGroup":"pve","playersPerTeam":7}"#);
+        let pvp = make_unfinished(br#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":12}"#);
+        let stale_path = game.join("replays").join("20261215_044127_stale.wowsreplay");
+        let fresh_path = game.join("replays").join("20261216_120000_fresh.wowsreplay");
+        std::fs::write(game.join("replays").join("20261212_235733_pve.wowsreplay"), &pve).unwrap();
+        std::fs::write(&stale_path, &pvp).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(90_000))
+            .unwrap();
+        std::fs::write(&fresh_path, &pvp).unwrap();
+
+        let mut looked = HashSet::new();
+        assert_eq!(learn(&game, &data, game::Region::Asia, &models, &mut looked).unwrap(), 0);
+        // pve and stale pvp are remembered in seen and looked; fresh pvp is not
+        assert!(looked.contains("20261212_235733"));
+        assert!(looked.contains("20261215_044127"));
+        assert!(!looked.contains("20261216_120000"));
+        let me = personal::read(&personal::file(&data, 2900000001), Mode::NoApi.hyper()).unwrap();
+        assert_eq!(me.pre.n_battles, 0);
+        assert!(me.pre.seen.iter().any(|s| s == "20261212_235733"));
+        assert!(me.pre.seen.iter().any(|s| s == "20261215_044127"));
+        assert!(!me.pre.seen.iter().any(|s| s == "20261216_120000"));
+        // second fresh-process run only retries the fresh replay, never the two passed ones
+        let mut fresh_looked = HashSet::new();
+        assert_eq!(learn(&game, &data, game::Region::Asia, &models, &mut fresh_looked).unwrap(), 0);
+        assert!(fresh_looked.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

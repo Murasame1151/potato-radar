@@ -119,16 +119,25 @@ pub struct Table {
     path: PathBuf,
     /// Battle id -> it is not a random one (its line has nobody in it).
     ids: Mutex<HashMap<String, bool>>,
+    /// Random battles whose stored `seen.jsonl` entry still contains a bot seat (`account <= 0`).
+    bots: Mutex<HashSet<String>>,
 }
 
 impl Table {
     pub fn open(path: PathBuf) -> Self {
-        let ids = read(&path).into_iter().map(|b| (b.id, b.players.is_empty())).collect();
-        Self { path, ids: Mutex::new(ids) }
+        let battles = read(&path);
+        let bots = battles.iter().filter(|b| b.players.iter().any(|p| p.account <= 0)).map(|b| b.id.clone()).collect();
+        let ids = battles.into_iter().map(|b| (b.id, b.players.is_empty())).collect();
+        Self { path, ids: Mutex::new(ids), bots: Mutex::new(bots) }
     }
 
     pub fn has(&self, id: &str) -> bool {
         self.ids.lock().unwrap().contains_key(id)
+    }
+
+    /// Whether `id` was recorded earlier with any bot seat (`account <= 0`).
+    pub fn has_bots(&self, id: &str) -> bool {
+        self.bots.lock().unwrap().contains(id)
     }
 
     pub fn not_random(&self, id: &str) -> bool {
@@ -147,7 +156,12 @@ impl Table {
         // one line, one write: a reader sees the battle whole or not at all
         let added = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
         match added {
-            Ok(()) => ids.insert(id.into(), bare).is_none(),
+            Ok(()) => {
+                if b.players.iter().any(|p| p.account <= 0) {
+                    self.bots.lock().unwrap().insert(id.into());
+                }
+                ids.insert(id.into(), bare).is_none()
+            }
             Err(e) => {
                 eprintln!("观察表没写进去: {e}");
                 false

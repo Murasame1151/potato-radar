@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 /// The body of a 200 answer; None for anything else, or when the server is not there.
@@ -64,6 +64,15 @@ pub(super) fn replay(port: u16, replay: &Path) -> News {
     News::Replay(played.ok_or_else(|| "没打开：这局的记录读不懂".into()))
 }
 
+/// 近7天 of one account, asked for when his row is opened: the server keeps Yuyuko's answers a day (POST /recent7).
+pub(super) fn seven(port: u16, id: String) -> News {
+    // Yuyuko takes up to a minute at times, and the server tries again after a failure
+    let answer = exchange(port, "POST /recent7", "", &id, Duration::from_secs(120));
+    let answer: Option<serde_json::Value> = answer.filter(|(head, _)| head.starts_with("HTTP/1.1 200")).and_then(|(_, body)| serde_json::from_str(&body).ok());
+    let recent = answer.filter(|v| v.get("error").is_none()).and_then(|v| serde_json::from_value(v["recent"].clone()).ok());
+    News::Seven(id, recent)
+}
+
 /// The server's answer to a backup as the row says it; None: it did not answer.
 pub(super) fn backup_note(import: bool, answer: Option<serde_json::Value>) -> String {
     let did = if import { "导入" } else { "导出" };
@@ -86,8 +95,12 @@ pub(super) fn get<T: DeserializeOwned>(port: u16, path: &str) -> Option<T> {
     serde_json::from_str(&ask(port, &format!("GET {path}"))?).ok()
 }
 /// None when the service did not answer or answered nonsense.
-pub(super) fn get_recent(port: u16) -> News {
-    News::Recent(ask(port, "GET /recent").and_then(|t| recent::parse(&t).ok()))
+pub(super) fn get_recent(port: u16, account: Option<i64>) -> News {
+    let path = match account {
+        Some(id) => format!("GET /recent?account={id}"),
+        None => "GET /recent".into(),
+    };
+    News::Recent(ask(port, &path).and_then(|t| recent::parse(&t).ok()))
 }
 
 /// What the threads that talk to the server bring back.
@@ -116,6 +129,10 @@ pub(super) enum News {
     Review(String, crate::review::Review),
     /// 录像回放: the battle to step through, or why it could not be opened.
     Replay(Result<Playback, String>),
+    /// The folder picked in 游戏目录.
+    GameDir(std::path::PathBuf),
+    /// 近7天 of an account: Some(None) when he played no random battle in seven days, None when there was no answer.
+    Seven(String, Option<Option<crate::battle::Recent>>),
 }
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.
@@ -123,7 +140,7 @@ const RECENT_EVERY: u32 = 5;
 
 /// Follows the server for as long as the window is there, one look a second; /recent every few looks while `recent`
 /// says a page shows it.
-pub(super) fn follow(port: u16, recent: &AtomicBool, post: impl Fn(News) -> bool) {
+pub(super) fn follow(port: u16, recent: &AtomicBool, account: &AtomicI64, post: impl Fn(News) -> bool) {
     let (mut shown, mut date, mut clock, mut n) = (String::new(), String::new(), f64::NAN, 0u32);
     let mut tag = String::new();
     let mut starts = crate::STARTS.load(Ordering::Acquire);
@@ -135,8 +152,14 @@ pub(super) fn follow(port: u16, recent: &AtomicBool, post: impl Fn(News) -> bool
             tag.clear();
             (starts, shown, date, clock) = (now, String::new(), String::new(), f64::NAN);
         }
-        if n.is_multiple_of(RECENT_EVERY) && recent.load(Ordering::Relaxed) && !post(get_recent(port)) {
-            return false;
+        if n.is_multiple_of(RECENT_EVERY) && recent.load(Ordering::Relaxed) {
+            let acc = match account.load(Ordering::Relaxed) {
+                id if id > 0 => Some(id),
+                _ => None,
+            };
+            if !post(get_recent(port, acc)) {
+                return false;
+            }
         }
         let Some((text, next_tag)) = ask_since(port, "GET /battle", &tag) else { return true };
         if !text.is_empty() && text != shown {

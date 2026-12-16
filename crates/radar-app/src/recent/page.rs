@@ -63,6 +63,14 @@ pub fn sync_line(s: Sync) -> String {
 pub fn import_progress(i: &Import) -> String {
     format!("正在导入（{} / {}）", sp(Some(i.done.into())), sp(Some(i.total.into())))
 }
+/// In 设置 after an import, until the next: what it did, so a click that found nothing does not look ignored.
+pub fn import_done(l: &ImportLast) -> String {
+    match (l.filled, l.left) {
+        (0, 0) => "没有要补的局 · 再查 ›".into(),
+        (n, 0) => format!("补了 {n} 局 · 再查 ›"),
+        (n, left) => format!("补了 {n} 局，{left} 局没查到 · 再补 ›"),
+    }
+}
 /// In 战绩 and 历史 while an import is running, in place of `sync_line`.
 pub fn import_line(i: &Import) -> String {
     let head = import_progress(i);

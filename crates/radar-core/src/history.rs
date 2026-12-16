@@ -29,6 +29,10 @@ pub fn list(log_dir: &Path, replay_dirs: &[PathBuf], cache: &Path) -> Vec<Value>
     let mut out = Vec::new();
     for id in log_ids(log_dir) {
         let Some(battle) = first_battle(log_dir, &id) else { continue };
+        // Bot-filled random battles recorded by older versions are hidden from history.
+        if battle["mode"].as_str() == Some("pvp") && battle_has_bots(&battle) {
+            continue;
+        }
         // shortcut: a replay that never gets results (game closed mid-battle) is decoded again on every call,
         // remember its size here if the history tab ever feels slow
         if !known.contains_key(&id) {
@@ -36,8 +40,15 @@ pub fn list(log_dir: &Path, replay_dirs: &[PathBuf], cache: &Path) -> Vec<Value>
                 known.insert(id.clone(), json!({ "result": result, "duration": duration }));
             }
         }
+        let (mut account, mut region, _) = battle_owner(&battle);
+        if account.is_none() {
+            account = find_replay(replay_dirs, &id).and_then(|f| replay::owner_account(&f));
+        }
+        if region.is_none() {
+            region = account.and_then(crate::game::Region::from_account);
+        }
         let found = known.get(&id);
-        out.push(json!({ "id": id, "battle": battle, "result": found.map(|f| &f["result"]), "duration": found.map(|f| &f["duration"]) }));
+        out.push(json!({ "id": id, "battle": battle, "result": found.map(|f| &f["result"]), "duration": found.map(|f| &f["duration"]), "account": account, "region": region }));
     }
     if writable && known.len() != before {
         if let Err(e) = crate::cache::replace(cache, Value::Object(known).to_string()) {
@@ -310,10 +321,14 @@ fn settle(mut last: Value, battle: &Value, results: &Value, blame: Option<&Blame
     let players = live["players"].as_array_mut()?;
     let seen: Vec<_> = players.iter().filter_map(|p| Some((p["account"].as_i64()?, p["damage"].as_i64()?))).collect();
     let damage = replay::final_damage(results, &seen)?;
+    let spot = replay::final_spot(results, &seen);
     let tokens = tokens(battle);
     for p in players {
         let Some((account, d)) = p["account"].as_i64().and_then(|a| Some((a, damage.get(&a)?))) else { continue };
         (p["damage"], p["exact"]) = (json!(d), json!(true));
+        if let Some(spot) = spot.as_ref().and_then(|s| s.get(&account)) {
+            p["spot"] = json!(spot);
+        }
         if let Some(sunk) = sunk.get(&account) {
             p["sunk"] = json!(sunk);
         }
@@ -395,7 +410,7 @@ pub fn read_log(log_dir: &Path, id: &str) -> Option<Vec<u8>> {
 }
 
 /// The `battle` object of a log's first line.
-fn first_battle(log_dir: &Path, id: &str) -> Option<Value> {
+pub(crate) fn first_battle(log_dir: &Path, id: &str) -> Option<Value> {
     let (file, mut line) = (log_file(log_dir, id), String::new());
     match std::fs::File::open(&file) {
         Ok(log) => drop(std::io::BufReader::new(log).read_line(&mut line).ok()?),
@@ -403,6 +418,33 @@ fn first_battle(log_dir: &Path, id: &str) -> Option<Value> {
     }
     let battle = serde_json::from_str::<Value>(&line).ok()?.get_mut("battle")?.take();
     battle.is_object().then_some(battle)
+}
+
+/// Recording player's `(account_id, region, name)` from a logged `battle` object.
+pub fn battle_owner(battle: &Value) -> (Option<i64>, Option<crate::game::Region>, Option<String>) {
+    let self_player = battle["allies"]["players"].as_array().and_then(|ps| ps.iter().find(|p| p["is_self"] == true));
+    let account = self_player.and_then(|p| p["account_id"].as_str()?.parse::<i64>().ok()).filter(|&a| a > 0);
+    let name = self_player.and_then(|p| p["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+    let region = battle["region"].as_str().and_then(crate::game::Region::parse).or_else(|| account.and_then(crate::game::Region::from_account));
+    (account, region, name)
+}
+
+/// Whether a logged `battle` view contains any game-spawned bot seat (status `"bot"`, `:` name prefix, or `account_id <= 0`).
+pub fn battle_has_bots(battle: &Value) -> bool {
+    ["allies", "enemies"].into_iter().any(|side| {
+        battle[side]["players"].as_array().is_some_and(|ps| {
+            ps.iter().any(|p| {
+                p["status"].as_str() == Some("bot")
+                    || p["name"].as_str().is_some_and(crate::arena::is_bot_name)
+                    || p["account_id"].as_str().and_then(|s| s.parse::<i64>().ok()).is_some_and(|a| a <= 0)
+            })
+        })
+    })
+}
+
+/// Recording player's account id from the log of `id`, if recorded.
+pub fn battle_account(log_dir: &Path, id: &str) -> Option<i64> {
+    first_battle(log_dir, id).and_then(|b| battle_owner(&b).0)
 }
 
 /// `<id>_*.wowsreplay` directly in one of `dirs` or one folder down (Steam installs keep a folder per version).
@@ -563,6 +605,23 @@ mod tests {
         assert_eq!(got["clock"], json!(607.5));
         assert_eq!(of("sunk"), [json!(240), json!(240), json!(300), Value::Null, json!(421), json!(100)]);
         assert_eq!(of("xp"), [json!(420), json!(398), json!(10), Value::Null, json!(10), json!(12)]);
+        // these rows are not laid out as 15.2 to 15.11 are: no spotting damage is read from them
+        assert!(of("spot").iter().all(Value::is_null));
+
+        // the known layout: base experience 23 columns before the damage, spotting damage 14 before it
+        let row = |account: i64, team: i64, damage: i64, xp: i64, spot: i64| {
+            let mut r = vec![json!(0); 40];
+            (r[0], r[6], r[10], r[11], r[19], r[33]) = (account.into(), team.into(), xp.into(), (if team == 0 { xp * 3 / 2 } else { xp }).into(), spot.into(), damage.into());
+            r
+        };
+        let results = json!({ "commonList": [0, 0, 0, 0], "playersPublicInfo": { "1": row(1, 0, 1000, 420, 31000), "2": row(2, 0, 2000, 398, 0), "3": row(3, 1, 90000, 10, 7) } });
+        let got: Value = serde_json::from_str(&settle(unsettled(log.as_bytes()).unwrap(), &Value::Null, &results, None).unwrap()).unwrap();
+        let spot: Vec<_> = got["live"]["players"].as_array().unwrap().iter().map(|p| p["spot"].clone()).collect();
+        assert_eq!(spot, [json!(31000), json!(0), json!(7), Value::Null]);
+        // and a packed log gives it back
+        let unpacked = crate::log_pack::unpack(&crate::log_pack::pack(format!("{log}{got}\n").as_bytes()).unwrap()).unwrap();
+        let last: Value = serde_json::from_slice(unpacked.split(|b| *b == b'\n').filter(|l| !l.is_empty()).next_back().unwrap()).unwrap();
+        assert_eq!(last["live"]["players"][0]["spot"], json!(31000));
 
         // now it is settled for good; and without players there is nothing to settle
         assert!(unsettled(format!("{log}{line}\n").as_bytes()).is_none());
@@ -683,9 +742,51 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                json!({ "id": "20261210_150246", "battle": { "map": "38_Canada" }, "result": null, "duration": null }),
-                json!({ "id": "20261210_144042", "battle": { "map": "14_Atlantic" }, "result": "win", "duration": 970 }),
+                json!({ "id": "20261210_150246", "battle": { "map": "38_Canada" }, "result": null, "duration": null, "account": null, "region": null }),
+                json!({ "id": "20261210_144042", "battle": { "map": "14_Atlantic" }, "result": "win", "duration": 970, "account": null, "region": null }),
             ]
         );
+    }
+
+    #[test]
+    fn list_reports_account_and_region_from_battle_or_replay() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-history-acct-{}", std::process::id()));
+        let (logs, replays) = (dir.join("live-log"), dir.join("replays"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::write(logs.join("20261214_200354.jsonl"), r#"{"battle":{"map":"58_RidgeNew"}}"#.to_string() + "\n").unwrap();
+        std::fs::write(
+            logs.join("20261216_121744.jsonl"),
+            r#"{"battle":{"region":"ASIA","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale"}]}}}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let mut rep = vec![0x12, 0x32, 0x34, 0x11];
+        rep.extend_from_slice(&3u32.to_le_bytes());
+        for blk in [&b"{}"[..], b"{}", b"676290577.267291"] {
+            rep.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+            rep.extend_from_slice(blk);
+        }
+        std::fs::write(replays.join("20261214_200354_x.wowsreplay"), rep).unwrap();
+        let got = list(&logs, &[replays], &dir.join("results.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((&got[0]["account"], &got[0]["region"]), (&json!(2_031_646_775), &json!("ASIA")));
+        assert_eq!((&got[1]["account"], &got[1]["region"]), (&json!(676_290_577), &json!("EU")));
+    }
+
+    #[test]
+    fn list_filters_out_bot_filled_random_battles() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-history-bots-{}", std::process::id()));
+        let logs = dir.join("live-log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let human = r#"{"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale","status":"ready"}]}}}"#;
+        let bot_pvp = r#"{"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale","status":"ready"}]},"enemies":{"players":[{"name":":Bot_01:","status":"bot"}]}}}"#;
+        let coop = r#"{"battle":{"mode":"cooperative","enemies":{"players":[{"name":":Bot_01:","status":"bot"}]}}}"#;
+        std::fs::write(logs.join("20261216_100000.jsonl"), format!("{human}\n")).unwrap();
+        std::fs::write(logs.join("20261216_110000.jsonl"), format!("{bot_pvp}\n")).unwrap();
+        std::fs::write(logs.join("20261216_120000.jsonl"), format!("{coop}\n")).unwrap();
+        let got = list(&logs, &[], &dir.join("results.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ids: Vec<_> = got.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["20261216_120000", "20261216_100000"]);
     }
 }

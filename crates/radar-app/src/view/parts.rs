@@ -72,9 +72,12 @@ pub(super) fn within(r: Rect, clip: Rect) -> Rect {
     Rect::new(x, y, (r.right().min(clip.right()) - x).max(0.0), (r.bottom().min(clip.bottom()) - y).max(0.0))
 }
 
-/// A verdict tag with its left edge at `x`, centred on `c`. A battle the app did not log only has its outline.
-pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f32, grey: bool) -> Rect {
-    let w = pen.width(label, (15.0, 600, INK)) + 2.0 * pad;
+/// A verdict tag with its left edge at `x`, centred on `c`, at most `room` wide: a longer word ("キャリー限界", "All Dmg
+/// No Win") gets smaller, down to 11, then is cut. A battle the app did not log only has its outline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f32, grey: bool, room: f32) -> Rect {
+    let size = (15.0 * (room - 2.0 * pad) / pen.width(label, (15.0, 600, INK))).clamp(11.0, 15.0);
+    let w = (pen.width(label, (size, 600, INK)) + 2.0 * pad).min(room);
     let r = Rect::new(x, c - 11.5, w, 23.0);
     let fg = if grey {
         pen.item(Kind::Border { rect: r, radius: 4.0, color: hex(recent::NOLOG_LINE), width: 1.0 });
@@ -84,7 +87,7 @@ pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f
         pen.fill(r.x, r.y, r.w, r.h, 4.0, hex(bg));
         hex(fg)
     };
-    pen.text(label, x + pad, r.y + base(23.0, 15.0), Align::Left, (15.0, 600, fg));
+    pen.ell(label, x + pad, r.y + base(23.0, size), w - 2.0 * pad, Align::Left, (size, 600, fg));
     r
 }
 
@@ -262,7 +265,8 @@ pub(super) fn band(cols: &[Col], spans: &[(f32, f32)]) -> Option<(f32, f32)> {
 /// A chance in the history under its head: how far its figures stand in from the column's right edge, so that two
 /// digits are centred under a longer head, and where the line left of 5分钟胜率 goes, halfway to the column before.
 pub(super) fn chance(pen: &Pen, col: Col, w: f32, span: (f32, f32), gap: f32, size: f32) -> (f32, f32) {
-    let head = pen.width(recent::head(col, f64::from(w)), HEAD);
+    // a head wider than its column ("Forecast") is drawn smaller to fit it: see `heads`
+    let head = pen.width(recent::head(col, f64::from(w)), HEAD).min(span.1 - span.0);
     let inset = ((head - pen.width("00%", (size, 600, INK))) / 2.0).max(0.0).round();
     let widest = head.max(pen.width("100%", (size, 600, INK)) + inset);
     (inset, ((span.0 - gap + span.1 - widest) / 2.0).round())
@@ -320,7 +324,7 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
             }
             Col::Tag if bare => {}
             Col::Tag => {
-                let t = tag(pen, x, c, &text, recent::battle_tone(&b.v), if narrow { 5.0 } else { 8.0 }, grey);
+                let t = tag(pen, x, c, &text, recent::battle_tone(&b.v), if narrow { 5.0 } else { 8.0 }, grey, x1 - x0);
                 pen.say(t, "reason", Words::Text(recent::reason(b)), true, floor);
             }
             Col::Rank if !bare => {
@@ -364,7 +368,15 @@ pub(super) fn battle_heads(pen: &mut Pen, cols: &[Col], kind: Rows, top: f32, v:
     for (col, &(x0, x1)) in cols.iter().zip(&spans) {
         let text = recent::head(*col, f64::from(w));
         let x = if left_col(*col) { x0 } else { x1 };
-        mid(pen, text, x, top + 16.0, if left_col(*col) { Align::Left } else { Align::Right }, ink);
+        if left_col(*col) {
+            mid(pen, text, x, top + 16.0, Align::Left, ink);
+        } else {
+            // a figure's head stays in its column ("Forecast" over a narrow 预判): smaller, down to 11, then cut
+            let room = x1 - x0;
+            let ink = ((ink.0 * room / pen.width(text, ink)).clamp(11.0, ink.0), ink.1, ink.2);
+            let lh = ink.0 * 1.5;
+            pen.ell(text, x, top + 16.0 - lh / 2.0 + base(lh, ink.0), room, Align::Right, ink);
+        }
         if kind == Rows::Hist && *col == Col::P5 {
             let line = chance(pen, *col, w, (x0, x1), gap, 16.0).1;
             pen.fill(line, top + 16.0 - 11.25, pen.hair, 22.5, 0.0, RULE);

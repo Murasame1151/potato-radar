@@ -87,7 +87,8 @@ pub fn row(arena: &Value, results: &Value, id: &str) -> Option<Row> {
     let count = |mine_side: bool, f: &dyn Fn(&[Value]) -> bool| rows.iter().filter(|r| ours(r) == mine_side && f(r)).count() as u32;
     let winner = results["commonList"][3].as_i64();
     let xp = num(mine, c.raw_exp);
-    if id.len() != 15 || !id.is_ascii() || !crate::arena::recorded_json(arena) {
+    let results_have_bots = rows.iter().any(|r| int(r, ACCOUNT).is_some_and(|a| a <= 0) || r.get(1).and_then(Value::as_str).is_some_and(crate::arena::is_bot_name));
+    if id.len() != 15 || !id.is_ascii() || !crate::arena::recorded_json(arena) || (crate::arena::random_json(arena) && results_have_bots) {
         return None;
     }
     Some(Row {
@@ -114,6 +115,9 @@ pub fn row(arena: &Value, results: &Value, id: &str) -> Option<Row> {
         team_n: count(true, &|_| true),
         left: [count(true, &alive), count(false, &alive)],
         lost7: [count(true, &early), count(false, &early)],
+        account: (me > 0).then_some(me),
+        region: crate::game::Region::from_account(me),
+        name: mine.get(1).and_then(Value::as_str).or_else(|| arena["playerName"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
         log: Log::default(),
     })
 }
@@ -156,6 +160,21 @@ pub(crate) mod tests {
         (other[420], other[422]) = (json!(2), json!(4));
         rows.push(other);
         packet(1, winner, rows)
+    }
+
+    #[test]
+    fn bot_filled_random_battles_get_no_row() {
+        let mut a = arena("15,11,0,1");
+        a["playersPerTeam"] = json!(12);
+        // 1) Bot in arena header
+        let mut a_bot = a.clone();
+        a_bot["vehicles"] = json!([{"id": 1, "name": "Player_01", "relation": 0, "shipId": 1}, {"id": 2, "name": ":Bot_01:", "relation": 2, "shipId": 1}]);
+        assert!(row(&a_bot, &battle(0), "20261216_000001").is_none());
+        // 2) Bot seat in results packet (negative account id or ':' prefix)
+        let mut bot_row = player(-1000001, 1, 0, true, 713.0);
+        bot_row[1] = json!(":Bot_01:");
+        let res_with_bot = packet(1, 0, vec![player(1, 0, 0, true, 713.0), bot_row]);
+        assert!(row(&a, &res_with_bot, "20261216_000002").is_none());
     }
 
     #[test]

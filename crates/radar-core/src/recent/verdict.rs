@@ -220,6 +220,9 @@ mod tests {
             team_n: 12,
             left: [3, 3],
             lost7: [1, 1],
+            account: None,
+            region: None,
+            name: None,
             log: Log::default(),
         }
     }

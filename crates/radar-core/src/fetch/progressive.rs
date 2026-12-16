@@ -2,7 +2,7 @@
 use super::parse::{karma_of, parse_deep, parse_ids, parse_search, parse_vortex_clan, parse_vortex_ships, parse_wg_clan_account, is_hidden};
 use super::requests::{account_list, accounts, player_clan, ship_stats, wg_account_clans, yuyuko_recent};
 use super::{Clients, Combat, Options, Plan, PlayerClan, RawPlayer, Status, Update};
-use crate::api::{self, vortex_base, Http};
+use crate::api::{self, vortex_base, wg_base, Http};
 use crate::game::Region;
 use crate::plan_a::Mode;
 use anyhow::{Context, Result};
@@ -56,7 +56,7 @@ impl Vortex<'_> {
         let found = self
             .ask(async {
                 if id.is_none() {
-                    anyhow::ensure!(self.region != Region::Ru, "俄服暂不支持");
+                    anyhow::ensure!(self.region != Region::Cn, "国服只能按录像里的账号编号查，名单还没读到");
                     let search = self.http.wg_json(&format!("{base}search/{name}/")).await?;
                     id = parse_search(&search, name)?;
                 }
@@ -175,6 +175,11 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
                     }
                     (Ok(None), _) => {
                         p.not_found();
+                        Some(i)
+                    }
+                    // China and Lesta have no public API to fall back on: vortex's own error stands, transient or not
+                    (Err(e), _) if wg_base(region).is_none() => {
+                        fail(p, &e);
                         Some(i)
                     }
                     (_, None) => {
@@ -378,6 +383,53 @@ mod tests {
         // both down: a failure worth asking again for everyone
         let (rows, _) = fetch(24, &["vortex", "worldofwarships"], "", on);
         assert!(rows.iter().all(|p| p.status == Status::Unavailable && p.transient && p.error.is_some()));
+    }
+
+    /// China: only by the ids from the replay's roster, never by name, and no public API; Lesta: by name on its vortex.
+    #[test]
+    fn china_is_asked_by_id_and_lesta_by_name() {
+        let run = |region: Region, ids: &[(&str, i64)], down: &'static str| {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = log.clone();
+            let mut http = quick_http();
+            http.answer = Some(std::sync::Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_string());
+                if !down.is_empty() && url.contains(down) {
+                    return (Duration::from_millis(100), None);
+                }
+                let pvp = serde_json::json!({"battles": 10, "wins": 5});
+                let id = url.split("accounts/").nth(1).map(|u| u.split('/').next().unwrap()).unwrap_or_default();
+                let data = if url.contains("search/") {
+                    serde_json::json!([{"name": "p1", "spa_id": 1}])
+                } else if url.contains("ships/pvp") {
+                    serde_json::json!({id: {"statistics": {"99": {"pvp": pvp}}}})
+                } else {
+                    serde_json::json!({id: {"statistics": {"pvp": pvp}}})
+                };
+                (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let names: Vec<String> = ["p1", "p2"].map(String::from).to_vec();
+            let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
+            plan.know(&ids.iter().map(|(n, id)| (n.to_string(), *id)).collect());
+            let mut rows = plan.players.clone();
+            paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
+            let sent = log.lock().unwrap().clone();
+            (rows, sent)
+        };
+        let (rows, sent) = run(Region::Cn, &[("p1", 7_050_000_004)], "");
+        assert_eq!((rows[0].status, rows[0].account_id.as_deref(), rows[0].overall.battles), (Status::Ready, Some("7050000004"), 10));
+        // not in the roster: nobody can find him, and he is told why
+        assert_eq!(rows[1].status, Status::Unavailable);
+        assert!(rows[1].error.as_deref().is_some_and(|e| e.contains("录像")), "{:?}", rows[1].error);
+        assert!(sent.iter().all(|u| u.starts_with("https://vortex.wowsgame.cn/api/accounts/7050000004/")), "{sent:?}");
+        let (rows, sent) = run(Region::Ru, &[], "");
+        assert_eq!(rows[0].status, Status::Ready);
+        assert!(sent.iter().any(|u| u.contains("search/p1/")) && sent.iter().all(|u| u.starts_with("https://vortex.korabli.su/")), "{sent:?}");
+        // vortex fails for a moment: worth asking again, not a refusal by a public API neither server has
+        for region in [Region::Cn, Region::Ru] {
+            let (rows, _) = run(region, &[("p1", 1), ("p2", 2)], "ships/pvp");
+            assert!(rows.iter().all(|p| p.status == Status::Unavailable && p.transient), "{region:?} {rows:?}");
+        }
     }
 
     #[test]

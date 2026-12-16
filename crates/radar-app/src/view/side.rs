@@ -213,7 +213,9 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     pen.section("side-ground");
     pen.fill(0.0, 0.0, SIDE, bottom, 0.0, blend(fx.side_from, ground(side), ease("power2.out", fx.side, 0.3)));
     pen.section("side");
-    pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(27.0));
+    // a long judge ("Waiting for match") gets smaller to fit the column, down to 18
+    let size = (27.0 * (right - x) / pen.width(text, white(27.0))).clamp(18.0, 27.0);
+    pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(size));
     let Some(b) = &m.battle else { return };
     // while the battle opens the big figure is not the win chance: it gets its name (user, 2026-12-13); nor is it in a
     // battle from the history, which is named by how it ended (user, 2026-12-15: "加")
@@ -310,7 +312,14 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     for (label, aside, (figure, color), small, full, tip) in &lines {
         let line = y + 14.0 + base(31.2, 26.0);
         pen.text(label, x, line, Align::Left, plain(18.0));
-        pen.text(aside, x + pen.width(label, plain(18.0)) + 10.0, line, Align::Left, plain(15.0));
+        // the small print takes what the figure leaves: "Goal 120k" and "目安 12.0万" are longer than "要打 12.0万"
+        let from = x + pen.width(label, plain(18.0)) + 10.0;
+        let room = right - pen.width(figure, (24.0, 600, *color)) - 8.0 - from;
+        // smaller, down to 11, else left out: only a log from before 2026-12-16 has it, and a bare "…" says nothing
+        let size = (15.0 * room / pen.width(aside, plain(15.0))).min(15.0);
+        if !aside.is_empty() && size >= 11.0 {
+            pen.text(aside, from, line, Align::Left, plain(size));
+        }
         pen.text(figure, right, line, Align::Right, (24.0, 600, *color));
         pen.text(small, right, y + 46.6 + base(22.5, 15.0), Align::Right, plain(15.0));
         if let Some(full) = full {

@@ -22,6 +22,26 @@ pub use tables::*;
 pub use tips::*;
 pub use verdicts::*;
 
+#[derive(Deserialize, Clone, Default, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Account {
+    pub id: i64,
+    pub region: String,
+    pub name: String,
+}
+
+/// Short Chinese label for a server region (`ASIA` -> `亚服`, etc.).
+pub fn region_short(code: &str) -> &'static str {
+    match code {
+        "ASIA" => "亚服",
+        "EU" => "欧服",
+        "NA" => "美服",
+        "RU" => "俄服",
+        "CN" => "国服",
+        _ => "",
+    }
+}
+
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Answer {
@@ -29,11 +49,23 @@ pub struct Answer {
     pub battles: BTreeMap<String, Brief>,
     pub ships: HashMap<String, ShipInfo>,
     pub portrait: crate::review::Portrait,
+    pub accounts: Vec<Account>,
+    pub account: Option<i64>,
     /// Local time, `2026-12-12T04:30:00`.
     pub now: String,
     pub syncing: bool,
     pub sync: Option<Sync>,
     pub import: Option<Import>,
+    /// How the last import since the server started ended; the 设置 row says it.
+    pub import_last: Option<ImportLast>,
+}
+
+#[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct ImportLast {
+    pub filled: u32,
+    pub skipped: u32,
+    pub left: u32,
 }
 
 #[derive(Deserialize, Clone, Copy, Default, Debug)]

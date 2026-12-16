@@ -95,7 +95,8 @@ pub(super) fn cause(c: &Cause, b: &Battle, zh: bool) -> String {
         "sink" if before >= 0.6 => format!("{} 被秒({}血)", who(), share(before)),
         "sink" => format!("{} 沉了", who()),
         "m5" => "5分钟模型校准".into(),
-        "health" => format!("{} 血量 {}→{}{}", who(), share(before), share(after), if c.seen == Some(false) { "(刚点亮)" } else { "" }),
+        "health" if c.seen == Some(false) => format!("{} 血量 {:.0}%→{:.0}%(刚点亮)", who(), before * 100.0, after * 100.0),
+        "health" => format!("{} 血量 {:.0}%→{:.0}%", who(), before * 100.0, after * 100.0),
         "zone" => {
             let letter = (b'A' + c.zone.unwrap_or(0).min(25) as u8) as char;
             format!("{letter}点{}", match c.owner.as_deref() {

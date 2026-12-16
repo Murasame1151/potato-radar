@@ -1,0 +1,31 @@
+//! Every player's account id, read from a replay's roster the way a battle reads the growing temp.wowsreplay.
+//!
+//! RADAR_TEST_REPLAY names the replay (a China server one checks the ids are in its range); else the newest one in
+//! %LOCALAPPDATA%\potato-radar\model\replays, and without any the test is skipped.
+use radar_core::live::{replay, Defs};
+use std::path::PathBuf;
+
+#[test]
+fn every_player_has_an_account_id_from_the_first_part_of_the_stream() {
+    let model = radar_core::data::dir().join("model");
+    let file = std::env::var_os("RADAR_TEST_REPLAY").map(PathBuf::from).or_else(|| {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(model.join("replays")).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wowsreplay")).collect();
+        files.sort_unstable();
+        files.pop()
+    });
+    let Some(file) = file else { return };
+    let (arena, stream) = replay::read(&file).unwrap();
+    let defs = || Defs::load(&model.join("export").join("defs"), arena["clientVersionFromXml"].as_str().unwrap_or_default()).unwrap();
+    let ids = replay::accounts(defs(), &stream);
+    let humans: Vec<&str> = arena["vehicles"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).filter(|n| !n.starts_with(':')).collect();
+    assert!(!humans.is_empty());
+    for name in &humans {
+        assert!(ids.get(*name).is_some_and(|id| *id > 0), "{}: no account id for {name}", file.display());
+    }
+    // the roster comes with the first packets: a tenth of the stream has it all
+    assert_eq!(replay::accounts(defs(), &stream[..stream.len() / 10]), ids);
+    assert!(replay::accounts(defs(), &[]).is_empty());
+    if arena["playerName"].as_str().is_some() && std::env::var("RADAR_TEST_CN").is_ok() {
+        assert!(ids.values().all(|id| *id >= 7_000_000_000), "China server accounts start at 7,000,000,000");
+    }
+}

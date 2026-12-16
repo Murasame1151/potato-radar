@@ -25,9 +25,47 @@ pub(crate) struct Served {
     pub(crate) refresh: bool,
     /// The battle on show is still looking players up and writing them to the cache: the replay import waits.
     pub(crate) fetching: bool,
+    /// The server of the battle on show, for POST /recent7.
+    pub(crate) region: Option<game::Region>,
 }
 
-pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, opts: fetch::Options, port: u16, personal: bool) -> Result<()> {
+/// POST /recent7's answer for one account: `{"recent": …}` (null: no battles in seven days), or `{"error": …}`.
+fn seven_days(file: &Path, region: game::Region, id: &str) -> String {
+    let ask = || tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(fetch::seven_days(region, id));
+    match radar_core::cache::seven_days(file, region, id, ask) {
+        Ok(recent) => serde_json::json!({ "recent": recent }),
+        Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
+/// Resolves the region for the next battle: `--region` forces it, otherwise re-detects from `game_dir`.
+pub(crate) fn resolve_region(game_dir: &Path, forced: Option<game::Region>, fallback: game::Region) -> game::Region {
+    if let Some(r) = forced {
+        return r;
+    }
+    match game::detect_region(game_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("重认区服失败，沿用 {:?}: {e:#}", fallback);
+            fallback
+        }
+    }
+}
+
+fn split_account_query(path: &str) -> (&str, Option<i64>) {
+    let Some((base, query)) = path.split_once('?') else { return (path, None) };
+    let account = query.split('&').find_map(|kv| kv.strip_prefix("account=")?.parse::<i64>().ok());
+    (base, account)
+}
+
+pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool) -> Result<()> {
+    let mut region = match forced_region {
+        Some(r) => r,
+        None => game::detect_region(game_dir)?,
+    };
+    // seven-day stats are asked for one player at a time, when the user opens his row (POST /recent7), never for a roster
+    let opts = fetch::Options { yuyuko: false, ..opts };
     let state = Arc::new(Mutex::new(Served::default()));
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("端口 {port} 用不了"))?;
     let (log_dir, models, expected) = (data.join("live-log"), models_dir(data), data.join("expected.json"));
@@ -61,8 +99,15 @@ pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, op
         let listing = Arc::new(Mutex::new(()));
         let backup = Arc::new(Backup::new(data.clone(), store.clone(), listing.clone(), learner.clone()));
         let viewing = viewing.clone();
+        let (served, seven_file) = (state.clone(), data.join("recent7.json"));
         let long = move |path: &str, body: &str| -> Option<http::Job> {
             let import = match path {
+                // the body is the account id; the server is the battle's, or else the one its id belongs to
+                "/recent7" => {
+                    let (file, id) = (seven_file.clone(), body.trim().to_string());
+                    let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.parse().ok()?))?;
+                    return Some(Box::new(move || seven_days(&file, region, &id)));
+                }
                 "/backup/export" => false,
                 "/backup/import" => true,
                 // 录像回放 (实验): the body is the replay's path
@@ -77,13 +122,25 @@ pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, op
         };
         // read from disk on every call: the past battles with their results, or one battle's win-rate curve or players
         let history = move |path: &str| {
-            if path == "/recent" {
-                return Some(recent(&store, &importing, &replays, &data, &local_now()).to_string());
+            let (base, account) = split_account_query(path);
+            if base == "/recent" {
+                return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
             }
-            match path.strip_prefix("/history")? {
+            match base.strip_prefix("/history")? {
                 "" => {
                     let _held = listing.lock().unwrap_or_else(|e| e.into_inner());
-                    Some(serde_json::Value::Array(history::list(&logs, &replays, &results)).to_string())
+                    let mut items = history::list(&logs, &replays, &results);
+                    if let Some(sel) = account {
+                        let default_id = store
+                            .rows()
+                            .iter()
+                            .filter_map(|r| Some((r.id.as_str(), r.account?)))
+                            .max_by(|a, b| a.0.cmp(b.0))
+                            .map(|(_, a)| a)
+                            .or_else(|| items.iter().filter_map(|i| i["account"].as_i64()).next());
+                        items.retain(|item| item["account"].as_i64() == Some(sel) || (item["account"].is_null() && Some(sel) == default_id));
+                    }
+                    Some(serde_json::Value::Array(items).to_string())
                 }
                 one => match one.strip_prefix('/')?.split_once('/')? {
                     (id, "curve") => Some(serde_json::json!(history::curve(&logs, id)?).to_string()),
@@ -93,7 +150,12 @@ pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, op
                     }?.to_string()),
                     (id, "swings") => Some(serde_json::json!(history::swings(&logs, id)?).to_string()),
                     (id, "review") => {
-                        let (ctx, rows) = (live::due::Ctx::load(&expected), store.rows.lock().unwrap().clone());
+                        let ctx = live::due::Ctx::load(&expected);
+                        let mut rows = store.rows();
+                        if let Some(acc) = history::battle_account(&logs, id) {
+                            let default_id = rows.iter().filter_map(|r| Some((r.id.as_str(), r.account?))).max_by(|a, b| a.0.cmp(b.0)).map(|(_, a)| a);
+                            rows.retain(|r| r.account == Some(acc) || (r.account.is_none() && Some(acc) == default_id));
+                        }
                         Some(serde_json::json!(history::review(&logs, id, &replays, &results, &rows, ctx.as_ref())?).to_string())
                     }
                     _ => None,
@@ -143,6 +205,7 @@ pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, op
     loop {
         match queued.take().or_else(|| new_battle(game_dir, &mut seen)) {
             Some((file, arena)) => {
+                region = resolve_region(game_dir, forced_region, region);
                 let current = arena.date_time.clone();
                 settle.current = replay_stamp(current.as_deref().unwrap_or_default());
                 // A touched file or half-written replacement must not restart the same log.
@@ -166,11 +229,12 @@ pub(crate) async fn serve(game_dir: &Path, region: game::Region, data: &Path, op
     }
 }
 
-/// recent.jsonl, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
+/// `recent.jsonl`, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
 /// connection at a time, so /battle and /live would hang behind it.
 pub(crate) struct Recent {
     store: Mutex<Store>,
     rows: Mutex<Vec<Row>>,
+    seen: Option<Arc<seen::Table>>,
     /// Set when the startup sync is done; until then a request that found the lock free would do that long sync itself.
     ready: AtomicBool,
     /// The store's, read while a sync holds its lock.
@@ -179,7 +243,8 @@ pub(crate) struct Recent {
 
 impl Recent {
     pub(crate) fn open(store: Store) -> Self {
-        Self { rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), store: Mutex::new(store), ready: AtomicBool::new(false) }
+        let seen = store.seen_table();
+        Self { rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
     }
 
     /// Takes the finished replays without a row into `store` (this one's, locked), then into the copy.
@@ -227,14 +292,52 @@ impl Recent {
 
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the summary, every random battle with its verdict, and the ships in them. Expected values and ships
-/// only from disk: no download here.
-fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str) -> serde_json::Value {
+/// only from disk: no download here. When `rows` span multiple accounts, `account` selects one (defaulting to the
+/// account of the most recent battle).
+fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
         recent.sync(&mut store, replays, &data.join("live-log"));
     }
-    let rows = recent.rows();
+    let all_rows: Vec<Row> = recent
+        .rows()
+        .into_iter()
+        .filter(|r| !(r.mode == "pvp" && recent.seen.as_ref().is_some_and(|s| s.has_bots(&r.id))))
+        .collect();
+    // Collect distinct accounts, ordered newest battle first so accounts[0] is the default.
+    let mut by_acc: std::collections::HashMap<i64, (String, Option<game::Region>, String)> = std::collections::HashMap::new();
+    for r in &all_rows {
+        let Some(id) = r.account else { continue };
+        let name = r.name.as_deref().unwrap_or("");
+        let reg = r.region.or_else(|| game::Region::from_account(id));
+        match by_acc.get_mut(&id) {
+            Some((last_id, prev_reg, prev_name)) => {
+                if r.id > *last_id {
+                    last_id.clone_from(&r.id);
+                    if reg.is_some() {
+                        *prev_reg = reg;
+                    }
+                    if !name.is_empty() {
+                        *prev_name = name.to_string();
+                    }
+                } else if prev_name.is_empty() && !name.is_empty() {
+                    *prev_name = name.to_string();
+                }
+            }
+            None => {
+                by_acc.insert(id, (r.id.clone(), reg, name.to_string()));
+            }
+        }
+    }
+    let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
+    accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let default_id = accounts.first().map(|a| a.0);
+    let selected = account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id);
+    let rows: Vec<Row> = match selected {
+        Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
+        None => all_rows,
+    };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
     let summary = summary::summary(&rows, now, &expected);
     let pvp = rows.iter().filter(|r| r.mode == "pvp");
@@ -251,7 +354,14 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     let (p, n) = (&recent.progress, Ordering::Relaxed);
     let sync = syncing.then(|| serde_json::json!({ "done": p.done.load(n), "total": p.total.load(n) }));
     let portrait = radar_core::recent::portrait::portrait(&rows);
-    serde_json::json!({ "summary": summary, "battles": battles, "ships": ships, "portrait": portrait, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p) })
+    let accounts_json: Vec<serde_json::Value> = accounts
+        .iter()
+        .map(|(id, _, reg, name)| {
+            let label = if name.is_empty() { id.to_string() } else { name.clone() };
+            serde_json::json!({ "id": id, "region": reg, "name": label })
+        })
+        .collect();
+    serde_json::json!({ "summary": summary, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json() })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -352,7 +462,7 @@ mod tests {
             store.progress.done.store(3, Ordering::Relaxed);
             store.progress.total.store(85, Ordering::Relaxed);
         }
-        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00");
+        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00", None);
         std::fs::remove_dir_all(&data).unwrap();
         body
     }
@@ -415,5 +525,78 @@ mod tests {
     fn local_now_is_a_stamp() {
         let now = local_now();
         assert_eq!((now.len(), &now[4..5], &now[10..11]), (19, "-", "T"), "{now}");
+    }
+
+    #[test]
+    fn resolve_region_follows_preferences_unless_forced() {
+        let game = std::env::temp_dir().join(format!("potato-radar-region-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("preferences.xml"), "<active_server>WOWS ASIA</active_server>").unwrap();
+        assert_eq!(resolve_region(&game, None, game::Region::Ru), game::Region::Asia);
+        std::fs::write(game.join("preferences.xml"), "<active_server>WOWS EU</active_server>").unwrap();
+        assert_eq!(resolve_region(&game, None, game::Region::Asia), game::Region::Eu);
+        assert_eq!(resolve_region(&game, Some(game::Region::Na), game::Region::Eu), game::Region::Na);
+        std::fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn recent_separates_accounts_and_defaults_to_latest() {
+        let data = std::env::temp_dir().join(format!("potato-radar-multi-acct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let (rows_text, expected) = fixture_rows();
+        let mut rows: Vec<Row> = rows_text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        // First 2 rows -> EU (676290577, older), rest -> ASIA (2031646775, newer)
+        for (i, r) in rows.iter_mut().enumerate() {
+            if i < 2 {
+                (r.account, r.region, r.name) = (Some(676_290_577), Some(game::Region::Eu), Some("gabaleuro".into()));
+            } else {
+                (r.account, r.region, r.name) = (Some(2_031_646_775), Some(game::Region::Asia), Some("gabale".into()));
+            }
+        }
+        let text: String = rows.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect();
+        std::fs::write(data.join("recent.jsonl"), text).unwrap();
+        std::fs::write(data.join("expected.json"), expected).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        store.ready.store(true, Ordering::Release);
+
+        let default_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
+        assert_eq!(default_ans["account"], 2_031_646_775);
+        assert_eq!(default_ans["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(default_ans["accounts"][0]["id"], 2_031_646_775);
+        assert_eq!(default_ans["accounts"][1]["id"], 676_290_577);
+        assert_eq!(default_ans["battles"].as_object().unwrap().len(), 65);
+
+        let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(676_290_577));
+        assert_eq!(eu_ans["account"], 676_290_577);
+        assert_eq!(eu_ans["battles"].as_object().unwrap().len(), 2);
+        assert_eq!(split_account_query("/recent?account=676290577"), ("/recent", Some(676_290_577)));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn recent_filters_out_bot_filled_random_battles_known_in_seen() {
+        let data = std::env::temp_dir().join(format!("potato-radar-recent-bots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let (rows_text, expected) = fixture_rows();
+        let mut lines: Vec<&str> = rows_text.lines().collect();
+        let bot_row: Row = serde_json::from_str(lines[0]).unwrap();
+        lines.truncate(3);
+        std::fs::write(data.join("recent.jsonl"), lines.join("\n") + "\n").unwrap();
+        std::fs::write(data.join("expected.json"), expected).unwrap();
+        // Mark the first row's id as having a bot seat in seen.jsonl
+        std::fs::write(
+            data.join(seen::FILE),
+            format!("{{\"id\":\"{}\",\"win\":true,\"p\":[[-1000001,1,1,100,1000,1,600],[2007854337,1,1,200,2000,1,600]]}}\n", bot_row.id),
+        )
+        .unwrap();
+        let table = Arc::new(seen::Table::open(data.join(seen::FILE)));
+        let store = Recent::open(Store::open(data.join("recent.jsonl")).with_seen(table));
+        store.ready.store(true, Ordering::Release);
+        let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
+        assert_eq!(ans["battles"].as_object().unwrap().len(), 2);
+        assert!(!ans["battles"].as_object().unwrap().contains_key(&bot_row.id));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

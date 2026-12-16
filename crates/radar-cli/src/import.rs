@@ -46,6 +46,9 @@ pub(crate) struct Status {
     total: AtomicUsize,
     /// The battles of this run without a log yet.
     waiting: Mutex<Vec<String>>,
+    /// How the last run ended: filled, skipped, left for later. A click that finds nothing to do says so here, else
+    /// the row in 设置 looked as if the click had not landed (a user's serve.log, 2026-12-16).
+    last: Mutex<Option<[usize; 3]>>,
 }
 
 impl Status {
@@ -57,6 +60,11 @@ impl Status {
             2 => json!({ "phase": "fill", "done": self.done.load(n), "total": self.total.load(n), "waiting": *self.waiting.lock().unwrap() }),
             _ => Value::Null,
         }
+    }
+
+    /// `import_last` of /recent: `{filled, skipped, left}` of the last run since the start, else null.
+    pub(crate) fn last_json(&self) -> Value {
+        self.last.lock().unwrap().map_or(Value::Null, |[filled, skipped, left]| json!({ "filled": filled, "skipped": skipped, "left": left }))
     }
 
     /// A click, before `run` gets to it: the /recent the window asks for right after already says that one is running.
@@ -74,9 +82,25 @@ impl Status {
 pub(crate) struct Job {
     pub(crate) id: String,
     pub(crate) file: PathBuf,
+    pub(crate) region: game::Region,
     pub(crate) players: Vec<fetch::RawPlayer>,
     /// The full mode's inputs and how many pieces of them are missing (`PlanFeed::full`).
     pub(crate) full: Option<(seat::FullInputs, usize)>,
+}
+
+/// Infers the region of one replay from its owner's account id; falls back to `fallback` and logs if absent.
+pub(crate) fn replay_region(file: &Path, fallback: game::Region, id: &str) -> game::Region {
+    // the China server's ids are not in WG's ranges: a China client's replays stay China
+    if fallback == game::Region::Cn {
+        return fallback;
+    }
+    match replay::owner_account(file).and_then(game::Region::from_account) {
+        Some(r) => r,
+        None => {
+            eprintln!("{id}: 录像头里没有账号编号，沿用区服 {:?}", fallback);
+            fallback
+        }
+    }
 }
 
 /// (arena JSON, packet stream) of a finished replay: `replay::read`, or a test's.
@@ -143,7 +167,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     let mut todo: Vec<(String, PathBuf)> = recent
         .rows()
         .iter()
-        .filter(|r| r.mode == "pvp" && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && !["jsonl", "pack"].iter().any(|x| logs.join(format!("{}.{x}", r.id)).exists()))
+        .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked") && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && !["jsonl", "pack"].iter().any(|x| logs.join(format!("{}.{x}", r.id)).exists()))
         .filter_map(|r| Some((r.id.clone(), files.get(&r.id)?.clone())))
         .collect();
     // oldest first: a battle's seats read the battles of the 90 minutes before it from their logs
@@ -154,6 +178,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     status.phase.store(2, Ordering::Relaxed);
     eprintln!("导入录像：读录像 {:.1}s，{} 局待补", started.elapsed().as_secs_f64(), todo.len());
     if todo.is_empty() {
+        *status.last.lock().unwrap() = Some([0, 0, 0]);
         return Ok(0);
     }
 
@@ -227,6 +252,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
         status.finished(id);
     }
     eprintln!("导入录像完成：补了 {filled} 局，跳过 {skipped} 局，{} 局没查到战绩，{:.0}s", left.len(), started.elapsed().as_secs_f64());
+    *status.last.lock().unwrap() = Some([filled, skipped, left.len()]);
     Ok(left.len())
 }
 
@@ -236,44 +262,47 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
 async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, read: &Arc<Read>, only_random: bool) -> Result<Option<Job>> {
     let began = Instant::now();
     let (read, path) = (read.clone(), file.to_path_buf());
-    let (arena, _) = tokio::task::spawn_blocking(move || read(&path)).await??;
+    let (arena, stream) = tokio::task::spawn_blocking(move || read(&path)).await??;
     let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
-    if only_random && !arena.random() {
-        anyhow::bail!("不是随机战");
+    if only_random && !arena.recorded() {
+        anyhow::bail!("不是纯真人随机战或排位");
     }
-    live::Defs::load(&cfg.models.join("defs"), arena.client_version_from_xml.as_deref().context("录像里没有客户端版本")?)?;
+    let defs = live::Defs::load(&cfg.models.join("defs"), arena.client_version_from_xml.as_deref().context("录像里没有客户端版本")?)?;
+    let region = replay_region(file, cfg.region, id);
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     // read again for every battle: a battle played meanwhile has written to it
     let file_of = cfg.data.join("players.json");
     let mut cache = tokio::task::spawn_blocking(move || cache::PlayerCache::load(Some(file_of))).await?;
-    let plan = cache.plan(cfg.region, &names, cfg.opts, cache::KEEP_SECS);
+    let mut plan = cache.plan(region, &names, cfg.opts, cache::KEEP_SECS);
+    // everyone by the id in the replay's roster: no name search (none at all on the China server)
+    plan.know(&live::replay::accounts(defs, &stream));
     let asked = plan.need_stats.iter().filter(|n| **n).count();
     let mut players = plan.players.clone();
     let before = clients.vortex.started();
-    fetch::fetch_progressive(clients, cfg.region, &plan, cfg.opts, |i, update| players[i].apply(update)).await;
+    fetch::fetch_progressive(clients, region, &plan, cfg.opts, |i, update| players[i].apply(update)).await;
     let mut full = None;
     if cfg.opts.mode == Mode::Full {
-        if let Some(got) = full_inputs(clients, cfg.region, &players, cfg.opts, cfg.data.join("clans.json"), &FULL_TRIES).await {
+        if let Some(got) = full_inputs(clients, region, &players, cfg.opts, cfg.data.join("clans.json"), &FULL_TRIES).await {
             for (i, update) in got.filled {
                 players[i].apply(update);
             }
             full = Some((got.inputs, got.missing));
         }
     }
-    cache.store(cfg.region, &plan, &players, cfg.opts, true);
+    cache.store(region, &plan, &players, cfg.opts, true);
     if let Err(e) = cache.save() {
         eprintln!("玩家缓存保存失败: {e:#}");
     }
     let (requests, secs) = (clients.vortex.started() - before, began.elapsed().as_secs_f64());
     if requests > 0 {
-        eprintln!("{id}: 导入查了 {asked} 人，{requests} 个请求，{secs:.1}s，每秒 {:.2} 个", requests as f64 / secs);
+        eprintln!("{id}: 导入查了 {asked} 人（{:?}），{requests} 个请求，{secs:.1}s，每秒 {:.2} 个", region, requests as f64 / secs);
     }
     let failed: Vec<_> = players.iter().filter(|p| p.status == fetch::Status::Unavailable && p.transient).collect();
     if let Some(p) = failed.first() {
         eprintln!("{id}: {} 人没查到（{}），这一局稍后再试", failed.len(), p.error.as_deref().unwrap_or("原因不明"));
         return Ok(None);
     }
-    Ok(Some(Job { id: id.into(), file: file.into(), players, full }))
+    Ok(Some(Job { id: id.into(), file: file.into(), region, players, full }))
 }
 
 /// One battle's log (`run_through`), written in `stage` and moved into live-log whole, so nothing ever reads half of it.
@@ -333,7 +362,7 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job) -> Result<(PathBuf, i64)> {
     // the tables as they are on disk: the program keeps them up to date at every start
     let (catalog, expected_file) = (ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))), cfg.data.join("expected.json"));
     let expected = expected::cached(&expected_file).unwrap_or_default();
-    let mut view = battle::build(&arena, cfg.region, job.players, &catalog, &expected);
+    let mut view = battle::build(&arena, job.region, job.players, &catalog, &expected);
     let logs = cfg.data.join("live-log");
     let session = seat::Session::from_history(&logs, &cfg.data.join("history-results.json"), &expected, &view.date_time);
     let personal = cfg.personal.then_some(cfg.data.as_path());
@@ -449,16 +478,22 @@ mod tests {
         row(&format!("{today}_000006"), "pvp");
         std::fs::write(logs.join(format!("{today}_000006.pack")), "").unwrap();
         std::fs::write(data.join("recent.jsonl"), rows).unwrap();
+        let mut players = cache::PlayerCache::load(Some(data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Asia, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
         let recent = Arc::new(Recent::open(store::Store::open(data.join("recent.jsonl"))));
         let cfg = Cfg { models: data.join("models"), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: vec![replays], plans: None, blame: None, data };
         (Arc::new(cfg), recent, ids)
     }
 
-    /// The arena of a fake replay: bots only, so nobody is looked up; the battle `old` is of client 14.9.
+    /// The arena of a fake replay: cached human player, so nobody is looked up; the battle `old` is of client 14.9.
     fn read(old: String) -> Arc<Read> {
         Arc::new(move |file: &Path| {
             let version = if file.to_string_lossy().contains(&old) { "14,9,0,1" } else { "15,11,0,1" };
-            Ok((json!({ "vehicles": [{ "id": 1, "name": ":bot:", "relation": 0, "shipId": 4279154384u64 }], "matchGroup": "pvp", "clientVersionFromXml": version }), Vec::new()))
+            Ok((json!({ "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }], "matchGroup": "pvp", "playersPerTeam": 12, "clientVersionFromXml": version }), Vec::new()))
         })
     }
 
@@ -542,10 +577,80 @@ mod tests {
             let map = if per_team == 1 { "spaces/00_CO_ocean" } else { "spaces/46_Estuary" };
             Ok((
                 json!({
-                    "vehicles": [{ "id": 1, "name": ":Bot_01:", "relation": 0, "shipId": 4279154384u64 }],
+                    "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
                     "matchGroup": "pvp",
                     "playersPerTeam": per_team,
                     "mapName": map,
+                    "clientVersionFromXml": "15,11,0,1"
+                }),
+                Vec::new(),
+            ))
+        });
+        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        kick.send(()).unwrap();
+        until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
+        task.abort();
+        assert_eq!(*seen.lock().unwrap(), [ids[0].clone(), ids[2].clone()]);
+        assert!(!cfg.data.join("live-log").join(format!("{}.jsonl", ids[1])).exists());
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ranked_battle_is_imported() {
+        let (cfg, _, ids) = folder("ranked");
+        // the second battle is a ranked one, in its row and in its replay
+        let file = cfg.data.join("recent.jsonl");
+        let rows: String = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let mut r: Value = serde_json::from_str(l).unwrap();
+                if r["id"] == json!(ids[1]) {
+                    r["mode"] = json!("ranked");
+                }
+                format!("{r}\n")
+            })
+            .collect();
+        std::fs::write(&file, rows).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(file)));
+        let (state, marker, status) = (Arc::new(Mutex::new(Served::default())), marker(&cfg.data), Arc::new(Status::default()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
+        let ranked_id = ids[1].clone();
+        let read: Arc<Read> = Arc::new(move |file: &Path| {
+            let (group, per_team) = if file.to_string_lossy().contains(&ranked_id) { ("ranked", 7) } else { ("pvp", 12) };
+            Ok((json!({ "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }], "matchGroup": group, "playersPerTeam": per_team, "mapName": "spaces/46_Estuary", "clientVersionFromXml": "15,11,0,1" }), Vec::new()))
+        });
+        let task = tokio::spawn(run(cfg.clone(), recent, state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        kick.send(()).unwrap();
+        until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
+        until(|| status.last_json() == json!({ "filled": 3, "skipped": 0, "left": 0 })).await;
+        // a second click finds nothing left, and says so
+        kick.send(()).unwrap();
+        until(|| status.last_json() == json!({ "filled": 0, "skipped": 0, "left": 0 })).await;
+        task.abort();
+        assert_eq!(*seen.lock().unwrap(), ids);
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bot_padded_random_battle_is_not_imported() {
+        let (cfg, recent, ids) = folder("bot_padded");
+        let (state, marker, status) = (Arc::new(Mutex::new(Served::default())), marker(&cfg.data), Arc::new(Status::default()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
+        let bot_id = ids[1].clone();
+        let read: Arc<Read> = Arc::new(move |file: &Path| {
+            let mut vehicles = vec![json!({ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 })];
+            if file.to_string_lossy().contains(&bot_id) {
+                vehicles.push(json!({ "id": 2, "name": ":Bot_01:", "relation": 2, "shipId": 4279154384u64 }));
+            }
+            Ok((
+                json!({
+                    "vehicles": vehicles,
+                    "matchGroup": "pvp",
+                    "playersPerTeam": 12,
+                    "mapName": "spaces/46_Estuary",
                     "clientVersionFromXml": "15,11,0,1"
                 }),
                 Vec::new(),
@@ -572,6 +677,31 @@ mod tests {
         assert!(taken.is_ok_and(|job| job.is_some_and(|j| j.id == ids[0] && j.players.len() == 1)));
         assert_eq!(clients.vortex.started(), 0);
         std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[test]
+    fn replay_region_infers_from_header_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-import-region-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |blocks: &[&[u8]]| {
+            let mut out = vec![0x12, 0x32, 0x34, 0x11];
+            out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+            for b in blocks {
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            out
+        };
+        let (eu, asia, none) = (dir.join("eu.wowsreplay"), dir.join("asia.wowsreplay"), dir.join("none.wowsreplay"));
+        std::fs::write(&eu, make(&[b"{}", b"{}", b"676290577.2672910269405981"])).unwrap();
+        std::fs::write(&asia, make(&[b"{}", b"{}", b"2031646775.2257840335098075"])).unwrap();
+        std::fs::write(&none, make(&[b"{}"])).unwrap();
+        assert_eq!(replay_region(&eu, game::Region::Asia, "eu"), game::Region::Eu);
+        assert_eq!(replay_region(&asia, game::Region::Eu, "asia"), game::Region::Asia);
+        assert_eq!(replay_region(&none, game::Region::Na, "none"), game::Region::Na);
+        assert_eq!(replay_region(&asia, game::Region::Cn, "cn"), game::Region::Cn);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The same stream through the live path (a file that grows piece by piece, polled after each) and through the
@@ -633,7 +763,7 @@ mod tests {
             let (arena, _) = replay::read(&file).unwrap();
             let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
             let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
-            let job = Job { id: id.clone(), file, players: players.plan(game::Region::Asia, &names, fetch::Options::default(), u64::MAX).players, full: None };
+            let job = Job { id: id.clone(), file, region: game::Region::Asia, players: players.plan(game::Region::Asia, &names, fetch::Options::default(), u64::MAX).players, full: None };
             let started = Instant::now();
             match run_through(&cfg, &Path::new(&out).join(&id), job) {
                 Ok(_) => eprintln!("{id}: {:.2}s", started.elapsed().as_secs_f64()),

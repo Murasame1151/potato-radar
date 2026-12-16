@@ -126,7 +126,7 @@ pub async fn refresh(http: &Http, region: Region, file: &Path) -> Result<Table> 
         Region::Asia => "asia",
         Region::Eu => "eu",
         Region::Na => "com",
-        Region::Ru => bail!("ShipTool 没有俄服的数据"),
+        Region::Ru | Region::Cn => bail!("ShipTool 没有莱服和国服的数据"),
     };
     let home = http.text(SITE).await?;
     let index = Regex::new(r#"src="/(assets/index-[\w-]+\.js)""#)?.captures(&home).context("ShipTool 首页里没找到脚本")?[1].to_string();

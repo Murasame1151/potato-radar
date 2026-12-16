@@ -135,9 +135,14 @@ pub(super) fn parse_recent(v: &Value) -> Option<Recent> {
     if pvp["battle"].as_bool() != Some(true) || battles == 0 {
         return None;
     }
+    let days = v["data"]["recentInfo"].as_array().map_or(0, |d| d.len() as u32);
+    // an account Yuyuko has just started tracking reports its whole career as one day
+    if battles > 200 * u64::from(days.max(1)) {
+        return None;
+    }
     let avg = &pvp["battleInfo"]["avgInfo"];
     Some(Recent {
-        days: v["data"]["recentInfo"].as_array().map_or(0, |d| d.len() as u32),
+        days,
         battles,
         win_rate: avg["win"].as_f64().unwrap_or(0.0),
         avg_damage: avg["damage"].as_f64().unwrap_or(0.0),
@@ -211,5 +216,8 @@ mod tests {
         let r = parse_recent(&ok).unwrap();
         assert_eq!((r.days, r.battles, r.pr), (5, 17, Some(1874.0)));
         assert!(parse_recent(&serde_json::json!({"code": 412, "data": {}})).is_none());
+        // 7050205088 (China) on 2026-12-16: one day, 8,627 battles = his career
+        let career = serde_json::json!({"code": 200, "data": {"recentInfo": [{}], "battleTypeInfoList": {"PVP": {"battle": true, "prInfo": {"value": 817}, "battleInfo": {"battleInfo": {"battle": 8627}, "avgInfo": {"win": 50.25, "damage": 40000}}}}}});
+        assert!(parse_recent(&career).is_none());
     }
 }

@@ -394,6 +394,21 @@
 "{} はマッチ記録なし。",
 "{} 沒記分房優劣。"
 ],
+"{} 等": [
+"{} & more",
+"{} ほか",
+"{} 等"
+],
+"{} 血量 {:.0}%→{:.0}%": [
+"{} HP {:.0}%→{:.0}%",
+"{} HP {:.0}%→{:.0}%",
+"{} 血量 {:.0}%→{:.0}%"
+],
+"{} 血量 {:.0}%→{:.0}%(刚点亮)": [
+"{} HP {:.0}%→{:.0}% (just spotted)",
+"{} HP {:.0}%→{:.0}%(初発見)",
+"{} 血量 {:.0}%→{:.0}%(剛點亮)"
+],
 "{} 血量 {}→{}{}": [
 "{} HP {}→{}{}",
 "{} HP {}→{}{}",
@@ -444,6 +459,11 @@
 "{}与ダメ {} : {}、平均生存 {} : {}",
 "{}傷害 {} : {}，平均存活 {} : {}"
 ],
+"{}局 胜率 {rate}": [
+"{} games, WR {rate}",
+"{}戦 勝率 {rate}",
+"{}場 勝率 {rate}"
+],
 "{}打出": [
 "{} burst",
 "{}で記録",
@@ -458,6 +478,11 @@
 "{} lit",
 "{}で着火",
 "{}點火"
+],
+"{}第{r}段": [
+"{} rank {r}",
+"{}ランク{r}",
+"{}第{r}段"
 ],
 "{}线{word}": [
 "{} line {word}",
@@ -709,6 +734,11 @@
 "金",
 "五"
 ],
+"亚服": [
+"ASIA",
+"アジア",
+"亞服"
+],
 "亚服中文": [
 "Asia ZH",
 "ASIA中国語",
@@ -838,6 +868,11 @@
 "Top Spotter",
 "偵察王",
 "偵察尖兵"
+],
+"俄服": [
+"RU",
+"ロシア",
+"俄服"
 ],
 "俄服暂不支持": [
 "RU server unsupported",
@@ -1034,6 +1069,16 @@
 "逆転キャリー",
 "力挽狂瀾"
 ],
+"加权场均": [
+"Blend Avg",
+"加重平均",
+"加權場均"
+],
+"加权胜率": [
+"Blend WR",
+"加重勝率",
+"加權勝率"
+],
 "加群反馈 274187814": [
 "GitHub",
 "GitHub",
@@ -1094,15 +1139,35 @@
 "ソロ",
 "單排"
 ],
+"单野场均": [
+"Solo Avg",
+"ソロ平均",
+"單排場均"
+],
+"单野场次": [
+"Solo Games",
+"ソロ戦闘数",
+"單排場數"
+],
 "单野满100场且胜率不到50%，总胜率却比单野高出至少5个点，多半靠车队带。": [
 "100+ solo games under 50% WR, yet overall WR is 5+ pts higher — likely div-carried.",
 "ソロ100戦以上かつ勝率50%未満なのに、総勝率が5pt以上高い（プラ頼みの可能性大）。",
 "單排滿100場且勝率不到50%，總勝率卻比單排高出至少5個點，多半靠組隊拉起來。"
 ],
+"单野胜率": [
+"Solo WR",
+"ソロ勝率",
+"單排勝率"
+],
 "单野自己排，双排三排是车队。括号里是距下一档的分差，最高档写超出多少。": [
 "Solo = queued alone; 2-Div / 3-Div = in a division. Brackets show gap to next tier.",
 "ソロは単独、2プラ・3プラは分艦隊。括弧内は次ランクまでの差、最上位は超過分。",
 "單排自己排，雙排三排是分艦隊。括號裡是距下一檔的分差，最高檔寫超出多少。"
+],
+"单野裸经验": [
+"Solo Base XP",
+"ソロ基本EXP",
+"單排基本經驗"
 ],
 "占": [
 "Take",
@@ -1123,6 +1188,11 @@
 "History",
 "戦歴",
 "歷史"
+],
+"历届排位": [
+"Past Seasons",
+"過去シーズン",
+"歷屆排名戰"
 ],
 "原因不明": [
 "unknown reason",
@@ -1291,8 +1361,18 @@
 ],
 "国服": [
 "CN",
-"CN中国語",
+"CN",
 "陸服"
+],
+"国服、莱服或装在别处的客户端没被找到时，点这里选游戏的安装文件夹(里面有 WorldOfWarships.exe)。把本程序放进游戏文件夹里也能自动认出。": [
+"If your client (China, Lesta, or installed elsewhere) isn't found, click to choose the game's install folder (the one with WorldOfWarships.exe). Putting this program inside the game folder also works.",
+"国服・Lesta・別の場所に入れたクライアントが見つからない時は、ここでゲームのインストール先（WorldOfWarships.exe がある所）を選択。本プログラムをゲームフォルダに置いても自動認識します。",
+"陸服、萊服或裝在別處的客戶端沒被找到時，點這裡選遊戲的安裝資料夾（裡面有 WorldOfWarships.exe）。把本程式放進遊戲資料夾裡也能自動認出。"
+],
+"国服只能按录像里的账号编号查，名单还没读到": [
+"China server: looked up by the replay's account IDs; roster not read yet",
+"国服はリプレイのアカウントIDで検索、名簿未読込",
+"陸服只能按錄像裡的帳號編號查，名單還沒讀到"
 ],
 "地图": [
 "Maps",
@@ -2044,6 +2124,16 @@
 "戦績サービス接続失敗：テスト障害",
 "戰績服務連線失敗：模擬故障"
 ],
+"手动选择": [
+"Pick manually",
+"手動選択",
+"手動選擇"
+],
+"手动选的": [
+"Picked manually",
+"手動選択",
+"手動選的"
+],
 "手热": [
 "Overperforming",
 "絶好調",
@@ -2104,6 +2194,21 @@
 "タンク中",
 "扛線"
 ],
+"折算PR": [
+"Converted PR",
+"換算PR",
+"折算PR"
+],
+"折算胜率": [
+"Converted WR",
+"換算勝率",
+"折算勝率"
+],
+"折算裸经验": [
+"Converted Base XP",
+"換算基本EXP",
+"折算基本經驗"
+],
 "拐点": [
 "Swings",
 "転換点",
@@ -2144,10 +2249,50 @@
 "鉄壁の盾",
 "挨打王"
 ],
+"排位": [
+"Ranked",
+"ランク戦",
+"排名戰"
+],
 "排位为未开发功能，可能不准": [
 "Ranked is experimental; odds may be off",
 "ランク戦は未検証機能のため不正確な場合あり",
 "排名戰為未開發功能，可能不準"
+],
+"排位场均": [
+"Ranked Avg",
+"ランク平均",
+"排名戰場均"
+],
+"排位场次": [
+"Ranked Games",
+"ランク戦闘数",
+"排名戰場數"
+],
+"排位数据，只在排位局显示。段位能靠场数堆，看同一联赛里的胜率和裸经验更靠谱。场次红字表示本船排位不到20局，已用单野补齐。胜率和裸经验是换算到随机战刻度的数；点开看「折算胜率」「折算PR」，就是胜率预测用的数。": [
+"Ranked stats, shown in Ranked only. Rank can be ground out; WR and base XP within one league say more. Red games: under 20 Ranked games on this ship, topped up with Solo. WR and base XP are on the Random scale; open the row for Converted WR and Converted PR, the numbers the win odds use.",
+"ランク戦の数値、ランク戦でのみ表示。ランクは戦闘数で上げられるので、同じリーグ内の勝率と基本EXPの方が当てになる。戦闘数が赤＝本艦のランク戦が20戦未満でソロで補完。勝率と基本EXPはランダム戦の尺度に換算した値。行を開くと「換算勝率」「換算PR」が見られ、勝率予測はこの値を使う。",
+"排名戰數據，只在排名戰顯示。段位能靠場數堆，看同一聯賽裡的勝率和基本經驗更可靠。場數紅字表示本船排名戰不到20場，已用單排補齊。勝率和基本經驗是換算到隨機戰刻度的數字；點開看「折算勝率」「折算PR」，就是勝率預測用的數字。"
+],
+"排位测试版：本船＝这条船的排位战绩，排位不到20局时按20局单野补齐加权；联赛＝近两年打过的最高联赛（金银铜着色）的场次和胜率，不到20局灰字；裸经验＝排位平均裸经验，不含高级账号加成。胜率和裸经验已按排位和随机战的排名对应换算到随机战的刻度，可以照随机战的颜色看；评分、大佬等标签和胜率预测也用换算后的数。场均伤害和联赛胜率是原始数。": [
+"Ranked test build. Ship = this ship's Ranked stats, topped up with 20 Solo games while it has under 20. League = best league of the last 2 years (gold/silver/bronze), its games and WR; grey under 20. Base XP = Ranked average, no premium bonus. WR and base XP are converted to the Random scale by matching Ranked and Random percentiles, so the Random colour bands apply; the rating, tags like Unicum and the win odds use the converted numbers too. Average damage and league WR are raw.",
+"ランク戦テスト版。本艦＝この艦のランク戦成績、20戦未満はソロ20戦分で補って加重。リーグ＝直近2年の最高リーグ（金銀銅で色分け）の戦闘数と勝率、20戦未満は灰色。基本EXP＝ランク戦平均、プレミアム補正なし。勝率と基本EXPはランク戦とランダム戦の順位の対応でランダム戦の尺度に換算済みなので、ランダム戦の色分けで読める。評価・ユニカムなどのタグと勝率予測も換算後の数値を使う。平均ダメージとリーグ勝率は生の数値。",
+"排名戰測試版：本船＝這艘船的排名戰戰績，不到20場時用20場單排補齊加權；聯賽＝近兩年打過的最高聯賽（金銀銅著色）的場數和勝率，不到20場灰字；基本經驗＝排名戰平均基本經驗，不含高級帳號加成。勝率和基本經驗已按排名戰和隨機戰的排名對應換算到隨機戰的刻度，可以照隨機戰的顏色看；評分、大佬等標籤和勝率預測也用換算後的數字。場均傷害和聯賽勝率是原始數字。"
+],
+"排位胜率": [
+"Ranked WR",
+"ランク勝率",
+"排名戰勝率"
+],
+"排位裸经验": [
+"Ranked Base XP",
+"ランク基本EXP",
+"排名戰基本經驗"
+],
+"排位：WG {method} 没查到: {e:#}": [
+"Ranked: WG {method} failed: {e:#}",
+"ランク戦: WG {method} 取得失敗: {e:#}",
+"排名戰：WG {method} 沒查到: {e:#}"
 ],
 "接连击沉": [
 "Kill Streak",
@@ -2334,6 +2479,11 @@
 "最終プレイ：今日",
 "最近一場：今天"
 ],
+"最高联赛": [
+"Best League",
+"最高リーグ",
+"最高聯賽"
+],
 "有人的战绩没查到，过一会再试": [
 "Some stats missing; retry later",
 "一部戦績の取得失敗、後で再試行",
@@ -2419,6 +2569,11 @@
 "ローカル個人補正を読込不可",
 "本機的個人修正讀不了"
 ],
+"本程序所在的文件夹": [
+"This program's folder",
+"本プログラムのフォルダ",
+"本程式所在的資料夾"
+],
 "本船": [
 "Ship",
 "本艦",
@@ -2433,6 +2588,11 @@
 "Ship Battles",
 "本艦戦闘",
 "本船場數"
+],
+"本船排位": [
+"Ship Ranked",
+"本艦ランク戦",
+"本船排名戰"
 ],
 "本船胜率": [
 "Ship WR",
@@ -2468,6 +2628,11 @@
 "Next {}",
 "翌日 {}",
 "次日 {}"
+],
+"欧服": [
+"EU",
+"欧州",
+"歐服"
 ],
 "止于 {}": [
 "Ended at {}",
@@ -2528,6 +2693,11 @@
 "Each cap's value: Take = WR gain if captured; Lose = WR drop if lost. Bigger swing = higher priority.",
 "各陣地の価値：確保＝占領で上がる勝率、喪失＝奪われて下がる勝率。数値が大きいほど重要。",
 "每個點值多少：「佔」是拿下漲多少勝率，「丟」是被對面拿走掉多少。數越大越該搶。"
+],
+"每个赛季打到的最高联赛和段位、场次、胜率、场均伤害，新的在上。各赛季船级不同，场均伤害不能跨赛季直接比。": [
+"Each season's best league and rank, games, WR and average damage, newest first. Seasons differ in tier, so damage does not compare across them.",
+"各シーズンの最高リーグとランク、戦闘数、勝率、平均ダメージ。新しい順。シーズンごとに艦のTierが違うので、平均ダメージはシーズン間で比べられない。",
+"每個賽季打到的最高聯賽和段位、場數、勝率、場均傷害，新的在上。各賽季船級不同，場均傷害不能跨賽季直接比。"
 ],
 "每个车队只标一人：把他换成同船平均水平，开局胜率变动最大，是这支车队最关键的人。": [
 "One per div: replacing this player with an average player in the same ship shifts opening WR the most—the div's key player.",
@@ -2629,6 +2799,11 @@
 "力負け",
 "打不過"
 ],
+"没找到游戏，可以在下面手动选": [
+"Game not found; pick its folder below",
+"ゲーム未検出、下で手動選択できます",
+"沒找到遊戲，可以在下面手動選"
+],
 "没找到游戏，装好后重开本程序": [
 "Game not found; install and restart app",
 "ゲーム未検出、導入後に再起動してください",
@@ -2643,6 +2818,11 @@
 "Nothing new; nothing changed",
 "新規データなし、変更なし",
 "沒有新東西，什麼都沒動"
+],
+"没有要补的局 · 再查 ›": [
+"Nothing to fill · Check again ›",
+"補完対象なし · 再確認 ›",
+"沒有要補的場次 · 再查 ›"
 ],
 "没查到更新信息": [
 "No update info found",
@@ -2733,6 +2913,11 @@
 "SS",
 "潜水",
 "潛艇"
+],
+"点一下切换账号。战绩页和历史页只显示当前选中账号的对局，默认是最近打过一局的那个号。": [
+"Click to switch account. Stats and History show only the selected account's battles (defaults to the most recent).",
+"クリックでアカウント切替。戦績と履歴は選択中のアカウントの戦闘のみ表示（既定は直近で戦ったアカウント）。",
+"點一下切換帳號。戰績頁與歷史頁只顯示目前選中帳號的對局，預設為最近打過一場的帳號。"
 ],
 "点一下把本程序记下的个人数据（近期战绩、每局的记录、个人修正、设置）存成一个压缩包，方便换电脑或备份。能重新拉取的玩家缓存和船表不在里面。": [
 "Packs your personal data (recent stats, battle logs, personal calibration, settings) into a zip for backup or moving PCs. Excludes cache & ship table.",
@@ -2853,6 +3038,11 @@
 "Slight edge turned into an L",
 "やや有利な部屋を逆転負けに変えてしまった",
 "開局佔點上風，打著打著變下風"
+],
+"白银": [
+"Silver",
+"シルバー",
+"白銀"
 ],
 "知道了": [
 "Got it",
@@ -3024,6 +3214,11 @@
 "総合PR 2100以上のユニカム帯。実力が高く、敵なら優先して警戒・集中砲火、味方なら連携したい相手。",
 "綜合分滿2100，達到紫表水準。硬實力很強，在敵方優先盯防集火，在我方值得配合。"
 ],
+"美服": [
+"NA",
+"北米",
+"美服"
+],
 "翻盘": [
 "Clutch",
 "逆転",
@@ -3033,6 +3228,21 @@
 "Throw",
 "暗転",
 "翻車"
+],
+"联赛": [
+"League",
+"リーグ",
+"聯賽"
+],
+"联赛场次": [
+"League Games",
+"リーグ戦闘数",
+"聯賽場數"
+],
+"联赛胜率": [
+"League WR",
+"リーグ勝率",
+"聯賽勝率"
 ],
 "背锅局": [
 "Threw It",
@@ -3163,6 +3373,16 @@
 "Melted",
 "即溶け",
 "融化"
+],
+"补了 {n} 局 · 再查 ›": [
+"Filled {n} · Check again ›",
+"{n}戦を補完 · 再確認 ›",
+"補了 {n} 場 · 再查 ›"
+],
+"补了 {n} 局，{left} 局没查到 · 再补 ›": [
+"Filled {n}, {left} not fetched · Retry ›",
+"{n}戦を補完、{left}戦は未取得 · 再試行 ›",
+"補了 {n} 場，{left} 場沒查到 · 再補 ›"
 ],
 "补近 30 天的历史 ›": [
 "Fill last 30d history ›",
@@ -3694,6 +3914,11 @@
 "戻す",
 "還原"
 ],
+"还在读": [
+"loading",
+"読込中",
+"讀取中"
+],
 "还差 {}": [
 "{} away",
 "あと {}",
@@ -3769,6 +3994,11 @@
 "マッチの有利不利：プラスが有利、マイナスが不利。",
 "這場分房本身順不順：正順風，負逆風。"
 ],
+"这是录像压缩包，不是备份；解压到游戏的 replays 目录，再点「导入录像」": [
+"This is a zip of replays, not a backup. Unzip it into the game's replays folder, then click Import Replays",
+"これはリプレイのzipでバックアップではありません。ゲームのreplaysフォルダに展開してから「リプレイ取込」を押してください",
+"這是重播壓縮檔，不是備份；解壓到遊戲的 replays 目錄，再點「匯入重播」"
+],
 "这条船或全账号伤害远低于同船平均，通常存活或胜率极低。多半是挂机脚本号，整局基本不干活。": [
 "Ship or account DMG is far below ship avg, usually with very low survival or WR. Likely an AFK/bot account that does little all match.",
 "本艦または通算の与ダメが同艦平均を大きく下回り、生還率や勝率も極端に低い。放置・BOT垢の可能性が高く、試合中はほぼ機能しない。",
@@ -3793,6 +4023,11 @@
 "Tiny MM dip—who needs a carry?",
 "この程度の不利、キャリー頼みは不要",
 "這點小逆風，還需要靠隊友凱瑞？"
+],
+"这里没有 WorldOfWarships.exe，选游戏的安装文件夹": [
+"No WorldOfWarships.exe here; choose the game's install folder",
+"WorldOfWarships.exe がありません。インストール先を選択",
+"這裡沒有 WorldOfWarships.exe，選遊戲的安裝資料夾"
 ],
 "进入对局后自动显示": [
 "Shows up when a battle starts",
@@ -3843,6 +4078,11 @@
 "Pick a replay ›",
 "リプレイを選択 ›",
 "選一份重播檔 ›"
+],
+"选游戏文件夹 ›": [
+"Choose game folder ›",
+"ゲームフォルダを選択 ›",
+"選遊戲資料夾 ›"
 ],
 "逛街局": [
 "Sightseeing",
@@ -3953,6 +4193,11 @@
 "Primary",
 "最優先目標",
 "集火"
+],
+"青铜": [
+"Bronze",
+"ブロンズ",
+"青銅"
 ],
 "非常好": [
 "Great",
@@ -4073,6 +4318,11 @@
 "Advanced",
 "詳細設定",
 "進階"
+],
+"黄金": [
+"Gold",
+"ゴールド",
+"黃金"
 ],
 "，分房波动 {}，整体优劣 {}": [
 ", MM Spread {}, Net MM {}",

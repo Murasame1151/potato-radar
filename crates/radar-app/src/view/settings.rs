@@ -4,11 +4,12 @@ use super::*;
 pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let top = pen.heading(y, "设置", "");
     let (left, right, pitch) = (pen.pane.0, pen.pane.1, 48.0 + pen.hair);
-    // an English or a Traditional Chinese window names ships and maps as its game client does: their two rows are not
-    // there
+    // an English window names ships and maps in English (neither row); Traditional Chinese keeps the ship-name switch
+    // (zh_sg converted to Traditional vs zh_tw) while its maps stay English
     let lang = crate::lang::now();
-    let local = matches!(lang, Lang::Zh | Lang::Ja);
-    let height = pitch * if local { 11.0 } else { 9.0 } - pen.hair;
+    let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
+    let map_names = matches!(lang, Lang::Zh | Lang::Ja);
+    let height = pitch * (9 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
     pen.fill(left, top, right - left, height, 8.0, WHITE);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
@@ -21,7 +22,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     label(pen, "语言", row);
     choices(pen, row, Lang::ALL.map(|(which, text)| (Hit::Lang(which), text, v.prefs.lang == which)).into_iter(), v.hover);
     let rows = [
-        (Toggle::Zh, "中文船名", v.prefs.zh, "set_zh", local),
+        (Toggle::Zh, "中文船名", v.prefs.zh, "set_zh", ship_names),
         (Toggle::Karma, "显示人品", v.prefs.karma, "set_karma", true),
         (Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent", true),
     ];
@@ -31,7 +32,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     }
     // 地图名: one of three, the one in use dark and underlined as the tab on show is; Japanese or English in a
     // Japanese window, where Asia and China both stand for the Japanese name
-    if local {
+    if map_names {
         let row = next(pen);
         pen.tip(Rect::new(left, row, right - left, 48.0), "set_maps");
         label(pen, "地图名", row);
@@ -92,7 +93,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let stands = format!("v{} · {stands} ›", crate::update::running());
     pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, v.hover == Some(Hit::Check)));
     pen.next();
-    let y = games(pen, d, top + height);
+    let y = games(pen, d, v, top + height);
     advanced(pen, d, v, y)
 }
 
@@ -118,7 +119,8 @@ fn advanced(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.text(&recent::import_progress(import), right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, (16.0, 400, MUTE));
     } else {
         pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Import);
-        pen.text("补近 30 天的历史 ›", right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::Import)));
+        let done = d.recent.and_then(|g| g.answer.import_last.as_ref()).map(recent::import_done);
+        pen.text(done.as_deref().unwrap_or("补近 30 天的历史 ›"), right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::Import)));
     }
     // 录像回放 (实验): one replay, second by second
     let row = slot(pen, top, 3);
@@ -169,16 +171,25 @@ fn toggle(pen: &mut Pen, row: f32, which: Toggle, text: &str, on: bool, tip: &'s
     pen.check(Rect::new(right - 36.0, row + 14.0, 20.0, 20.0), 2.0, on);
 }
 
-/// 游戏目录: the installs found; with more than one, a click picks the one to follow.
-fn games(pen: &mut Pen, d: &Lists, y: f32) -> f32 {
+/// 游戏目录: the installs found; with more than one, a click picks the one to follow. Under them a row that picks a
+/// folder by hand (the China server's and Lesta's clients are not found by themselves).
+fn games(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let many = d.games.len() > 1;
     let top = pen.heading(y, "游戏目录", if many { "找到多个，点一下换" } else { "" });
     let (left, right, pitch) = (pen.pane.0, pen.pane.1, 60.0 + pen.hair);
     let rows = d.games.len().max(1);
-    let height = pitch * rows as f32 - pen.hair;
+    let listed = pitch * rows as f32;
+    let height = listed + 48.0;
     pen.fill(left, top, right - left, height, 8.0, WHITE);
+    let row = top + listed;
+    pen.hairline(left, row - pen.hair, right - left);
+    pen.hit(Rect::new(left, row, right - left, 48.0), Hit::GameDir);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "game_pick");
+    label(pen, "手动选择", row);
+    let note = if d.game_pick.is_empty() { "选游戏文件夹 ›" } else { d.game_pick };
+    pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), right - left - 32.0 - 110.0, Align::Right, choice(16.0, false, v.hover == Some(Hit::GameDir)));
     if d.games.is_empty() {
-        pen.text("没找到游戏，装好后重开本程序", left + 16.0, top + 18.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
+        pen.text("没找到游戏，可以在下面手动选", left + 16.0, top + 18.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
         pen.tip(Rect::new(left, top, right - left, 60.0), "game_dir");
         return top + height;
     }

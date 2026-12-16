@@ -5,7 +5,8 @@ use crate::{completed, map_id, models_dir};
 use anyhow::Result;
 use radar_core::api::Http;
 use radar_core::plan_a::{self, seat};
-use radar_core::{arena, battle, cache, expected, fetch, game, seen, ships, win};
+use radar_core::{arena, battle, cache, expected, fetch, game, live, seen, ships, win};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -38,12 +39,22 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
-    let plan = Arc::new(cache.plan(region, &names, opts, cache::KEEP_SECS));
+    let accounts = roster_ids(&arena, data, file, region).await;
+    eprintln!("录像名单里的账号编号 {} 个 | {:.1}s", accounts.len(), secs());
+    let mut plan = cache.plan(region, &names, opts, cache::KEEP_SECS);
+    plan.know(&accounts);
+    let plan = Arc::new(plan);
 
     // what the local table has seen of each account before this battle; shown for hidden profiles
     let seen = seen::before(data, &replay_stamp(arena.date_time.as_deref().unwrap_or_default()));
+    // ranked battles: the solo and ranked numbers, by account id, once they have come (`fetch::ranked`)
+    let ranked = std::cell::RefCell::new(HashMap::<String, fetch::ranked::Ranked>::new());
     let build = |players: &[fetch::RawPlayer], catalog: &ships::Catalog, expected: &expected::ExpectedMap| {
         let mut view = battle::build(&arena, region, players.to_vec(), catalog, expected);
+        for p in view.allies.players.iter_mut().chain(&mut view.enemies.players) {
+            let found = p.account_id.as_ref().and_then(|id| ranked.borrow().get(id).cloned());
+            fetch::ranked::attach(p, found);
+        }
         let ship = |id: u64| {
             let s = catalog.get(&id.to_string());
             let expected_damage = expected.get(&s.id).map_or(0.0, |e| e.damage);
@@ -67,7 +78,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     };
     let mut players = plan.players.clone();
     let lineup = first(&players, &tables);
-    *state.lock().unwrap() = Served { battle: Some(serde_json::to_string(&lineup)?), fetching: true, ..Default::default() };
+    *state.lock().unwrap() = Served { battle: Some(serde_json::to_string(&lineup)?), fetching: true, region: Some(region), ..Default::default() };
     /// `Served::fetching` goes back to false however this battle ends: the replay import waits for it.
     struct Fetching<'a>(&'a Mutex<Served>);
     impl Drop for Fetching<'_> {
@@ -76,7 +87,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         }
     }
     let _fetching = Fetching(state);
-    eprintln!("{} | {} | {} 人 | 阵容 {:.1}s", lineup.date_time, lineup.map, arena.vehicles.len(), secs());
+    eprintln!("{} | {:?} | {} | {} 人 | 阵容 {:.1}s", lineup.date_time, region, lineup.map, arena.vehicles.len(), secs());
 
     // The lookups run on their own task and report each player through this channel: rows fill while the
     // rest of this function waits for other things, and seven-day stats keep arriving after the live feed has started.
@@ -148,7 +159,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     // no roster yet, so everyone counts as solo until the live feed has read it
     let plan_a = plans.map(|p| p.mode);
     let session = seat::Session::from_history(log_dir, &data.join("history-results.json"), &expected, &view.date_time);
-    let predict = |view: &battle::BattleView| forecast(plan_a, view, map_id(&arena), &session, personal.then_some(data));
+    let predict = |view: &battle::BattleView| forecast(plan_a, &for_models(view), map_id(&arena), &session, personal.then_some(data));
     win = predict(&view);
     view.win = win.clone();
     let mut battle = publish(&view)?;
@@ -176,6 +187,10 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     let (full_tx, mut full_rx) = tokio::sync::oneshot::channel::<Option<fetch::FullFetch>>();
     let mut full_tx = (opts.mode == plan_a::Mode::Full).then_some(full_tx);
     let mut full_job = tokio::task::JoinSet::new();
+    // ranked battles only, once everyone has been looked up; ends with this function
+    let (ranked_tx, mut ranked_rx) = tokio::sync::oneshot::channel::<HashMap<String, fetch::ranked::Ranked>>();
+    let mut ranked_tx = (arena.match_group.as_deref() == Some("ranked")).then_some(ranked_tx);
+    let mut ranked_job = tokio::task::JoinSet::new();
     let plan_feed = plans.cloned().map(|p| (p, session.clone(), personal.then(|| data.to_path_buf())));
     let mut feed = LiveFeed::open(&arena, &view, &models_dir(data), Some(&game::live_replay(file)), &expected_file, plan_feed).map_err(|e| eprintln!("这一局没有实况: {e:#}")).ok();
     let mut refetch = fetch::Refetch::default();
@@ -196,6 +211,12 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             *catalog.borrow_mut() = found;
             (dirty, rescore, ships_found) = (true, true, true);
             eprintln!("船表补上了，还缺 {} 条 | {:.1}s", catalog.borrow().missing(&ids).len(), secs());
+        }
+        if let Ok(found) = ranked_rx.try_recv() {
+            eprintln!("排位数据到了，{} 人 | {:.1}s", found.len(), secs());
+            *ranked.borrow_mut() = found;
+            // the models read the ranked numbers from here on
+            (dirty, rescore) = (true, true);
         }
         if let Ok(Some(full)) = full_rx.try_recv() {
             eprintln!("军团和深层战绩到了，补上 {} 人，缺 {} 项 | {:.1}s", full.filled.len(), full.missing, secs());
@@ -228,7 +249,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             win = predict(&view);
             // the live estimate starts from the same numbers; the lines already given stay as they were
             if let Some(feed) = &mut feed {
-                feed.update(&view);
+                feed.update(&for_models(&view));
             }
             eprintln!("新战绩到货 | 还缺 {} 人，赛前 {win:?}，{:.1}s", failed(&players), secs());
         }
@@ -262,6 +283,11 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         if let Some(tx) = full_tx.take_if(|_| complete) {
             let (clients, players, file) = (clients.clone(), players.clone(), data.join("clans.json"));
             full_job.spawn(async move { drop(tx.send(full_inputs(&clients, region, &players, opts, file, &fetch::FULL_TRIES).await)) });
+        }
+        if let Some(tx) = ranked_tx.take_if(|_| complete) {
+            let asked: Vec<(String, String)> = players.iter().zip(&arena.vehicles).filter_map(|(p, v)| Some((p.account_id.clone()?, v.ship_id.clone()))).collect();
+            let (clients, expected) = (clients.clone(), expected.clone());
+            ranked_job.spawn(async move { drop(tx.send(fetch::ranked::fetch_ranked(&clients, region, &asked, &expected).await)) });
         }
         if !fetching && refreshing == 0 {
             state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
@@ -311,6 +337,13 @@ fn log_path(log_dir: &Path, arena: &arena::Arena, date_time: &str) -> std::path:
     }
 }
 
+/// The roster as the models read it: in a ranked battle the ranked numbers on the random scale (`fetch::ranked::for_models`).
+fn for_models(view: &battle::BattleView) -> battle::BattleView {
+    let mut view = view.clone();
+    view.allies.players.iter_mut().chain(&mut view.enemies.players).for_each(fetch::ranked::for_models);
+    view
+}
+
 /// It reads no clan or deep stats (those of the full mode are for minute 5), and the seats have no roster yet, so
 /// everyone counts as solo. `personal` = the data folder when 设置 ticks 「个人修正」.
 pub(crate) fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>) -> win::WinProbability {
@@ -338,6 +371,26 @@ pub(crate) fn sanitize_live(line: &mut serde_json::Value) {
     }
     if let Some(weights) = live.get_mut("ship_weights").and_then(serde_json::Value::as_array_mut) {
         weights.retain(|w| w["dp"].is_number() && w["per_bar"].is_number());
+    }
+}
+
+/// How long a China server battle waits for the roster in temp.wowsreplay: its vortex finds nobody by name.
+const CN_ROSTER_WAIT: Duration = Duration::from_secs(20);
+
+/// Account ids by name from the roster the game has written to this battle's temp.wowsreplay. On the China server it is
+/// waited for until everyone is in it (`CN_ROSTER_WAIT` at most); elsewhere what is there is taken, the rest are searched
+/// for by name.
+async fn roster_ids(arena: &arena::Arena, data: &Path, file: &Path, region: game::Region) -> HashMap<String, i64> {
+    let version = arena.client_version_from_xml.as_deref().unwrap_or_default();
+    let humans = arena.vehicles.iter().filter(|v| !v.name.starts_with(':')).count();
+    let until = Instant::now() + if region == game::Region::Cn { CN_ROSTER_WAIT } else { Duration::ZERO };
+    loop {
+        let stream = std::fs::read(game::live_replay(file)).ok().filter(|b| !b.is_empty());
+        let ids = stream.and_then(|b| Some(live::replay::accounts(live::Defs::load(&models_dir(data).join("defs"), version).ok()?, &b))).unwrap_or_default();
+        if ids.len() >= humans || Instant::now() >= until {
+            return ids;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -457,6 +510,30 @@ mod tests {
     }
 
     #[test]
+    fn ranked_numbers_move_the_pre_battle_odds() {
+        // seven a side, all alike in random battles; ours are strong in ranked
+        let vehicles: Vec<String> = (1..=14).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 7 { 1 } else { 2 })).collect();
+        let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"ranked","playersPerTeam":7,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();
+        let fought = fetch::Combat { battles: 2000, wins: 1000, damage: 100_000_000, frags: 1500, survived: 700 };
+        let ship = fetch::Combat { battles: 200, wins: 100, damage: 10_000_000, frags: 150, survived: 70 };
+        let raws = (1..=14).map(|i| fetch::RawPlayer { account_id: Some(i.to_string()), status: fetch::Status::Ready, overall: fought, solo: fought, ships: HashMap::from([("3248404240".to_string(), ship)]), ..fetch::RawPlayer::new(&format!("P{i}")) }).collect();
+        let expected = HashMap::from([("3248404240".to_string(), expected::Expected { damage: 50_000.0, frags: 0.75, win_rate: 50.0 })]);
+        let mut view = battle::build(&arena, game::Region::Asia, raws, &ships::Catalog::load(None), &expected);
+        let line = |battles, wins| fetch::ranked::Line { battles, wins, damage: 0, xp: battles * 1200 };
+        let strong = fetch::ranked::Ranked { solo: line(2000, 1000), rank: line(800, 480), ship_rank: line(100, 60), rank_pr: Some(1900.0), rank_pr_battles: 800.0, ..Default::default() };
+        let ally = view.allies.players.iter().any(|p| p.account_id.as_deref() == Some("1"));
+        let ours = if ally { &mut view.allies.players } else { &mut view.enemies.players };
+        for p in ours.iter_mut() {
+            fetch::ranked::attach(p, Some(strong.clone()));
+        }
+        let odds = |v: &battle::BattleView| forecast(None, v, "00_CO_ocean", &seat::Session::default(), None).margin.unwrap();
+        // the row shows the random numbers and the ranked score; the models' copy reads the ranked win rates
+        let (shown, read) = (odds(&view), odds(&for_models(&view)));
+        assert!(read != shown, "{shown} {read}");
+        assert!(if ally { read > shown } else { read < shown }, "{shown} {read}");
+    }
+
+    #[test]
     fn non_finite_pre_battle_win_rate_becomes_none() {
         let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":1,"mapName":"spaces/00_CO_ocean"}"#).unwrap();
         let view = battle::build(&arena, game::Region::Asia, vec![fetch::RawPlayer::new("Player_01")], &ships::Catalog::load(None), &Default::default());
@@ -474,6 +551,13 @@ mod tests {
             let arena = arena::parse_arena_bytes(json.as_bytes()).unwrap();
             assert!(!log_path(Path::new("live-log"), &arena, "13.12.2026 22:55:43").starts_with("live-log"));
         }
+    }
+
+    #[test]
+    fn bot_padded_random_is_not_logged_in_history() {
+        let json = r#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240},{"id":2,"name":":Bot_01:","relation":2,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":12,"mapName":"spaces/46_Estuary"}"#;
+        let arena = arena::parse_arena_bytes(json.as_bytes()).unwrap();
+        assert!(!log_path(Path::new("live-log"), &arena, "16.12.2026 12:00:00").starts_with("live-log"));
     }
 
     #[test]

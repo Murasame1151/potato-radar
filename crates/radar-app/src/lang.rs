@@ -109,34 +109,40 @@ impl Table {
                 templates.push(Template { pieces, holes, to });
             }
         }
-        templates.sort_by_key(|t| std::cmp::Reverse(t.pieces.iter().map(|p| p.chars().count()).sum::<usize>()));
+        // ties by the text itself: the rows come from a map, and the same sentence must read the same every run
+        templates.sort_by_cached_key(|t| (std::cmp::Reverse(t.pieces.iter().map(|p| p.chars().count()).sum::<usize>()), t.pieces.clone()));
         Table { exact, templates }
     }
 
     /// `s` in `lang`; `depth` how many times a figure's own words may be looked up again.
     pub(crate) fn word<'a>(&'a self, s: &'a str, lang: Lang, depth: u8) -> Cow<'a, str> {
-        if lang == Lang::Zh || !s.chars().any(han) {
-            return Cow::Borrowed(s);
+        self.said(s, lang, depth).0
+    }
+
+    /// `word`, and how many of the Chinese characters of `s` it still says in Chinese.
+    fn said<'a>(&'a self, s: &'a str, lang: Lang, depth: u8) -> (Cow<'a, str>, usize) {
+        // a ship's own name in that language is said as it is
+        if lang == Lang::Zh || !s.chars().any(han) || crate::battle::is_ship_name(s) {
+            return (Cow::Borrowed(s), 0);
         }
         let col = lang as usize - 1;
         if let Some(to) = self.exact.get(s) {
-            return Cow::Borrowed(&to[col]);
+            return (Cow::Borrowed(&to[col]), 0);
         }
-        if depth == 0 {
-            return Cow::Borrowed(s);
-        }
-        // a template whose figures are all worded wins; else the one that leaves the fewest characters in Chinese (a
-        // Japanese ship's name stays in kanji), as long as it says more Chinese of its own than it leaves: `{}点{}`
-        // is no way to read a long sentence. Then `a · b`, each part on its own.
         let count = |s: &str| s.chars().filter(|c| han(*c)).count();
-        let left = |parts: &[(&str, Cow<str>)]| parts.iter().filter(|(was, now)| *was == now.as_ref()).map(|(was, _)| count(was)).sum::<usize>();
+        if depth == 0 {
+            return (Cow::Borrowed(s), count(s));
+        }
+        // a template whose figures are all worded wins; else the one that leaves the fewest characters in Chinese,
+        // as long as it says more Chinese of its own than it leaves: `{}点{}` is no way to read a long sentence. Then
+        // `a · b`, each part on its own. A figure half worded counts what it left, not nothing.
         let mut best: Option<(usize, String)> = None;
         for t in &self.templates {
             let Some(values) = t.find(s) else { continue };
-            let parts: Vec<_> = values.into_iter().map(|v| (v, self.word(v, lang, depth - 1))).collect();
-            let n = left(&parts);
+            let parts: Vec<_> = values.into_iter().map(|v| self.said(v, lang, depth - 1)).collect();
+            let n = parts.iter().map(|p| p.1).sum::<usize>();
             if n <= t.pieces.iter().map(|p| count(p)).sum() && best.as_ref().is_none_or(|b| n < b.0) {
-                let worded: Vec<_> = parts.into_iter().map(|p| p.1).collect();
+                let worded: Vec<_> = parts.into_iter().map(|p| p.0).collect();
                 best = Some((n, t.fill(&t.to[col], &worded)));
             }
             if n == 0 {
@@ -144,20 +150,21 @@ impl Table {
             }
         }
         if s.contains(" · ") && best.as_ref().is_none_or(|b| b.0 > 0) {
-            let parts: Vec<_> = s.split(" · ").map(|p| (p, self.word(p, lang, depth - 1))).collect();
-            if best.as_ref().is_none_or(|b| left(&parts) < b.0) {
-                best = Some((left(&parts), parts.into_iter().map(|p| p.1).collect::<Vec<_>>().join(" · ")));
+            let parts: Vec<_> = s.split(" · ").map(|p| self.said(p, lang, depth - 1)).collect();
+            let n = parts.iter().map(|p| p.1).sum::<usize>();
+            if best.as_ref().is_none_or(|b| n < b.0) {
+                best = Some((n, parts.into_iter().map(|p| p.0).collect::<Vec<_>>().join(" · ")));
             }
         }
         // sentences put together (a day's few lines): each on its own, an English one ended the English way
         if s.trim_end_matches(['。', '；']).contains(['。', '；']) && best.as_ref().is_none_or(|b| b.0 > 0) {
             let parts: Vec<_> = s.split_inclusive(['。', '；']).map(|p| {
                 let (body, end) = p.strip_suffix('。').map(|b| (b, "。")).or_else(|| p.strip_suffix('；').map(|b| (b, "；"))).unwrap_or((p, ""));
-                (body, self.word(body, lang, depth - 1), end)
+                (self.said(body, lang, depth - 1), end)
             }).collect();
-            let n = left(&parts.iter().map(|p| (p.0, p.1.clone())).collect::<Vec<_>>());
+            let n = parts.iter().map(|p| p.0 .1).sum::<usize>();
             if best.as_ref().is_none_or(|b| n < b.0) {
-                let said = parts.iter().map(|(_, w, end)| match (lang, *end) {
+                let said = parts.iter().map(|((w, _), end)| match (lang, *end) {
                     (Lang::En, "") => w.to_string(),
                     (Lang::En, "。") => format!("{}. ", w.trim_end_matches('.')),
                     (Lang::En, _) => format!("{}; ", w.trim_end_matches(['.', ';'])),
@@ -166,7 +173,7 @@ impl Table {
                 best = Some((n, said.collect::<String>().trim_end().to_string()));
             }
         }
-        best.map_or(Cow::Borrowed(s), |b| Cow::Owned(b.1))
+        best.map_or((Cow::Borrowed(s), count(s)), |b| (Cow::Owned(b.1), b.0))
     }
 }
 
@@ -185,7 +192,8 @@ impl Template {
                 rest = &rest[at + piece.len()..];
             }
         }
-        Some(values)
+        // a hole left empty is another sentence: `我方{} {}` is not `我方 大和`
+        values.iter().all(|v| !v.is_empty()).then_some(values)
     }
 
     /// `to` with the values put in its holes: `{@2}` is the second hole of the Chinese, any other hole the next one
@@ -288,5 +296,28 @@ mod tests {
     #[test]
     fn format_strings_split_into_pieces_and_holes() {
         assert_eq!(split("{a} 和 {:.1}s{{x}}"), (vec!["".into(), " 和 ".into(), "s{x}".into()], vec!["{a}".into(), "{:.1}".into()]));
+    }
+
+    /// 拐点's rows, as view::focus::cause and turns write them, read whole in the real table.
+    #[test]
+    fn swing_causes_are_translated_whole() {
+        let rows = ["敌方 Musashi 血量 67%→21%", "敌方 Bismarck 血量 100%→20%(刚点亮) 等", "我方 Salem 沉了 等", "我方 Takahashi 被秒(100%血)"];
+        for row in rows {
+            set(Lang::En);
+            assert!(!t(row).chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "en: {row} → {}", t(row));
+            set(Lang::Ja);
+            assert!(["血量", "刚", "敌方", "我方", "等"].iter().all(|w| !t(row).contains(w)), "ja: {row} → {}", t(row));
+            set(Lang::Tw);
+            assert!(["刚", "敌"].iter().all(|w| !t(row).contains(w)), "tw: {row} → {}", t(row));
+        }
+        // the side is not `我方{} {}` with a hole left empty; a ship named in kanji is a name, not Chinese left over
+        set(Lang::En);
+        assert_eq!(t("我方 Izumo 沉了"), "Ally Izumo sunk");
+        set(Lang::Ja);
+        assert_eq!(t("敌方 五ヶ瀬 沉了"), "敵 五ヶ瀬 沈没");
+        set(Lang::Tw);
+        assert_eq!(t("我方 諸葛巧思 被秒(100%血)"), "我方 諸葛巧思 被秒(100%血)");
+        assert_eq!(t("敌方 諸葛巧思 血量 80%→10%(刚点亮)"), "敵方 諸葛巧思 血量 80%→10%(剛點亮)");
+        set(Lang::Zh);
     }
 }

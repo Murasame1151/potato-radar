@@ -89,6 +89,107 @@ pub struct Player {
     pub flags: Flags,
     #[serde(default)]
     pub seen: Option<Seen>,
+    /// Ranked battles only: solo and ranked numbers (`radar_core::fetch::ranked`).
+    #[serde(default)]
+    pub ranked: Option<Ranked>,
+}
+
+/// Battles, wins, damage and base experience of one mode.
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
+pub struct RankLine {
+    pub battles: f64,
+    pub wins: f64,
+    pub damage: f64,
+    pub xp: f64,
+}
+
+impl RankLine {
+    pub fn win_rate(&self) -> Option<f64> {
+        (self.battles > 0.0).then(|| self.wins * 100.0 / self.battles)
+    }
+    pub fn avg(&self, total: f64) -> Option<f64> {
+        (self.battles > 0.0).then(|| total / self.battles)
+    }
+}
+
+/// This ship's ranked numbers padded with up to 20 solo battles.
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
+pub struct RankBlend {
+    pub win_rate: f64,
+    pub damage: f64,
+    pub xp: f64,
+    pub rank_battles: f64,
+    pub solo_battles: f64,
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
+pub struct League {
+    pub league: u8,
+    pub battles: f64,
+    pub wins: f64,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Season {
+    pub name: String,
+    pub tier: Option<u8>,
+    pub league: Option<u8>,
+    pub best_rank: Option<u32>,
+    pub battles: f64,
+    pub wins: f64,
+    pub damage: f64,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Ranked {
+    pub solo: RankLine,
+    pub rank: RankLine,
+    pub ship: Option<RankBlend>,
+    pub league: Option<League>,
+    pub seasons: Vec<Season>,
+    /// The ranked numbers on the random battles' scale, mixed with the random ones (`radar_core::fetch::ranked::Equiv`).
+    pub eq: Option<RankEquiv>,
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
+pub struct RankEquiv {
+    pub win_rate: Option<f64>,
+    pub pr: Option<f64>,
+    pub score: Option<f64>,
+    pub ship_win_rate: Option<f64>,
+    pub xp: Option<f64>,
+}
+
+/// 1 gold, 2 silver, 3 bronze.
+pub fn league_name(league: u8) -> &'static str {
+    match league {
+        1 => "黄金",
+        2 => "白银",
+        _ => "青铜",
+    }
+}
+
+/// One season in the opened player: `第9赛季 · 黄金第3段 · 35局 胜率 54.3% · 场均 6.1万`.
+pub fn season_line(s: &Season) -> String {
+    // parts joined by " · ": the translation takes each on its own
+    let mut parts = vec![s.name.clone()];
+    match (s.league, s.best_rank) {
+        (Some(l), Some(r)) => parts.push(format!("{}第{r}段", league_name(l))),
+        (Some(l), None) => parts.push(league_name(l).into()),
+        _ => {}
+    }
+    let rate = if s.battles > 0.0 { format!("{:.1}%", s.wins * 100.0 / s.battles) } else { "–".into() };
+    parts.push(format!("{}局 胜率 {rate}", s.battles));
+    if s.battles > 0.0 && s.damage > 0.0 {
+        parts.push(format!("场均 {}", wan(Some(s.damage / s.battles))));
+    }
+    parts.join(" · ")
 }
 
 #[derive(Deserialize, Clone)]
@@ -149,6 +250,8 @@ pub struct PlayerNow {
     /// Base experience, once the battle is settled, and the median one of those sunk around the same time, for a blamed player.
     pub xp: Option<f64>,
     pub usual_xp: Option<f64>,
+    /// Spotting damage, once the battle is settled (clients 15.2 to 15.11).
+    pub spot: Option<f64>,
     /// Damage for the ships he sank, on top of `damage`: the blow that sinks a ship comes without a damage record.
     #[serde(default)]
     pub credit: f64,
@@ -290,6 +393,8 @@ pub struct Past {
     pub battle: Battle,
     pub result: Option<Outcome>,
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub account: Option<i64>,
 }
 
 impl Past {
@@ -388,14 +493,22 @@ pub fn zh_ship_name(id: &str) -> Option<&'static str> {
     NAMES.get(id).map(String::as_str)
 }
 
-/// A ship's name in the window's language (the game's zh_sg, ja or zh_tw pack: the last, as the Traditional client,
-/// names all but Chinese ships in English, and has no switch); None in an English window, when `local` is off, or for
+static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
+static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
+static HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-hant.json")).unwrap_or_default());
+
+/// A Japanese or Traditional Chinese ship's name: said as it is in a sentence of either language.
+pub fn is_ship_name(s: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| JA.values().chain(TW.values()).chain(HANT.values()).map(String::as_str).collect());
+    NAMES.contains(s)
+}
+
+/// A ship's name in the window's language (the game's zh_sg, zh_sg converted to Traditional, ja, or zh_tw pack);
+/// None in an English window, when `local` is off (except Traditional Chinese, which falls back to `zh_tw`), or for
 /// a ship the pack lacks: the English name then.
 pub fn local_ship_name(id: &str, local: bool) -> Option<&'static str> {
-    static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
-    static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
     match crate::lang::now() {
-        Lang::Tw => TW.get(id).map(String::as_str),
+        Lang::Tw => if local { HANT.get(id) } else { TW.get(id) }.map(String::as_str),
         _ if !local => None,
         Lang::Zh => zh_ship_name(id),
         Lang::Ja => JA.get(id).map(String::as_str),
@@ -648,4 +761,27 @@ pub fn thin(curve: &[(f64, f64)]) -> Vec<(f64, f64)> {
         keep
     };
     curve.iter().enumerate().filter(keep).map(|(_, p)| *p).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traditional_ship_name_switches_between_hant_and_tw() {
+        crate::lang::set(Lang::Tw);
+        // non-Chinese ships: OpenCC s2t converted names when on, zh_tw English names when off
+        assert_eq!(local_ship_name("4074714928", true), Some("施里芬"));
+        assert_eq!(local_ship_name("4074714928", false), Some("Schlieffen"));
+        assert_eq!(local_ship_name("4181669616", true), Some("維托里奧·維內托"));
+        assert_eq!(local_ship_name("4181669616", false), Some("Vittorio Veneto"));
+        assert_eq!(local_ship_name("4074714832", true), Some("豐後"));
+        assert_eq!(local_ship_name("4074714832", false), Some("Bungo"));
+        // Chinese ship: kept in Traditional characters either way
+        assert_eq!(local_ship_name("4185797840", true), Some("瀋陽"));
+        assert_eq!(local_ship_name("4185797840", false), Some("瀋陽"));
+        assert!(is_ship_name("維托里奧·維內托"));
+        assert_eq!(crate::lang::t("敌方 維托里奧·維內托 血量 80%→10%(刚点亮)"), "敵方 維托里奧·維內托 血量 80%→10%(剛點亮)");
+        crate::lang::set(Lang::Zh);
+    }
 }

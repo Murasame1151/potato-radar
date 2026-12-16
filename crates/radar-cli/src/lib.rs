@@ -1,4 +1,4 @@
-//! radar-cli [ARENA_OR_REPLAY] [--game DIR] [--region ASIA|NA|EU] [--karma] [--yuyuko] [--force] [--pretty]
+//! radar-cli [ARENA_OR_REPLAY] [--game DIR] [--region ASIA|NA|EU|RU|CN] [--karma] [--yuyuko] [--force] [--pretty]
 //! Without a file, uses the newest tempArenaInfo.json of the detected game.
 //! Players looked up in the last 6 hours come from the cache; `--force` ignores it.
 //!
@@ -44,6 +44,7 @@ mod http;
 mod import;
 mod learn;
 mod one_battle;
+mod prune;
 mod serve;
 
 use anyhow::{bail, Context, Result};
@@ -58,18 +59,20 @@ use std::time::{Duration, Instant};
 #[tokio::main]
 pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let mode = args.next_if(|a| a == "watch" || a == "simulate" || a == "serve" || a == "unpack").unwrap_or_default();
+    let mode = args.next_if(|a| matches!(a.as_str(), "watch" | "simulate" | "serve" | "unpack" | "prune-bots")).unwrap_or_default();
     let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, 5174u16);
     let mut personal = false;
+    let mut dry_run = false;
     let mut opts = fetch::Options::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--game" => game_dir = args.next().map(PathBuf::from),
-            "--region" => region = Some(game::Region::parse(&args.next().unwrap_or_default()).context("区服只能是 ASIA/NA/EU/RU")?),
+            "--region" => region = Some(game::Region::parse(&args.next().unwrap_or_default()).context("区服只能是 ASIA/NA/EU/RU/CN")?),
             "--karma" => opts.karma = true,
             "--yuyuko" => opts.yuyuko = true,
             "--model" => opts.mode = args.next().as_deref().and_then(plan_a::Mode::parse).context("--model 只能是 noapi 或 full")?,
             "--personal" => personal = true,
+            "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--pretty" => pretty = true,
             "--stream" => stream = args.next().map(PathBuf::from),
@@ -90,12 +93,11 @@ pub async fn run() -> Result<()> {
     let game_dir = game_dir.or_else(|| game::discover_games().into_iter().next());
     let data = radar_core::data::dir();
     std::fs::create_dir_all(&data)?;
+    if mode == "prune-bots" {
+        return prune::run(&data, game_dir.as_deref(), dry_run);
+    }
     if mode == "serve" {
         let game_dir = game_dir.context("找不到游戏目录，请用 --game 指定")?;
-        let region = match region {
-            Some(r) => r,
-            None => game::detect_region(&game_dir)?,
-        };
         return serve::serve(&game_dir, region, &data, opts, port, personal).await;
     }
     let file = match files.into_iter().next() {

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 #[test]
 fn a_click_on_another_install_is_kept_and_followed() {
-    let mut r = radar(900.0);
+    let mut r = radar(960.0);
     let ago = |days: u64| Some(std::time::SystemTime::now() - Duration::from_secs(days * 86_400));
     r.games = vec![
         Found { path: r"D:\wgc".into(), source: Source::GameCenter, played: ago(0) },
@@ -34,9 +34,30 @@ fn a_click_on_another_install_is_kept_and_followed() {
     assert!(!r.want_recent.load(Ordering::Relaxed));
 }
 
+/// 手动选择: a folder without the client says so; a China server one that nothing finds is listed and followed.
+#[test]
+fn a_folder_picked_by_hand_is_listed_and_followed() {
+    let mut r = radar(900.0);
+    let root = std::env::temp_dir().join(format!("potato-radar-pick-{}", std::process::id()));
+    let cn = root.join("World_of_Warships_CN360");
+    std::fs::create_dir_all(&cn).unwrap();
+    std::fs::File::create(cn.join("WorldOfWarships.exe")).unwrap();
+    r.take_game(root.join("nothing"));
+    let refused = (r.game_pick.clone(), r.saved.game.clone());
+    r.take_game(cn.clone());
+    let picked = r.in_use().map(|i| (r.games[i].source, r.game_rows[i].note.clone()));
+    r.go(Tab::Settings);
+    r.settle();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(refused.0.contains("WorldOfWarships.exe") && refused.1.is_none(), "{refused:?}");
+    assert_eq!((r.game_pick.as_str(), r.saved.game.as_deref()), ("", Some(cn.as_path())));
+    assert_eq!(picked, Some((Source::Manual, "手动选的 · 没有对局".into())));
+    assert!(r.at(Hit::GameDir).is_some());
+}
+
 #[test]
 fn a_replay_opens_at_its_first_swing_and_goes_wherever_it_is_dragged_or_sent() {
-    let mut r = radar(960.0);
+    let mut r = radar(1020.0);
     r.go(Tab::Settings);
     r.settle();
     assert!(r.at(Hit::Replay).is_some());
@@ -89,6 +110,8 @@ impl Radar {
     fn settle(&mut self) {
         for _ in 0..180 {
             self.frame();
+            // a spinner or a breathing 有新版 moves for as long as it is on show: not a motion to wait out
+            self.spinning.set(false);
             if !self.animating() {
                 return;
             }
@@ -296,6 +319,38 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     assert!(!r.saved.prefs.update && !r.view.prefs.update);
 }
 
+/// 近7天 is asked for when a live row is opened, once a battle, and the answer outlives the server's next lineups.
+#[test]
+fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    b.enemies.players[0].account_id = Some("2001".into());
+    r.live = Model { battle: Some(b.clone()), ..Default::default() };
+    let first = |r: &Radar| r.live.battle.as_ref().unwrap().enemies.players[0].clone();
+    r.click(Hit::Player(true, 0));
+    assert!(r.asking.contains("2001") && first(&r).waits("seven") && first(&r).recent.is_none());
+    r.click(Hit::Player(true, 0)); // closed and opened again: still on its way, not asked twice
+    r.click(Hit::Player(true, 0));
+    assert_eq!(r.asking.len(), 1);
+    let recent = crate::battle::Recent { battles: 12.0, win_rate: 58.3, avg_damage: 61_000.0 };
+    tell.send(News::Seven("2001".into(), Some(Some(recent)))).unwrap();
+    r.woken();
+    assert!(r.asking.is_empty() && !first(&r).waits("seven") && first(&r).recent.as_ref().unwrap().battles == 12.0);
+    tell.send(News::Update(b.clone())).unwrap(); // the server's rows come without it
+    r.woken();
+    assert_eq!(first(&r).recent.unwrap().battles, 12.0);
+    // a failed ask keeps nothing; the next battle asks again
+    tell.send(News::Seven("2002".into(), None)).unwrap();
+    tell.send(News::Battle(b, Vec::new())).unwrap();
+    r.woken();
+    assert!(r.sevens.is_empty() && first(&r).recent.is_none());
+    // 近7天 off: nothing is asked
+    r.view.prefs.yuyuko = false;
+    r.click(Hit::Player(true, 0));
+    assert!(r.asking.is_empty());
+}
+
 #[test]
 fn an_account_is_counted_once_and_only_with_the_switch_on() {
     let (tell, news) = channel();
@@ -340,4 +395,27 @@ fn a_window_kept_from_before_the_centre_line_roster_is_widened_once() {
     assert_eq!(after.width, 900.0);
     // wider already: untouched
     assert_eq!(read(r#"{"width": 1300.0}"#).width, 1300.0);
+}
+
+#[test]
+fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
+    let mut r = radar(900.0);
+    let got = r.recent.as_mut().unwrap();
+    got.answer.accounts = vec![
+        recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() },
+        recent::Account { id: 676_290_577, region: "EU".into(), name: "gabaleuro".into() },
+    ];
+    got.answer.account = Some(2_031_646_775);
+    let day = Day::of(got.answer.summary.days.keys().next().unwrap());
+    r.view.stats.day = Some(day);
+    r.view.stats.shown = Some(day);
+    r.frame();
+    assert_eq!(r.lists().account.map(|a| a.id), Some(2_031_646_775));
+    r.press(Hit::Account);
+    assert_eq!(r.account, Some(676_290_577));
+    assert_eq!(r.chosen_account.load(Ordering::Relaxed), 676_290_577);
+    assert_eq!((r.view.stats.day, r.view.stats.shown), (None, None));
+    assert_eq!(r.lists().account.map(|a| a.id), Some(676_290_577));
+    r.press(Hit::Account);
+    assert_eq!(r.account, Some(2_031_646_775));
 }

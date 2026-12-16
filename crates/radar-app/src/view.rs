@@ -281,6 +281,8 @@ pub enum Hit {
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),
+    /// Switches the active account on 战绩 and 历史 when rows from more than one account exist.
+    Account,
     /// Asks /recent again after it failed.
     Reload,
     Toggle(Toggle),
@@ -304,8 +306,9 @@ pub enum Hit {
     /// To the mini panel, and back from it.
     Mini,
     Restore,
-    /// One of the game installs in 设置.
+    /// One of the game installs in 设置, and the row under them that picks a folder by hand.
     Game(usize),
+    GameDir,
     /// Pins the mini panel, so that the mouse goes through it, and frees it again.
     Lock,
     /// 录像回放 (实验): the row in 设置 that picks a replay; the curve of the strip, to drag along; one of its swings.
@@ -350,6 +353,8 @@ pub struct View {
     /// Where the pointer has rested long enough for a tip.
     pub tip: Option<(f32, f32)>,
     pub turn: f32,
+    /// Where 有新版 is in its breath, 0 to 1.
+    pub breath: f32,
     /// Of the right pane, and of the history in it.
     pub pane: Scroll,
     pub list: Scroll,
@@ -430,7 +435,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         pen.bar(bar, &at, Hit::PaneBar, Color::hex(0xc3c7cd, 1.0));
     }
     // the tab bar stays where it is
-    nav(&mut pen, m, v, d.playback.is_some());
+    nav(&mut pen, m, d, v, d.playback.is_some());
     // underneath: the ground and the left column
     let mut items = std::mem::take(&mut pen.items);
     pen.section("ground");
@@ -451,7 +456,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
 
 /// The tab bar over the right pane. A battle opened from 战绩 or 历史 has the way back at the left, and that page is
 /// not repeated at the right.
-fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
+fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
     pen.section("nav");
     let (top, narrow) = (16.0, recent::narrow(f64::from(v.size.0 - SIDE - 26.0)));
     let (gap, right_gap) = if narrow { (12.0, 10.0) } else { (22.0, 14.0) };
@@ -462,9 +467,18 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
         _ => "← 历史",
     }));
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
+    let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
+    let links = [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩")];
+    let links: Vec<_> = links.into_iter().filter(|(hit, _)| Some(*hit) != from).collect();
+    // the tabs get smaller, down to 15, where they would run into the links at the right (English at 720)
+    let found = matches!(v.update, Update::Found | Update::Asking);
+    let taken: f32 = links.iter().map(|(_, t)| pen.width(t, choice(15.0, true, false)) + right_gap).sum::<f32>()
+        + if found { pen.width("有新版", (15.0, 600, LINK)) } else { 0.0 };
+    let wanted: f32 = back.into_iter().chain(tabs).map(|(_, t)| pen.width(t, choice(18.0, true, false)) + gap).sum();
+    let size = (18.0 * (v.size.0 - 26.0 - taken - 8.0 - x) / wanted).clamp(15.0, 18.0);
     for (hit, text) in back.into_iter().chain(tabs) {
         let on = hit == Hit::Tab(v.tab);
-        let ink = choice(18.0, on, v.hover == Some(hit));
+        let ink = choice(size, on, v.hover == Some(hit));
         let w = pen.width(text, ink);
         pen.text(text, x, top + 4.0 + base(27.0, 18.0), Align::Left, ink);
         if on {
@@ -488,12 +502,26 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
         pen.hit(r, hit);
         pen.tip(r, "compact");
     }
-    let mut x = v.size.0 - 26.0;
-    let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
-    for (hit, text) in [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩")] {
-        if Some(hit) == from {
-            continue;
+    if matches!(v.tab, Tab::Stats | Tab::History)
+        && let Some(acc) = d.account
+    {
+        let hovered = v.hover == Some(Hit::Account);
+        let ink = (15.0, 500, if hovered { INK } else { MUTE });
+        let short = recent::region_short(&acc.region);
+        let label = if short.is_empty() { format!("{} ▸", acc.name) } else { format!("{short} · {} ▸", acc.name) };
+        let room = (v.size.0 - 26.0 - taken - x).max(0.0);
+        if room > 12.0 {
+            let w = pen.ell(&label, x, top + 7.25 + base(22.5, 15.0), room, Align::Left, ink);
+            if hovered {
+                pen.fill(x, top + 7.25 + 21.5, w, 1.0, 0.0, INK);
+            }
+            let rect = Rect::new(x, top + 7.25, w, 22.5);
+            pen.hit(rect, Hit::Account);
+            pen.tip(rect, "account");
         }
+    }
+    let mut x = v.size.0 - 26.0;
+    for (hit, text) in links {
         let on = hit == Hit::Tab(v.tab);
         let ink = choice(15.0, on, v.hover == Some(hit));
         let w = pen.width(text, ink);
@@ -502,8 +530,11 @@ fn nav(pen: &mut Pen, m: &Model, v: &View, replay: bool) {
         x -= w + right_gap;
     }
     // 有新版: a release was found and not taken; a click opens the update window, as 检查更新 in 设置 does
-    if matches!(v.update, Update::Found | Update::Asking) {
-        let ink = (15.0, 600, LINK);
+    // it breathes, 35 to 100%, unless the pointer is on it (user, 2026-12-16: "新版本的字会呼吸闪动")
+    if found {
+        let lit = if v.hover == Some(Hit::Check) { 1.0 } else { 0.675 + 0.325 * (v.breath * std::f32::consts::TAU).cos() };
+        let ink = (15.0, 600, Color { a: lit, ..LINK });
+        pen.spinning = true;
         let w = pen.width("有新版", ink);
         pen.text("有新版", x, top + 7.25 + base(22.5, 15.0), Align::Right, ink);
         let rect = Rect::new(x - w, top + 7.25, w, 22.5);

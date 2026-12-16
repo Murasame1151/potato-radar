@@ -53,6 +53,13 @@ pub struct Row {
     pub left: [u32; 2],
     /// Ships sunk in the first seven minutes: the player's team, the other team.
     pub lost7: [u32; 2],
+    /// Recording player's account id, region, and in-game name; backfilled on sync for older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<crate::game::Region>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(flatten)]
     pub log: Log,
 }

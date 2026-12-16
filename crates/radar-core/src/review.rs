@@ -48,9 +48,9 @@ const SPOT: f64 = 70_000.0;
 const TANK: f64 = 2_000_000.0;
 /// Columns of a results row, counted back from the damage one: spotting damage, and the four kinds of potential
 /// damage. Known by name for clients 15.2 to 15.11, where the base experience sits `KNOWN` before the damage.
-const SPOT_BACK: usize = 14;
+pub(crate) const SPOT_BACK: usize = 14;
 const TANK_BACK: std::ops::RangeInclusive<usize> = 7..=10;
-const KNOWN: usize = 23;
+pub(crate) const KNOWN: usize = 23;
 
 fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())

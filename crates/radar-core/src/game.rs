@@ -14,8 +14,12 @@ pub enum Region {
     Na,
     #[serde(rename = "EU")]
     Eu,
+    /// Lesta's server (Мир кораблей), which took over the Russian one.
     #[serde(rename = "RU")]
     Ru,
+    /// The China server (360).
+    #[serde(rename = "CN")]
+    Cn,
 }
 
 impl Region {
@@ -24,7 +28,9 @@ impl Region {
             "ASIA" => Some(Region::Asia),
             "NA" => Some(Region::Na),
             "EU" => Some(Region::Eu),
-            "RU" => Some(Region::Ru),
+            "RU" | "CIS" => Some(Region::Ru),
+            // ApeRadar reads `WOWS CN`, PotatoAlert `WOWS 360`
+            "CN" | "360" | "CHINA" => Some(Region::Cn),
             _ => None,
         }
     }
@@ -34,6 +40,19 @@ impl Region {
             Region::Na => "na",
             Region::Eu => "eu",
             Region::Ru => "ru",
+            Region::Cn => "cn",
+        }
+    }
+
+    /// Infers the server region from an account id's numeric range (China's start at 7,000,000,000); None for non-positive / bot ids.
+    pub fn from_account(id: i64) -> Option<Region> {
+        match id {
+            1..=499_999_999 => Some(Region::Ru),
+            500_000_000..=999_999_999 => Some(Region::Eu),
+            1_000_000_000..=1_999_999_999 => Some(Region::Na),
+            2_000_000_000..=6_999_999_999 => Some(Region::Asia),
+            7_000_000_000..=i64::MAX => Some(Region::Cn),
+            _ => None,
         }
     }
 }
@@ -55,8 +74,14 @@ fn read_text(path: &Path, max: u64, tail: bool) -> Result<String> {
 }
 
 pub fn preferences_region(text: &str) -> Option<Region> {
-    let re = Regex::new(r"(?is)<active_server>\s*WOWS\s+(ASIA|NA|EU|RU)\s*</active_server>").unwrap();
-    re.captures(text).and_then(|c| Region::parse(&c[1]))
+    let raw = Regex::new(r"(?is)<active_server>(.*?)</active_server>").unwrap().captures(text)?[1].to_string();
+    // Lesta's client writes its name as numeric entities (PotatoAlert Game.cpp)
+    let decoded = Regex::new(r"&#(\d+);").unwrap().replace_all(&raw, |c: &regex::Captures| c[1].parse().ok().and_then(char::from_u32).map(String::from).unwrap_or_default());
+    let value = decoded.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
+    if value == "МИР КОРАБЛЕЙ" {
+        return Some(Region::Ru);
+    }
+    value.strip_prefix("WOWS ").and_then(Region::parse)
 }
 
 pub fn log_region(text: &str) -> Option<Region> {
@@ -84,6 +109,20 @@ pub fn detect_region(game: &Path) -> Result<Region> {
 pub enum Source {
     GameCenter,
     Steam,
+    /// The folder this program's exe sits in.
+    Beside,
+    /// Picked in 设置.
+    Manual,
+}
+
+/// A game folder: the client's exe in it, or `bin` and `replays` (a client whose exe is named otherwise).
+pub fn is_game(dir: &Path) -> bool {
+    dir.join("WorldOfWarships.exe").is_file() || dir.join("bin").is_dir() && dir.join("replays").is_dir()
+}
+
+/// A folder picked by hand, as an install.
+pub fn manual(path: PathBuf) -> Found {
+    Found { played: last_played(&path), path, source: Source::Manual }
 }
 
 /// An install, and when its last battle was played: the newest file in its `replays` folder.
@@ -117,17 +156,18 @@ fn last_played(game: &Path) -> Option<SystemTime> {
     files.filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).filter_map(|m| m.modified().ok()).max()
 }
 
-/// Candidates from Wargaming Game Center records and Steam libraries, in that order.
+/// Candidates from Wargaming Game Center records, Steam libraries and the folder of this exe, in that order (the
+/// China server's and Lesta's launchers keep no record read here: their clients are found beside the exe or picked).
 fn listed() -> Vec<(PathBuf, Source)> {
     let mut found: Vec<(PathBuf, Source)> = Vec::new();
     let mut add = |p: PathBuf, source: Source| {
-        if p.join("WorldOfWarships.exe").is_file() && !found.iter().any(|f| f.0.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+        if is_game(&p) && !found.iter().any(|f| f.0.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
             found.push((p, source));
         }
     };
     let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
     let apps = Path::new(&program_data).join("Wargaming.net").join("GameCenter").join("apps");
-    let app_re = Regex::new(r"(?i)^wows\.(ww|na|eu|asia|ru)\.production$").unwrap();
+    let app_re = Regex::new(r"(?i)^wows\.(ww|na|eu|asia|ru|cn)\.production$").unwrap();
     if let Ok(dirs) = fs::read_dir(&apps) {
         for dir in dirs.flatten().filter(|d| app_re.is_match(&d.file_name().to_string_lossy())) {
             for file in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
@@ -143,6 +183,9 @@ fn listed() -> Vec<(PathBuf, Source)> {
                 add(library.join("common").join(&c[1]), Source::Steam);
             }
         }
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        add(dir, Source::Beside);
     }
     found
 }
@@ -216,7 +259,46 @@ mod tests {
     fn regions() {
         assert_eq!(preferences_region("<net_credentials><active_server>\tWOWS ASIA\t</active_server>"), Some(Region::Asia));
         assert_eq!(log_region("Selected realm: eu\nSelected realm: asia\r\n"), Some(Region::Asia));
-        assert_eq!(log_region("Selected realm: cn"), None);
+        // the China server, as ApeRadar and PotatoAlert each read it, and Lesta's name in numeric entities
+        assert_eq!(log_region("Selected realm: cn"), Some(Region::Cn));
+        assert_eq!(preferences_region("<active_server>WOWS CN</active_server>"), Some(Region::Cn));
+        assert_eq!(preferences_region("<active_server>\tWOWS 360\t</active_server>"), Some(Region::Cn));
+        let lesta = "<active_server>&#1052;&#1048;&#1056; &#1050;&#1054;&#1056;&#1040;&#1041;&#1051;&#1045;&#1049;</active_server>";
+        assert_eq!(preferences_region(lesta), Some(Region::Ru));
+        assert_eq!(preferences_region("<active_server>WOWS MARS</active_server>"), None);
+        assert_eq!(serde_json::to_string(&Region::Cn).unwrap(), r#""CN""#);
+    }
+
+    #[test]
+    fn a_game_folder_is_told_by_its_exe_or_its_bin_and_replays() {
+        let root = std::env::temp_dir().join(format!("potato-radar-is-game-{}", std::process::id()));
+        let (exe, lesta, other) = (root.join("exe"), root.join("lesta"), root.join("other"));
+        for dir in [&exe, &lesta.join("bin"), &lesta.join("replays"), &other.join("bin")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::File::create(exe.join("WorldOfWarships.exe")).unwrap();
+        let got = [is_game(&exe), is_game(&lesta), is_game(&other)];
+        let picked = manual(exe.clone());
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(got, [true, true, false]);
+        assert_eq!((picked.path, picked.source, picked.played), (exe, Source::Manual, None));
+    }
+
+    #[test]
+    fn region_from_account_id_ranges() {
+        assert_eq!(Region::from_account(-1), None);
+        assert_eq!(Region::from_account(0), None);
+        assert_eq!(Region::from_account(1), Some(Region::Ru));
+        assert_eq!(Region::from_account(499_999_999), Some(Region::Ru));
+        assert_eq!(Region::from_account(500_000_000), Some(Region::Eu));
+        assert_eq!(Region::from_account(999_999_999), Some(Region::Eu));
+        assert_eq!(Region::from_account(1_000_000_000), Some(Region::Na));
+        assert_eq!(Region::from_account(1_999_999_999), Some(Region::Na));
+        assert_eq!(Region::from_account(2_000_000_000), Some(Region::Asia));
+        // real test replay ids
+        assert_eq!(Region::from_account(676_290_577), Some(Region::Eu));
+        assert_eq!(Region::from_account(2_031_646_775), Some(Region::Asia));
+        assert_eq!(Region::from_account(7_050_069_746), Some(Region::Cn));
     }
 
     #[test]
