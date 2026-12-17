@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime};
 /// the browser always names the page it came from.
 const ORIGINS: [&str; 1] = ["http://tauri.localhost"];
 
+/// where it reads and saves the layout.
+const LAYOUT_PAGE: &str = include_str!("layout.html");
+pub(crate) const LAYOUT: &str = "/layout.json";
+
 /// The values of header `name` in a request's head.
 fn headers<'a>(head: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
     head.lines().skip(1).take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
@@ -41,6 +45,9 @@ fn body(conn: &mut TcpStream, head: &str, first: &[u8]) -> String {
 pub(crate) fn http(listener: TcpListener, state: &Mutex<Served>, history: impl Fn(&str) -> Option<String>, import: impl Fn(), long: impl Fn(&str, &str) -> Option<Job>) {
     let mut version = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut previous = String::new();
+    // the layout page is served from here: it may save its layout, and nothing else
+    let port = listener.local_addr().map_or(0, |a| a.port());
+    let own = [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
     for mut conn in listener.incoming().flatten() {
         let mut buf = [0u8; 8192]; // a browser's request head is past 1 KB at times, and Origin is near its end
         // one that asks nothing (browsers open some in advance) must not hold up the rest
@@ -50,6 +57,7 @@ pub(crate) fn http(listener: TcpListener, state: &Mutex<Served>, history: impl F
         let split = buf[..n].windows(4).position(|w| w == b"\r\n\r\n").map_or(n, |i| i + 4);
         let request = std::str::from_utf8(&buf[..split]).unwrap_or_default();
         let (method, path, trusted) = parse_request(request);
+        let trusted = trusted || path == LAYOUT && headers(request, "origin").next().is_some_and(|o| own.iter().any(|x| x == o));
         if method == "POST" {
             if let Some(job) = trusted.then(|| long(path, &body(&mut conn, request, &buf[split..n]))).flatten() {
                 std::thread::spawn(move || {
@@ -67,15 +75,19 @@ pub(crate) fn http(listener: TcpListener, state: &Mutex<Served>, history: impl F
                     import();
                     "202 Accepted"
                 }
-                ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7", false) => "403 Forbidden",
+                ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7" | LAYOUT, false) => "403 Forbidden",
                 _ => "404 Not Found",
             };
             let _ = conn.write_all(format!("HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
             continue;
         }
         let head = "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n";
+        if path == "/layout" {
+            let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{head}\r\n{LAYOUT_PAGE}", LAYOUT_PAGE.len()).as_bytes());
+            continue;
+        }
         let mut etag = String::new();
-        let body = if path.starts_with("/history") || path == "/recent" || path.starts_with("/recent?") {
+        let body = if path.starts_with("/history") || path == "/recent" || path.starts_with("/recent?") || path == LAYOUT {
             history(path)
         } else {
             let s = state.lock().unwrap();
@@ -205,6 +217,38 @@ mod tests {
         assert!(read(send("", &[])).starts_with("HTTP/1.1 403"));
         go.send(()).unwrap();
         assert!(read(asked).ends_with(r"/backup/export D:\备份\海猴通鉴-备份-20261213.zip"));
+    }
+
+    #[test]
+    fn the_layout_page_is_served_and_only_it_may_save_a_layout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let long = |path: &str, body: &str| -> Option<Job> {
+            let said = format!("{{\"saved\": {body}}}");
+            (path == LAYOUT).then(|| -> Job { Box::new(move || said) })
+        };
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |p| (p == LAYOUT).then(|| "{\"ape\":true}".into()), || (), long));
+        let ask = |head: String| {
+            let mut conn = std::net::TcpStream::connect(at).unwrap();
+            conn.write_all(head.as_bytes()).unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let page = ask("GET /layout HTTP/1.1\r\n\r\n".into());
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("text/html") && page.contains("阵容自定义"));
+        assert!(ask("GET /layout.json HTTP/1.1\r\n\r\n".into()).ends_with("\r\n\r\n{\"ape\":true}"));
+        let post = |origin: &str| ask(format!("POST /layout.json HTTP/1.1\r\n{origin}Content-Length: 2\r\n\r\n{{}}"));
+        // the page itself, under either name of this machine
+        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
+        assert!(post(&format!("Origin: http://localhost:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
+        // any other page, or a page on another port of this machine, may not
+        for bad in ["Origin: https://evil.example\r\n".to_string(), "Origin: http://127.0.0.1:1\r\n".into(), String::new()] {
+            assert!(post(&bad).starts_with("HTTP/1.1 403"), "{bad}");
+        }
+        // and the page's origin gets no other POST
+        let refresh = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://127.0.0.1:{}\r\n\r\n", at.port()));
+        assert!(refresh.starts_with("HTTP/1.1 403"));
     }
 
     #[test]

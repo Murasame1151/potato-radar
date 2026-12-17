@@ -231,6 +231,72 @@ pub fn loads(data: &[u8]) -> Result<Obj> {
     Vm { b: data, nodes: Vec::new(), stack: Vec::new(), marks: Vec::new(), memo: HashMap::new() }.run()
 }
 
+pub fn blob(data: &[u8]) -> Result<Obj> {
+    if data.first() == Some(&0x78) {
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(data), &mut raw).context("msgpack 解压失败")?;
+        let mut c = &raw[..];
+        return unpack(&mut c, 0);
+    }
+    loads(data)
+}
+
+/// One msgpack value, as `loads` keeps a pickled one: bools, nil and ext types become `Other`.
+fn unpack(c: &mut &[u8], depth: usize) -> Result<Obj> {
+    fn take<'a>(c: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        if c.len() < n {
+            bail!("msgpack 提前结束");
+        }
+        let (head, rest) = c.split_at(n);
+        *c = rest;
+        Ok(head)
+    }
+    let uint = |c: &mut &[u8], n: usize| -> Result<u64> { Ok(take(c, n)?.iter().fold(0, |v, b| v << 8 | *b as u64)) };
+    if depth > 32 {
+        bail!("msgpack 嵌套太深");
+    }
+    let op = take(c, 1)?[0];
+    let seq = |c: &mut &[u8], n: u64| (0..n).map(|_| unpack(c, depth + 1)).collect::<Result<Vec<_>>>().map(Obj::Seq);
+    let map = |c: &mut &[u8], n: u64| (0..n).map(|_| Ok((unpack(c, depth + 1)?, unpack(c, depth + 1)?))).collect::<Result<Vec<_>>>().map(Obj::Dict);
+    let bytes = |c: &mut &[u8], n: u64| take(c, n as usize).map(|b| Obj::Bytes(b.to_vec()));
+    let skip = |c: &mut &[u8], n: u64| take(c, n as usize + 1).map(|_| Obj::Other); // ext: its type byte, then the data
+    Ok(match op {
+        0x00..=0x7f => Obj::Int(op as i64),
+        0xe0..=0xff => Obj::Int(op as i8 as i64),
+        0x80..=0x8f => map(c, (op & 0x0f) as u64)?,
+        0x90..=0x9f => seq(c, (op & 0x0f) as u64)?,
+        0xa0..=0xbf => bytes(c, (op & 0x1f) as u64)?,
+        0xc0 | 0xc2 | 0xc3 => Obj::Other,
+        0xc4 | 0xd9 => { let n = uint(c, 1)?; bytes(c, n)? },
+        0xc5 | 0xda => { let n = uint(c, 2)?; bytes(c, n)? },
+        0xc6 | 0xdb => { let n = uint(c, 4)?; bytes(c, n)? },
+        0xc7 => { let n = uint(c, 1)?; skip(c, n)? },
+        0xc8 => { let n = uint(c, 2)?; skip(c, n)? },
+        0xc9 => { let n = uint(c, 4)?; skip(c, n)? },
+        0xca => Obj::Float(f32::from_bits(uint(c, 4)? as u32) as f64),
+        0xcb => Obj::Float(f64::from_bits(uint(c, 8)?)),
+        0xcc => Obj::Int(uint(c, 1)? as i64),
+        0xcd => Obj::Int(uint(c, 2)? as i64),
+        0xce => Obj::Int(uint(c, 4)? as i64),
+        // above i64 cannot be an id or a health value
+        0xcf => i64::try_from(uint(c, 8)?).map_or(Obj::Other, Obj::Int),
+        0xd0 => Obj::Int(uint(c, 1)? as u8 as i8 as i64),
+        0xd1 => Obj::Int(uint(c, 2)? as u16 as i16 as i64),
+        0xd2 => Obj::Int(uint(c, 4)? as u32 as i32 as i64),
+        0xd3 => Obj::Int(uint(c, 8)? as i64),
+        0xd4 => skip(c, 1)?,
+        0xd5 => skip(c, 2)?,
+        0xd6 => skip(c, 4)?,
+        0xd7 => skip(c, 8)?,
+        0xd8 => skip(c, 16)?,
+        0xdc => { let n = uint(c, 2)?; seq(c, n)? },
+        0xdd => { let n = uint(c, 4)?; seq(c, n)? },
+        0xde => { let n = uint(c, 2)?; map(c, n)? },
+        0xdf => { let n = uint(c, 4)?; map(c, n)? },
+        0xc1 => bail!("msgpack 类型 0xc1 不存在"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +312,19 @@ mod tests {
         assert_eq!(loads(b"\x80\x02\x8a\x05\xd0\x37\xdf\xf2\x00.").unwrap(), Obj::Int(4074715088));
         assert_eq!(loads(b"\x80\x02J\xff\xff\xff\xff.").unwrap(), Obj::Int(-1));
         assert!(loads(b"\x80\x02\x95.").is_err());
+    }
+
+    #[test]
+    fn lesta_msgpack_under_zlib() {
+        use std::io::Write;
+        // [[[0, 79351523], [1, True], [8, "CRATE"], [38, ext 3], [42, -1], [9, {"k": 1.5}]]] as Lesta's roster has it
+        let packed = b"\x91\x96\x92\x00\xce\x04\xba\xce\xe3\x92\x01\xc3\x92\x08\xa5CRATE\x92\x26\xd4\x03\x07\x92\x2a\xff\x92\x09\x81\xa1k\xcb\x3f\xf8\x00\x00\x00\x00\x00\x00";
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(packed).unwrap();
+        let pair = |k, v| Obj::Seq(vec![Obj::Int(k), v]);
+        let row = vec![pair(0, Obj::Int(79351523)), pair(1, Obj::Other), pair(8, Obj::Bytes(b"CRATE".to_vec())), pair(38, Obj::Other), pair(42, Obj::Int(-1)), pair(9, Obj::Dict(vec![(Obj::Bytes(b"k".to_vec()), Obj::Float(1.5))]))];
+        assert_eq!(blob(&z.finish().unwrap()).unwrap(), Obj::Seq(vec![Obj::Seq(row)]));
+        // WG's pickle still goes to `loads`
+        assert_eq!(blob(b"\x80\x02J\xff\xff\xff\xff.").unwrap(), Obj::Int(-1));
     }
 }

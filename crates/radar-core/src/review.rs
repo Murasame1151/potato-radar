@@ -202,6 +202,7 @@ pub struct Review {
     pub moments: Vec<Moment>,
     pub best: Vec<Stood>,
     pub blamed: Vec<Stood>,
+    pub clan: Option<crate::clan::Review>,
 }
 
 /// Everything a review is made of.
@@ -219,6 +220,7 @@ pub struct Input<'a> {
     pub id: &'a str,
     /// Without it nobody's due is known: no bursts, no fires, no streaks.
     pub ctx: Option<&'a due::Ctx>,
+    pub clan: Option<&'a crate::clan::Review>,
 }
 
 /// A player of the battle as its first line has him.
@@ -255,6 +257,9 @@ pub fn review(i: &Input) -> Review {
     let (decided, against) = decided(&stages, result);
     let length = i.end.map(|e| e.1).or(curve.last().map(|c| c.0));
     let (best, blamed) = if settled { stood(&who, &did) } else { Default::default() };
+    // a clan battle is on borrowed accounts: nothing of it is told against the matchmaking or the user's own usual
+    // (user, 2026-12-17); its settled frame keeps nobody's experience (`history::settle`)
+    let clan = i.battle["mode"] == "clan";
     Review {
         result: result.map(str::to_owned),
         settled,
@@ -262,12 +267,13 @@ pub fn review(i: &Input) -> Review {
         against,
         classes: length.filter(|_| settled).map(|l| classes(&who, &did, l)).unwrap_or_default(),
         sunk: sunk(&curve, &who, &did),
-        delivered: if settled { delivered(&who, &did) } else { None },
-        own: if settled { own(i, &who, &did) } else { None },
+        delivered: if settled && !clan { delivered(&who, &did) } else { None },
+        own: if settled && !clan { own(i, &who, &did) } else { None },
         moments: moments(i, &who, &did),
         stages,
         best,
         blamed,
+        clan: i.clan.cloned(),
     }
 }
 
@@ -667,7 +673,7 @@ mod tests {
     }
 
     fn told_of(frames: &[Frame], players: &[Did], end: Option<(&str, f64)>) -> Review {
-        review(&Input { battle: &battle(), frames, players, end, results: None, rows: &[], id: "20261213_215811", ctx: None })
+        review(&Input { battle: &battle(), frames, players, end, results: None, rows: &[], id: "20261213_215811", ctx: None, clan: None })
     }
 
     #[test]
@@ -689,6 +695,22 @@ mod tests {
         let flat = told_of(&[at_p(1.0, 0.5), at_p(419.0, 0.55), at_p(800.0, 0.58)], &players, Some(("win", 800.0)));
         assert_eq!((flat.stages.len(), flat.stages[1].to, flat.decided, flat.against), (2, 800.0, None, None));
         assert!(told_of(&[], &players, Some(("win", 800.0))).stages.is_empty());
+    }
+
+    /// A clan battle is on borrowed accounts.
+    #[test]
+    fn a_clan_battle_tells_nothing_by_whose_account_it_is() {
+        let players = [did(1, 150000.0, None, 2.5), did(2, 60000.0, None, 1.0), did(5, 60000.0, None, 1.0), did(6, 60000.0, None, 1.0)];
+        let frames = [at_p(1.0, 0.5), at_p(900.0, 0.9), settled()];
+        let told = |mode: &str| {
+            let mut b = battle();
+            b["mode"] = mode.into();
+            review(&Input { battle: &b, frames: &frames, players: &players, end: Some(("win", 900.0)), results: None, rows: &[], id: "20261213_215811", ctx: None, clan: None })
+        };
+        let (random, clan) = (told("pvp"), told("clan"));
+        assert!(random.delivered.is_some() && random.own.is_some());
+        assert_eq!((clan.delivered, clan.own, clan.best[0].damage), (None, None, 150000.0));
+        assert_eq!((clan.stages, clan.classes), (random.stages, random.classes));
     }
 
     #[test]
@@ -736,7 +758,7 @@ mod tests {
     #[test]
     fn the_user_against_his_own_average() {
         let (b, frames, players) = (battle(), [at_p(1.0, 0.5), settled()], [did(1, 80000.0, None, 1.0)]);
-        let own = |rows: &[Row]| review(&Input { battle: &b, frames: &frames, players: &players, end: None, results: None, rows, id: "20261213_215811", ctx: None }).own;
+        let own = |rows: &[Row]| review(&Input { battle: &b, frames: &frames, players: &players, end: None, results: None, rows, id: "20261213_215811", ctx: None, clan: None }).own;
         // the damage against the account's own average in the ship; the rest needs three earlier battles in it
         assert_eq!(own(&[]), Some(Own { damage: Some([80000.0, 50000.0]), xp: None, hit: None, life: None }));
         let mut rows = vec![row("20261201_100000", BB, 900.0, 100, 30, 600.0), row("20261202_100000", BB, 1100.0, 100, 20, 900.0), row("20261213_215811", BB, 1000.0, 50, 20, 450.0), row("20261203_100000", CA, 5000.0, 1, 1, 1.0)];
@@ -747,7 +769,7 @@ mod tests {
         // an average of two battles is none, and without it there is no line
         let mut new = battle();
         new["allies"]["players"][0]["ship_stats"]["battles"] = json!(2);
-        assert_eq!(review(&Input { battle: &new, frames: &frames, players: &players, end: None, results: None, rows: &rows, id: "20261213_215811", ctx: None }).own, None);
+        assert_eq!(review(&Input { battle: &new, frames: &frames, players: &players, end: None, results: None, rows: &rows, id: "20261213_215811", ctx: None, clan: None }).own, None);
     }
 
     #[test]
@@ -787,7 +809,7 @@ mod tests {
             with_players(400.0, vec![seen(1, 50000.0, 9000.0, None), seen(2, 55000.0, 0.0, None), seen(5, 20000.0, 7000.0, None), seen(4, 99999.0, 0.0, None)]),
             with_players(600.0, vec![seen(1, 52000.0, 9000.0, None), seen(2, 56000.0, 0.0, None), seen(5, 21000.0, 7000.0, None), seen(4, 99999.0, 0.0, None)]),
         ];
-        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c) };
+        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c), clan: None };
         // the enemy's 26,000 with his sinking; the user's 50,000 falls short of 51,000, his credit being in his damage
         // already; 2 dealt his before minute five; 4's ship has no server average
         assert_eq!(kinds(&i), [("burst", Some(acc(5)), 26000.0)]);
@@ -805,7 +827,7 @@ mod tests {
             Frame { alerts: vec![fire(2, 4.0)], ..with_players(600.0, vec![seen(2, 0.0, 900.0, None), seen(3, 0.0, 0.0, None), seen(5, 0.0, 0.0, Some(399.0)), seen(6, 0.0, 0.0, Some(600.0)), seen(7, 0.0, 0.0, None)]) },
             with_players(700.0, vec![seen(2, 0.0, 1500.0, None), seen(3, 0.0, 100.0, None), seen(5, 0.0, 0.0, Some(399.0)), seen(6, 0.0, 0.0, Some(600.0)), seen(7, 0.0, 0.0, Some(700.0))]),
         ];
-        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c) };
+        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c), clan: None };
         let found = moments(&i, &cast(&b), &HashMap::new());
         // five fires when the alert stood highest; two sinkings in a run (the first was too long before), shared with 3 for the last
         assert_eq!(found.iter().map(|m| (m.kind, m.account, m.sec, m.value, m.span)).collect::<Vec<_>>(), [("fire", Some(acc(2)), Some(400.0), 5.0, Some(180.0)), ("streak", Some(acc(2)), Some(700.0), 2.0, Some(100.0))]);
@@ -842,7 +864,7 @@ mod tests {
             frame(502.0, vec![hp(3, 0.3), hp(5, 0.2), hp(2, 0.3)], [30000.0, 80000.0]),
         ];
         let players = [did(7, 0.0, Some(501.0), 1.0)];
-        let i = Input { battle: &b, frames: &frames, players: &players, end: None, results: None, rows: &[], id: "", ctx: None };
+        let i = Input { battle: &b, frames: &frames, players: &players, end: None, results: None, rows: &[], id: "", ctx: None, clan: None };
         let found = moments(&i, &cast(&b), &[(acc(7), &players[0])].into_iter().collect());
         assert_eq!(found.iter().map(|m| (m.kind, m.account, m.ally, m.sec, (m.value * 100.0).round(), m.span)).collect::<Vec<_>>(),
             [("melt", Some(acc(7)), false, Some(501.0), 90.0, Some(1.0)), ("melt", Some(acc(3)), true, Some(104.0), 70.0, Some(4.0))]);
@@ -855,7 +877,7 @@ mod tests {
         // three zones, 0.6 points a second each. A: theirs, ours at 200 until the end (240 points). B: taken from nobody.
         // C: ours, theirs at 300, ours again at 380 (48 points for them, then 132 for us)
         let frames = [zones(100.0, [1, -1, 0]), zones(200.0, [0, -1, 0]), zones(250.0, [0, 0, 0]), zones(300.0, [0, 0, 1]), zones(380.0, [0, 0, 0]), zones(600.0, [0, 0, 0])];
-        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: None };
+        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: None, clan: None };
         let found = moments(&i, &cast(&b), &HashMap::new());
         assert_eq!(found.iter().map(|m| (m.kind, m.zone, m.ally, m.sec, m.value.round())).collect::<Vec<_>>(), [("zone", Some(0), true, Some(200.0), 240.0), ("zone", Some(2), true, Some(380.0), 132.0)]);
         // a map with one zone (arms race) has no such rule
@@ -877,7 +899,7 @@ mod tests {
         }
         let results = json!({ "playersPublicInfo": rows });
         let columns = |version: &str, len: usize| crate::recent::digest::columns_of(&json!({ "clientVersionFromExe": version }), &json!({ "playersPublicInfo": { "1": vec![0; len] } })).unwrap();
-        let i = Input { battle: &b, frames: &[], players: &[], end: None, results: Some((&results, columns("15,11,0,1", 550))), rows: &[], id: "", ctx: None };
+        let i = Input { battle: &b, frames: &[], players: &[], end: None, results: Some((&results, columns("15,11,0,1", 550))), rows: &[], id: "", ctx: None, clan: None };
         // the most of each, when it is enough; somebody who was not in the battle is nobody
         assert_eq!(kinds(&i), [("spot", Some(acc(4)), 90000.0), ("tank", Some(ME), 2100000.0)]);
         // a client whose columns are not known by name tells neither
@@ -890,7 +912,7 @@ mod tests {
         // six zones' worth of captures on a four-zone map would crowd out the rest: one zone first, then the melt
         let zones = |sec: f64, owners: [i64; 4]| Frame { zones: owners.iter().map(|o| Zone(Some(*o), Some(-1), Some(0.0))).collect(), ship_weights: vec![Afloat { account: Some(acc(3)), hp: if sec < 150.0 { 1.0 } else { 0.35 } }], ..with_players(sec, vec![seen(6, if sec < 150.0 { 0.0 } else { 20000.0 }, 0.0, None)]) };
         let frames = [zones(100.0, [1, 1, 1, 1]), zones(148.0, [1, 1, 1, 1]), zones(151.0, [0, 0, 0, 0]), zones(500.0, [1, 1, 1, 1]), zones(1100.0, [1, 1, 1, 1])];
-        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: None };
+        let i = Input { battle: &b, frames: &frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: None, clan: None };
         let found = kinds(&i);
         assert_eq!(found.len(), 5);
         assert_eq!(found.iter().filter(|m| m.0 == "zone").count(), 4);

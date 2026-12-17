@@ -8,6 +8,7 @@ pub mod decoder;
 pub mod defs;
 pub mod divisions;
 pub mod due;
+pub mod lesta;
 pub mod model;
 mod pickle;
 pub mod replay;

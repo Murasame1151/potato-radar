@@ -156,41 +156,64 @@ fn last_played(game: &Path) -> Option<SystemTime> {
     files.filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).filter_map(|m| m.modified().ok()).max()
 }
 
-/// Candidates from GameCenter launchers (WGC, LGC, CN360), Steam libraries and the folder of this exe, in that order.
+/// Candidates from the launchers' records as `gamecenter-locate` reads them (WG, Lesta and the China server's 360
+/// Game Center, then Steam; PR 1 on the public repo, 2026-12-17), then this file's own reading of the WG Game Center
+/// records and Steam libraries as a fallback (the crate drops a whole launcher on one unreadable game_info.xml), then
+/// the folder of this exe.
 fn listed() -> Vec<(PathBuf, Source)> {
-    use gamecenter_locate::{
-        locate_game_center_games, locate_game_centers, locate_steam_games, GameInstance, GameTitle, InstallSource,
-    };
-
+    use gamecenter_locate::{GameTitle, InstallSource};
     let mut found: Vec<(PathBuf, Source)> = Vec::new();
     let mut add = |p: PathBuf, source: Source| {
         if is_game(&p) && !found.iter().any(|f| f.0.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
             found.push((p, source));
         }
     };
-    let mut add_instance = |inst: GameInstance| {
-        if !matches!(inst.title, GameTitle::WorldOfWarships | GameTitle::MirKorabley) || inst.is_test {
-            return;
+    let centers = gamecenter_locate::locate_game_centers().unwrap_or_default();
+    let instances = centers.iter().flat_map(|gc| gamecenter_locate::locate_game_center_games(gc).unwrap_or_default());
+    for inst in instances.chain(gamecenter_locate::locate_steam_games().unwrap_or_default()) {
+        if inst.is_test || !matches!(inst.title, GameTitle::WorldOfWarships | GameTitle::MirKorabley) {
+            continue;
         }
-        let source = match inst.source {
-            InstallSource::GameCenter(_) => Source::GameCenter,
-            InstallSource::Steam => Source::Steam,
-        };
+        let source = if matches!(inst.source, InstallSource::Steam) { Source::Steam } else { Source::GameCenter };
         add(inst.install_dir, source);
-    };
-
-    for gc in locate_game_centers().unwrap_or_default() {
-        for inst in locate_game_center_games(&gc).unwrap_or_default() {
-            add_instance(inst);
+    }
+    let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let apps = Path::new(&program_data).join("Wargaming.net").join("GameCenter").join("apps");
+    let app_re = Regex::new(r"(?i)^wows\.(ww|na|eu|asia|ru|cn)\.production$").unwrap();
+    if let Ok(dirs) = fs::read_dir(&apps) {
+        for dir in dirs.flatten().filter(|d| app_re.is_match(&d.file_name().to_string_lossy())) {
+            for file in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                if let Ok(text) = read_text(&file.path(), 4096, false) {
+                    add(PathBuf::from(text.trim()), Source::GameCenter);
+                }
+            }
         }
     }
-    for inst in locate_steam_games().unwrap_or_default() {
-        add_instance(inst);
+    for library in steam_libraries() {
+        if let Ok(text) = read_text(&library.join("appmanifest_552990.acf"), 256 << 10, false) {
+            if let Some(c) = Regex::new(r#"(?i)"installdir"\s+"([^"]+)""#).unwrap().captures(&text) {
+                add(library.join("common").join(&c[1]), Source::Steam);
+            }
+        }
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         add(dir, Source::Beside);
     }
     found
+}
+
+fn steam_libraries() -> Vec<PathBuf> {
+    let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam") else {
+        return vec![];
+    };
+    let Ok(steam) = key.get_value::<String, _>("SteamPath") else { return vec![] };
+    let mut libraries = vec![PathBuf::from(&steam).join("steamapps")];
+    if let Ok(text) = read_text(&Path::new(&steam).join("steamapps").join("libraryfolders.vdf"), 2 << 20, false) {
+        for c in Regex::new(r#""path"\s+"([^"]+)""#).unwrap().captures_iter(&text) {
+            libraries.push(PathBuf::from(c[1].replace(r"\\", r"\")).join("steamapps"));
+        }
+    }
+    libraries
 }
 
 /// Newest tempArenaInfo.json under `replays`, as ApeRadar scans it (depth 7, 600 dirs), or the one in `profile`: a

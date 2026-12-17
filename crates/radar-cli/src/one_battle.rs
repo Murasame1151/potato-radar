@@ -5,7 +5,8 @@ use crate::{completed, map_id, models_dir};
 use anyhow::Result;
 use radar_core::api::Http;
 use radar_core::plan_a::{self, seat};
-use radar_core::{arena, battle, cache, expected, fetch, game, live, seen, ships, win};
+use radar_core::relay::{self, Relay};
+use radar_core::{arena, battle, cache, expected, fetch, game, history, live, seen, ships, upload, win};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -30,9 +31,10 @@ const SHIP_RETRY_SECS: [u64; 3] = [5, 15, 45];
 ///      the averages, the win rate and what the live model starts from are recomputed.
 /// Returns when the live feed is over and nothing is being fetched; while players are still missing it stays
 /// for the refresh button until `next_battle`.
-pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, mut next_battle: impl FnMut() -> bool) -> Result<()> {
+pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, relay: Option<&Arc<Relay>>, uploads: &[String], state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, mut next_battle: impl FnMut() -> bool) -> Result<()> {
     let started = Instant::now();
     let secs = || started.elapsed().as_secs_f64();
+    let opts = opts.of(&arena);
     let expected_file = data.join("expected.json");
     // what is on disk, until the network has completed it
     let mut tables = (ships::Catalog::load(Some(data.join("ships-extra.json"))), expected::cached(&expected_file).unwrap_or_default());
@@ -43,7 +45,34 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     eprintln!("录像名单里的账号编号 {} 个 | {:.1}s", accounts.len(), secs());
     let mut plan = cache.plan(region, &names, opts, cache::KEEP_SECS);
     plan.know(&accounts);
-    let plan = Arc::new(plan);
+    // The shared cache first, waited for HEDGE_MS at most: what it has fresh is not fetched, what it has older is shown
+    let mut late = relay.map(|r| {
+        let (r, ids) = (r.clone(), relay::ids(&plan.players).into_iter().map(|(_, id)| id).collect::<Vec<_>>());
+        let clans = if opts.mode == plan_a::Mode::Full { ids.clone() } else { Vec::new() };
+        tokio::spawn(async move { r.lookup(region, ids, clans, Vec::new()).await })
+    });
+    let mut answer = None;
+    if let Some(job) = late.as_mut() {
+        if let Ok(got) = tokio::time::timeout(Duration::from_millis(relay::HEDGE_MS), job).await {
+            (answer, late) = (got.ok().flatten(), None);
+        }
+    }
+    let shared = answer.as_ref().map(|a| relay::round(a, &plan.players, opts)).unwrap_or_default();
+    for (i, row) in shared.shown {
+        if plan.need_stats[i] {
+            (plan.players[i], plan.need_stats[i]) = (row, false);
+        }
+    }
+    let plan = Arc::new(plan.marked());
+    let mut fetch_plan = (*plan).clone();
+    for (i, ..) in &shared.fresh {
+        fetch_plan.need_stats[*i] = false;
+    }
+    let aged: Vec<(String, u64)> = shared.fresh.iter().map(|(i, _, age)| (plan.players[*i].name.clone(), *age)).collect();
+    let mut ticket = answer.and_then(|a| a.ticket);
+    if !shared.fresh.is_empty() {
+        eprintln!("共享缓存给了 {} 人 | {:.1}s", shared.fresh.len(), secs());
+    }
 
     // what the local table has seen of each account before this battle; shown for hidden profiles
     let seen = seen::before(data, &replay_stamp(arena.date_time.as_deref().unwrap_or_default()));
@@ -92,7 +121,8 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     // The lookups run on their own task and report each player through this channel: rows fill while the
     // rest of this function waits for other things, and seven-day stats keep arriving after the live feed has started.
     // Both end with this function, so nothing can reach the next battle or take request slots beside it.
-    let clients = fetch::Clients::new()?;
+    let sink = relay.map(|_| Arc::new(Mutex::new(relay::Sink::default())));
+    let clients = fetch::Clients { sink: sink.clone(), ..fetch::Clients::new()? };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut lookups = tokio::task::JoinSet::new();
     let mut start = |plan: Arc<fetch::Plan>, refresh: bool| {
@@ -102,7 +132,10 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             fetch::fetch_progressive(&clients, region, &plan, opts, report).await
         });
     };
-    start(plan.clone(), false);
+    start(Arc::new(fetch_plan), false);
+    for (i, row, _) in shared.fresh {
+        drop(tx.send((i, fetch::Update::Stats(row), false)));
+    }
     let mut catalog = tables.0.clone();
     let completing = async {
         let (filled, expected) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file));
@@ -163,15 +196,34 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     win = predict(&view);
     view.win = win.clone();
     let mut battle = publish(&view)?;
-    let log_file = log_path(log_dir, &arena, &view.date_time);
-    let mut log = write_log(&log_file, &battle, &[])?;
+    let uploading = relay.is_some() && arena.match_group.as_deref().is_some_and(|g| uploads.iter().any(|u| u == g));
+    let log_file = log_path(log_dir, &arena, &view.date_time, uploading);
+    if let Some(dir) = log_file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // what the models are given of everyone, kept beside the battle: the personal correction learns from this alone
+    let seats_of = |view: &battle::BattleView| serde_json::to_string(&seat::plan_view(&for_models(view), &session)).unwrap_or_else(|_| "null".into());
+    let mut seats = seats_of(&view);
+    let mut log = write_log(&log_file, &battle, &seats, &[])?;
+    if let Some(r) = relay.filter(|_| uploading && (arena.recorded() || arena::operation(arena.match_group.as_deref()))) {
+        let head = serde_json::from_str::<serde_json::Value>(&format!("{{\"battle\":{battle}}}")).ok();
+        let told = head.and_then(|h| upload::registration(&h, arena.match_group.as_deref()?, region.code()));
+        if let Some(told) = told {
+            let r = r.clone();
+            tokio::spawn(async move { r.register(told).await });
+        }
+    }
     let keep = |cache: &mut cache::PlayerCache, players: &[fetch::RawPlayer], extras_done: bool| {
         cache.store(region, &plan, players, opts, extras_done);
+        for (name, age) in &aged {
+            cache.backdate(region, name, *age);
+        }
         if let Err(e) = cache.save() {
             eprintln!("玩家缓存保存失败: {e:#}");
         }
     };
     keep(&mut cache, &players, false);
+    send_up(relay, &mut ticket, &mut late, &sink).await;
     eprintln!("战绩和赛前 {win:?} | 第一行 {:.1}s，全部 {:.1}s，没拉到 {} 人", first_stats.unwrap_or_default(), secs(), failed(&players));
 
     // who came from the cache is brought up to date now that nobody is waiting; `refreshing` = answers still to come
@@ -193,6 +245,11 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     let mut ranked_job = tokio::task::JoinSet::new();
     let plan_feed = plans.cloned().map(|p| (p, session.clone(), personal.then(|| data.to_path_buf())));
     let mut feed = LiveFeed::open(&arena, &view, &models_dir(data), Some(&game::live_replay(file)), &expected_file, plan_feed).map_err(|e| eprintln!("这一局没有实况: {e:#}")).ok();
+    // the closing stake of the feed once it is over (`close`)
+    let mut tail: Option<String> = None;
+    if let Some((feed, game)) = feed.as_mut().zip(radar_core::streamer::game_of(file)) {
+        feed.streamer(radar_core::streamer::read(game));
+    }
     let mut refetch = fetch::Refetch::default();
     // Ships the catalogue still lacks (the one request failed, or WG left them out of its answer) are asked for again
     // beside the live feed: until they are known they count as nameless and without a tier. Ends with this function.
@@ -247,6 +304,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         if rescore {
             let view = render(&players, &win);
             win = predict(&view);
+            seats = seats_of(&view);
             // the live estimate starts from the same numbers; the lines already given stay as they were
             if let Some(feed) = &mut feed {
                 feed.update(&for_models(&view));
@@ -271,7 +329,8 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         let refreshed = was_refreshing && refreshing == 0;
         if complete || refreshed || ships_found || round && waits(&players, "stats") == 0 {
             keep(&mut cache, &players, complete || !fetching);
-            match write_log(&log_file, &battle, &state.lock().unwrap().live) {
+            send_up(relay, &mut ticket, &mut late, &sink).await;
+            match write_log(&log_file, &battle, &seats, &[state.lock().unwrap().live.as_slice(), tail.as_slice()].concat()) {
                 Ok(file) => log = file,
                 Err(e) => eprintln!("留底没更新: {e:#}"),
             }
@@ -281,8 +340,8 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         }
         // shortcut: one roster snapshot misses late recoveries, revisit with the minute-5 fallback policy.
         if let Some(tx) = full_tx.take_if(|_| complete) {
-            let (clients, players, file) = (clients.clone(), players.clone(), data.join("clans.json"));
-            full_job.spawn(async move { drop(tx.send(full_inputs(&clients, region, &players, opts, file, &fetch::FULL_TRIES).await)) });
+            let (clients, players, file, relay) = (clients.clone(), players.clone(), data.join("clans.json"), relay.cloned());
+            full_job.spawn(async move { drop(tx.send(full_inputs(&clients, region, &players, opts, file, &fetch::FULL_TRIES, relay).await)) });
         }
         if let Some(tx) = ranked_tx.take_if(|_| complete) {
             let asked: Vec<(String, String)> = players.iter().zip(&arena.vehicles).filter_map(|(p, v)| Some((p.account_id.clone()?, v.ship_id.clone()))).collect();
@@ -297,8 +356,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             eprintln!("全部拉完 | 第一个人品或七天 {:.1}s，{:.1}s", first_extras.unwrap_or_default(), secs());
         }
         match feed.as_mut().map(LiveFeed::poll) {
-            Some(Ok(Poll::Line(mut line))) => {
-                sanitize_live(&mut line);
+            Some(Ok(Poll::Line(line))) => {
                 let frame = serde_json::from_value(line["live"].clone()).ok();
                 let line = line.to_string();
                 writeln!(log, "{line}")?;
@@ -306,32 +364,51 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
                 state.live.push(line);
                 state.frames.extend(frame);
             }
-            Some(Ok(Poll::Ended)) => feed = None,
+            Some(Ok(Poll::Ended)) => {
+                close(feed.take(), &mut log, &mut tail)?;
+            }
             Some(Err(e)) => {
                 eprintln!("实况中断: {e:#}");
                 feed = None;
             }
             // A renamed replay can stay open at EOF forever without being truncated.
             Some(Ok(Poll::Idle)) | None if next_battle() => {
+                close(feed.take(), &mut log, &mut tail)?;
                 if fetching || refreshing > 0 {
                     keep(&mut cache, &players, !fetching); // what had landed by now
-                    write_log(&log_file, &battle, &state.lock().unwrap().live)?;
+                    write_log(&log_file, &battle, &seats, &[state.lock().unwrap().live.as_slice(), tail.as_slice()].concat())?;
                 }
+                send_up(relay, &mut ticket, &mut late, &sink).await;
                 return Ok(());
             }
             Some(Ok(Poll::Idle)) => {}
-            None if !fetching && refreshing == 0 && failed(&players) == 0 => return Ok(()),
+            None if !fetching && refreshing == 0 && failed(&players) == 0 => {
+                send_up(relay, &mut ticket, &mut late, &sink).await;
+                return Ok(());
+            }
             None => settle.poll(),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
+/// The battle's feed is over: its closing stake goes into the log after the last frame, and is kept for the log's
+/// rewrites (`tail`), not with the frames the windows are shown.
+fn close(feed: Option<LiveFeed>, log: &mut std::fs::File, tail: &mut Option<String>) -> Result<()> {
+    if let Some(line) = feed.and_then(|mut f| f.close()) {
+        writeln!(log, "{line}")?;
+        *tail = Some(line);
+    }
+    Ok(())
+}
+
 /// Where the log of this battle goes: into the history for one that is recorded (`arena::recorded`), else a scratch
-/// file outside it that the next such battle writes over (the live view reads what `serve` holds, not this file).
-fn log_path(log_dir: &Path, arena: &arena::Arena, date_time: &str) -> std::path::PathBuf {
+/// file outside it that the next such battle writes over (the live view reads what `serve` holds, not this file). An
+fn log_path(log_dir: &Path, arena: &arena::Arena, date_time: &str, uploading: bool) -> std::path::PathBuf {
     if arena.recorded() {
         log_dir.join(format!("{}.jsonl", replay_stamp(date_time)))
+    } else if uploading && arena::operation(arena.match_group.as_deref()) {
+        log_dir.with_file_name(history::OPS_LOGS).join(format!("{}.jsonl", replay_stamp(date_time)))
     } else {
         std::env::temp_dir().join("potato-radar-unrecorded.jsonl")
     }
@@ -347,6 +424,9 @@ fn for_models(view: &battle::BattleView) -> battle::BattleView {
 /// It reads no clan or deep stats (those of the full mode are for minute 5), and the seats have no roster yet, so
 /// everyone counts as solo. `personal` = the data folder when 设置 ticks 「个人修正」.
 pub(crate) fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>) -> win::WinProbability {
+    if win::clan(view) {
+        return win::WinProbability::default();
+    }
     let mut win = win::predict(view, map);
     win.margin = win.margin.filter(|p| p.is_finite());
     if let Some(mode) = plan_a {
@@ -415,8 +495,16 @@ async fn retry_ships(mut catalog: ships::Catalog, wg: Http, region: game::Region
 }
 
 /// `fetch::fetch_full_inputs` with the clan cache in `file`, whose disk I/O leaves the runtime's other work running.
-pub(crate) async fn full_inputs(clients: &fetch::Clients, region: game::Region, players: &[fetch::RawPlayer], opts: fetch::Options, file: std::path::PathBuf, tries: &[Duration]) -> Option<fetch::FullFetch> {
+pub(crate) async fn full_inputs(clients: &fetch::Clients, region: game::Region, players: &[fetch::RawPlayer], opts: fetch::Options, file: std::path::PathBuf, tries: &[Duration], relay: Option<Arc<Relay>>) -> Option<fetch::FullFetch> {
     let mut clans = tokio::task::block_in_place(|| cache::ClanCache::load(Some(file)));
+    if let Some(r) = relay.filter(|_| opts.mode == plan_a::Mode::Full) {
+        let ids: Vec<u64> = players.iter().filter_map(|p| p.clan.as_ref()?.clan_id).filter(|c| *c > 0 && clans.get(region, *c).is_none()).map(|c| c as u64).collect();
+        if let Ok(Some(a)) = tokio::time::timeout(Duration::from_secs(3), r.lookup(region, Vec::new(), Vec::new(), ids)).await {
+            for h in a.ladders.into_iter().filter(|h| h.fresh(relay::LADDER_FRESH)) {
+                clans.insert_aged(region, h.data, h.age);
+            }
+        }
+    }
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let got = fetch::fetch_full_inputs(clients, region, players, opts, now, &mut clans, tries).await;
     if let Err(e) = tokio::task::block_in_place(|| clans.save()) {
@@ -425,11 +513,25 @@ pub(crate) async fn full_inputs(clients: &fetch::Clients, region: game::Region, 
     got
 }
 
-/// The battle record /history reads, then every live line so far. Returns the file, open for the lines to come.
+/// What this battle fetched from vortex goes to the shared cache under its lookup's ticket, also when that answer
+/// came after the hedge; without a ticket it is dropped (the cache would not take it).
+async fn send_up(relay: Option<&Arc<Relay>>, ticket: &mut Option<String>, late: &mut Option<tokio::task::JoinHandle<Option<relay::Answer>>>, sink: &Option<Arc<Mutex<relay::Sink>>>) {
+    let (Some(r), Some(sink)) = (relay, sink) else { return };
+    if let Some(job) = late.take_if(|j| j.is_finished()) {
+        *ticket = job.await.ok().flatten().and_then(|a| a.ticket);
+    }
+    let got = std::mem::take(&mut *sink.lock().unwrap());
+    let Some(t) = ticket.clone() else { return };
+    let r = r.clone();
+    tokio::spawn(async move { r.upload(&t, got.stats, got.clans).await });
+}
+
+/// The battle record /history reads and the `seats` the models were given (JSON of `seat::plan_view`; `history::seats`
+/// reads them), then every live line so far. Returns the file, open for the lines to come.
 /// Written beside the target and swapped in, so a reader never sees half a file.
-pub(crate) fn write_log(path: &Path, battle: &str, live: &[String]) -> Result<std::fs::File> {
+pub(crate) fn write_log(path: &Path, battle: &str, seats: &str, live: &[String]) -> Result<std::fs::File> {
     let tmp = path.with_extension("tmp");
-    let mut text = format!("{{\"battle\":{battle}}}\n");
+    let mut text = format!("{{\"battle\":{battle},\"seats\":{seats}}}\n");
     for line in live {
         text.push_str(line);
         text.push('\n');
@@ -449,11 +551,15 @@ mod tests {
     fn only_a_recorded_battle_is_logged_in_the_history() {
         let at = |group: &str, per_team: u64| {
             let json = format!(r#"{{"vehicles":[{{"id":1,"name":"a","relation":0,"shipId":1}}],"matchGroup":"{group}","playersPerTeam":{per_team}}}"#);
-            log_path(Path::new("live-log"), &arena::parse_arena_bytes(json.as_bytes()).unwrap(), "13.12.2026 23:57:39")
+            log_path(Path::new("live-log"), &arena::parse_arena_bytes(json.as_bytes()).unwrap(), "13.12.2026 23:57:39", true)
         };
         assert_eq!(at("pvp", 12), Path::new("live-log").join("20261213_235739.jsonl"));
         assert_eq!(at("ranked", 7), Path::new("live-log").join("20261213_235739.jsonl"));
         assert!(!at("pvp", 1).starts_with("live-log") && !at("cooperative", 12).starts_with("live-log"));
+        // an operation beside the history, for the upload; nowhere kept with the switch off
+        assert_eq!(at("pve", 7), Path::new("live-log-ops").join("20261213_235739.jsonl"));
+        let json = r#"{"vehicles":[{"id":1,"name":"a","relation":0,"shipId":1}],"matchGroup":"pve","playersPerTeam":7}"#;
+        assert!(!log_path(Path::new("live-log"), &arena::parse_arena_bytes(json.as_bytes()).unwrap(), "13.12.2026 23:57:39", false).starts_with("live-log-ops"));
     }
 
     #[tokio::test]
@@ -479,7 +585,7 @@ mod tests {
         let first_shown = || async {
             let state = Arc::new(Mutex::new(Served::default()));
             let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
-            let battle = one_battle(&file, arena::read_arena(&file).unwrap(), region, &data, opts, false, None, &state, &data, &mut settle, || true);
+            let battle = one_battle(&file, arena::read_arena(&file).unwrap(), region, &data, opts, false, None, None, &[], &state, &data, &mut settle, || true);
             assert!(tokio::time::timeout(Duration::ZERO, battle).await.is_err());
             let shown = state.lock().unwrap().battle.take().unwrap();
             serde_json::from_str::<serde_json::Value>(&shown).unwrap()
@@ -500,13 +606,13 @@ mod tests {
     #[test]
     fn the_log_can_be_rewritten_while_it_is_open() {
         let path = std::env::temp_dir().join(format!("potato-radar-log-{}.jsonl", std::process::id()));
-        let mut log = write_log(&path, "{\"win\":1}", &[]).unwrap();
+        let mut log = write_log(&path, "{\"win\":1}", "null", &[]).unwrap();
         writeln!(log, "{{\"clock\":1}}").unwrap();
-        log = write_log(&path, "{\"win\":2}", &["{\"clock\":1}".into()]).unwrap();
+        log = write_log(&path, "{\"win\":2}", "null", &["{\"clock\":1}".into()]).unwrap();
         writeln!(log, "{{\"clock\":2}}").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(text, "{\"battle\":{\"win\":2}}\n{\"clock\":1}\n{\"clock\":2}\n");
+        assert_eq!(text, "{\"battle\":{\"win\":2},\"seats\":null}\n{\"clock\":1}\n{\"clock\":2}\n");
     }
 
     #[test]
@@ -533,6 +639,44 @@ mod tests {
         assert!(if ally { read > shown } else { read < shown }, "{shown} {read}");
     }
 
+    /// (`personal_cap`), and by nothing when it learned from a model that knew nobody (`personal::blind`).
+    #[test]
+    fn the_personal_correction_moves_the_forecast_by_half_a_logit_at_most() {
+        use plan_a::personal::{self, Personal};
+        // twelve a side, all alike; the user is P1
+        let vehicles: Vec<String> = (1..=24).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i == 1 { 0 } else if i <= 12 { 1 } else { 2 })).collect();
+        let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"pvp","playersPerTeam":12,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();
+        let fought = fetch::Combat { battles: 2000, wins: 1000, damage: 100_000_000, frags: 1500, survived: 700 };
+        let ship = fetch::Combat { battles: 200, wins: 100, damage: 10_000_000, frags: 150, survived: 70 };
+        let raws = (1..=24).map(|i| fetch::RawPlayer { account_id: Some(i.to_string()), status: fetch::Status::Ready, overall: fought, solo: fought, ships: HashMap::from([("3248404240".to_string(), ship)]), ..fetch::RawPlayer::new(&format!("P{i}")) }).collect();
+        let expected = HashMap::from([("3248404240".to_string(), expected::Expected { damage: 50_000.0, frags: 0.75, win_rate: 50.0 })]);
+        let view = battle::build(&arena, game::Region::Asia, raws, &ships::Catalog::load(None), &expected);
+        let data = std::env::temp_dir().join(format!("potato-radar-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let logit = || {
+            let p = forecast(Some(plan_a::Mode::NoApi), &view, "00_CO_ocean", &seat::Session::default(), Some(&data)).margin.unwrap();
+            (p / (1.0 - p)).ln()
+        };
+        let hyper = plan_a::Mode::NoApi.hyper();
+        let moved_with = |s0: f64, h0: f64, n_battles: u64, fresh: f64| {
+            let mut me = Personal::new(hyper);
+            (me.pre.s0, me.pre.h0, me.pre.n_battles) = (s0, h0, n_battles);
+            personal::save(&me, &personal::file(&data, 1)).unwrap();
+            logit() - fresh
+        };
+        let fresh = logit(); // no file yet
+        let (up, down) = (moved_with(40.0, 5.0, 20, fresh), moved_with(-40.0, 5.0, 20, fresh));
+        // a small one goes in whole: 1.5 / (5 + λ0)
+        let small = moved_with(1.5, 5.0, 20, fresh);
+        // 200 battles whose chances were all 50%: p(1 − p) = 0.25 each
+        let weights = (1.0 - hyper.gamma.powi(200)) / (1.0 - hyper.gamma);
+        let blind = moved_with(40.0, 0.25 * weights, 200, fresh);
+        std::fs::remove_dir_all(&data).unwrap();
+        assert!((up - 0.5).abs() < 1e-9 && (down + 0.5).abs() < 1e-9, "{up} {down}");
+        assert!((small - 1.5 / (5.0 + hyper.lam0)).abs() < 1e-9, "{small}");
+        assert!(blind.abs() < 1e-9, "{blind}");
+    }
+
     #[test]
     fn non_finite_pre_battle_win_rate_becomes_none() {
         let arena = arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":1,"mapName":"spaces/00_CO_ocean"}"#).unwrap();
@@ -549,7 +693,7 @@ mod tests {
         for per_team in [1u64, 3] {
             let json = format!(r#"{{"vehicles":[{{"id":1,"name":"Player_01","relation":0,"shipId":3248404240}}],"matchGroup":"pvp","playersPerTeam":{per_team},"mapName":"spaces/00_CO_ocean"}}"#);
             let arena = arena::parse_arena_bytes(json.as_bytes()).unwrap();
-            assert!(!log_path(Path::new("live-log"), &arena, "13.12.2026 22:55:43").starts_with("live-log"));
+            assert!(!log_path(Path::new("live-log"), &arena, "13.12.2026 22:55:43", true).starts_with("live-log"));
         }
     }
 
@@ -557,7 +701,7 @@ mod tests {
     fn bot_padded_random_is_not_logged_in_history() {
         let json = r#"{"vehicles":[{"id":1,"name":"Player_01","relation":0,"shipId":3248404240},{"id":2,"name":":Bot_01:","relation":2,"shipId":3248404240}],"matchGroup":"pvp","playersPerTeam":12,"mapName":"spaces/46_Estuary"}"#;
         let arena = arena::parse_arena_bytes(json.as_bytes()).unwrap();
-        assert!(!log_path(Path::new("live-log"), &arena, "16.12.2026 12:00:00").starts_with("live-log"));
+        assert!(!log_path(Path::new("live-log"), &arena, "16.12.2026 12:00:00", true).starts_with("live-log"));
     }
 
     #[test]

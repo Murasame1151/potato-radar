@@ -27,7 +27,8 @@ pub fn seats(battle: &Value, expected: &ExpectedMap) -> HashMap<i64, Seat> {
             let ship = &p["ship"];
             let id = ship["id"].as_str().map(str::to_owned).or(ship["id"].as_i64().map(|i| i.to_string()));
             let (Some(account), Some(avg)) = (account, id.and_then(|id| expected.get(&id)).map(|e| e.damage).filter(|d| *d > 0.0)) else { continue };
-            let ratio = counted(p["ship_stats"]["damage_ratio_adj"].as_f64());
+            // a clan battle is played on borrowed accounts: everyone is due his ship's server average
+            let ratio = counted(p["ship_stats"]["damage_ratio_adj"].as_f64().filter(|_| battle["mode"] != "clan"));
             out.insert(account, Seat { whole: avg * ratio, ratio, class: ship["kind"].as_str().unwrap_or("Unknown").into(), tier: ship["tier"].as_i64().unwrap_or(0), ally });
         }
     }

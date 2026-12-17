@@ -11,11 +11,18 @@ tokio.workspace = true
 reqwest.workspace = true
 regex.workspace = true
 futures = "0.3"
-gamecenter-locate = "0.1.0"
+winreg = "0.55"
+# game.rs: the launchers' records (WG, Lesta, 360, Steam); pinned, a new crate by one author (PR 1, 2026-12-17)
+gamecenter-locate = "=0.1.0"
 # a finished replay is the live packet stream under Blowfish and zlib (live/replay.rs)
 blowfish = "0.9"
 flate2 = "1"
+# seal.rs: what a stake takes of a logged line
+sha2 = "0.10"
+radar-seal-sys = { path = "../radar-seal-sys" }
 radar-model-sys = { path = "../radar-model-sys", features = ["host", "serde"] }
+relay-proto = { path = "../relay-proto" }
+ring = "0.17"
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["float_roundtrip"] }

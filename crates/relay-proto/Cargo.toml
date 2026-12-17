@@ -1,0 +1,12 @@
+[package]
+name = "relay-proto"
+version = "0.1.0"
+edition = "2021"
+# records, the requests and answers between them, and the checks an upload has to pass. Pure Rust: the server is ARM Linux.
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# DeepStats, PlayerClan, ClanInfo; without `host` it links nothing
+radar-model-sys = { path = "../radar-model-sys", features = ["serde"] }
+ring = "0.17"

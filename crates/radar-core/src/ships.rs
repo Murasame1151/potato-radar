@@ -4,7 +4,7 @@ use crate::api::Http;
 use crate::game::Region;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +25,10 @@ pub struct Ship {
     /// AirCarrier | Battleship | Cruiser | Destroyer | Submarine | Unknown
     pub kind: String,
     pub nation: String,
+    /// A ship no table has (a test ship) sails as this one: its tier, class and nation are this one's, and the models
+    /// read this id (`battle::stand_ins`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +43,28 @@ pub struct Catalog {
     /// How strong each ship is among its tier and class (`shiptool`), by the ships known when the catalogue was read:
     /// a ship learned later has none until the next battle.
     strength: std::sync::Arc<crate::shiptool::Strength>,
+    /// The ships still in testing (`testing_of`): the last whole encyclopedia's, else the bundled list.
+    testing: HashSet<String>,
+}
+
+/// experimental ships and Schlieffen (co-op only), by the game's own groups on 2026-12-17.
+const NOT_IN_TESTING: [&str; 7] = ["3531519984", "3540989648", "3550394096", "3550427120", "3551442384", "3552491344", "3330225968"];
+
+/// The encyclopedia's ships still in testing (ST, CC, NDA): the game's groups `demoWithoutStats`, flagged
+/// `has_demo_profile`, and `demoWithoutStatsPrem`, which has no flag and shows as a ship neither premium nor special in
+/// nothing else. `ships` is the whole encyclopedia, `ship_id: {is_premium, is_special, has_demo_profile, next_ships}`.
+pub fn testing_of(ships: &serde_json::Map<String, serde_json::Value>) -> HashSet<String> {
+    let flag = |s: &serde_json::Value, k: &str| s[k].as_bool().unwrap_or(false);
+    let mut in_tree = HashSet::new();
+    for (id, s) in ships {
+        if let Some(next) = s["next_ships"].as_object().filter(|n| !n.is_empty()) {
+            in_tree.extend(next.keys().cloned().chain([id.clone()]));
+        }
+    }
+    let testing = |id: &String, s: &serde_json::Value| {
+        flag(s, "has_demo_profile") || !(flag(s, "is_premium") || flag(s, "is_special") || in_tree.contains(id))
+    };
+    ships.iter().filter(|(id, s)| s.is_object() && !NOT_IN_TESTING.contains(&id.as_str()) && testing(id, s)).map(|(id, _)| id.clone()).collect()
 }
 
 /// An encyclopedia/ships request; Lesta's and the China server have none of their own here: the European and the
@@ -49,8 +75,13 @@ fn encyclopedia(http: &Http, region: Region, params: &[(&str, &str)]) -> Result<
         Region::Cn => Region::Asia,
         other => other,
     };
-    let params: Vec<(&str, &str)> = [("fields", "ship_id,name,nation,tier,type"), ("language", "en")].into_iter().chain(params.iter().copied()).collect();
+    let params: Vec<(&str, &str)> = [("fields", "ship_id,name,nation,tier,type,is_premium,is_special,has_demo_profile,next_ships"), ("language", "en")].into_iter().chain(params.iter().copied()).collect();
     http.wg_url(region, "encyclopedia/ships", &params)
+}
+
+/// `ships-testing.json` beside the catalogue file: the list the last whole encyclopedia gave.
+fn testing_file(cache_file: Option<&PathBuf>) -> Option<PathBuf> {
+    cache_file.map(|p| p.with_file_name("ships-testing.json"))
 }
 
 fn bundled() -> HashMap<String, CatalogShip> {
@@ -69,7 +100,25 @@ impl Catalog {
         // ShipTool's table lies beside the catalogue file (`shiptool::refresh` puts it there); without one, the built-in
         let table = crate::shiptool::load(cache_file.as_deref().and_then(|p| p.parent()).map(crate::shiptool::file).as_deref());
         let strength = crate::shiptool::strength(&table, |id| ships.get(id).map(|s| (s.tier, s.kind.clone())));
-        Self { ships, cache_file, strength: std::sync::Arc::new(strength) }
+        let testing = testing_file(cache_file.as_ref())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json"));
+        Self { ships, cache_file, strength: std::sync::Arc::new(strength), testing }
+    }
+
+    /// A ship no table has (a test ship from a test client, or one the encyclopedia has not got yet) or one in testing.
+    pub fn is_test(&self, id: &str) -> bool {
+        !self.ships.contains_key(id) || self.testing.contains(id)
+    }
+
+    /// The player sails a test ship (`is_test`) in this battle (an arena block as JSON: a replay's header): its replay is
+    /// left alone and it is not sent. Only the player's own ship counts (user, 2026-12-17: "过滤只过滤本人玩这个船。nda
+    /// 只限制这个，其他人看到不管"). Never on Lesta's server: its own ships and its testing are not in these tables
+    /// (user, 2026-12-17: "查不到的船不管"；"莱服先不过滤").
+    pub fn plays_test_ship(&self, arena: &serde_json::Value) -> bool {
+        !crate::live::lesta::is(arena)
+            && arena["vehicles"].as_array().into_iter().flatten().filter(|v| v["relation"] == 0).filter_map(|v| v["shipId"].as_u64()).any(|id| self.is_test(&id.to_string()))
     }
 
     /// Points of win rate the ship stands above its tier and class at low, medium, high skill and for everybody.
@@ -79,8 +128,8 @@ impl Catalog {
 
     pub fn get(&self, id: &str) -> Ship {
         match self.ships.get(id) {
-            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone() },
-            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into() },
+            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone(), stand_in: None },
+            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into(), stand_in: None },
         }
     }
 
@@ -120,19 +169,30 @@ impl Catalog {
     }
 
     /// Every ship of the encyclopedia that is in no table yet, page by page; returns how many were new. The file is
-    /// written even when nothing was: its age says when this last succeeded.
+    /// written even when nothing was: its age says when this last succeeded. The ships in testing are worked out
+    /// afresh from the whole of it (`testing_of`), so a ship out of testing leaves the list.
     pub async fn fill_all(&mut self, http: &Http, region: Region) -> Result<usize> {
-        let (mut added, mut page, mut pages) = (0, 1, 1);
+        let (mut added, mut page, mut pages, mut all) = (0, 1, 1, serde_json::Map::new());
         while page <= pages {
             let url = encyclopedia(http, region, &[("limit", "100"), ("page_no", &page.to_string())])?;
             let answer = http.wg_json(&url).await?;
             pages = answer["meta"]["page_total"].as_u64().unwrap_or(1);
             for (id, ship) in answer["data"].as_object().into_iter().flatten() {
                 added += self.take(id, ship) as usize;
+                all.insert(id.clone(), ship.clone());
             }
             page += 1;
         }
         self.save()?;
+        let testing = testing_of(&all);
+        // a season has some tens; hundreds mean the answer lost its flags, and would keep the player's own battles out
+        anyhow::ensure!(testing.len() <= 200, "测试船名单算出 {} 条，不像真的，没换", testing.len());
+        if let Some(path) = testing_file(self.cache_file.as_ref()) {
+            let mut ids: Vec<&String> = testing.iter().collect();
+            ids.sort();
+            crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
+        }
+        self.testing = testing;
         Ok(added)
     }
 
@@ -164,8 +224,10 @@ mod tests {
     /// only what the bundled table lacks, and a second catalogue read before this one wrote does not lose its ships.
     #[test]
     fn the_whole_encyclopedia_is_merged_in() {
-        let file = std::env::temp_dir().join(format!("potato-radar-ships-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&file);
+        let dir = std::env::temp_dir().join(format!("potato-radar-ships-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ships-extra.json");
         let mut http = Http::new(Default::default()).unwrap();
         http.answer = Some(std::sync::Arc::new(|url: &str| {
             let ship = |name: &str, tier: u8| serde_json::json!({"name": name, "nation": "usa", "tier": tier, "type": "Cruiser"});
@@ -189,6 +251,41 @@ mod tests {
         let mut ids: Vec<&str> = saved.keys().map(String::as_str).collect();
         ids.sort();
         assert_eq!(ids, ["1", "3", "7"]);
-        let _ = std::fs::remove_file(file);
+        assert!(Catalog::load(Some(file.clone())).is_test("1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// ship are not.
+    #[test]
+    fn ships_in_testing() {
+        let all = serde_json::json!({
+            "10": {"has_demo_profile": true, "is_special": true, "is_premium": false, "next_ships": {}},
+            "11": {"has_demo_profile": false, "is_special": false, "is_premium": false, "next_ships": {}},
+            "20": {"has_demo_profile": false, "is_special": false, "is_premium": false, "next_ships": {"21": 1000}},
+            "21": {"has_demo_profile": false, "is_special": false, "is_premium": false, "next_ships": {}},
+            "30": {"has_demo_profile": false, "is_special": false, "is_premium": true, "next_ships": {}},
+            "31": {"has_demo_profile": false, "is_special": true, "is_premium": false, "next_ships": {}},
+            (NOT_IN_TESTING[0]): {"has_demo_profile": false, "is_special": false, "is_premium": false, "next_ships": {}},
+            "40": null,
+        });
+        let mut got: Vec<String> = testing_of(all.as_object().unwrap()).into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["10", "11"]);
+    }
+
+    /// Only the player's own ship keeps a battle out: one in testing or in no table, not someone else's.
+    #[test]
+    fn only_the_players_own_test_ship_counts() {
+        let c = Catalog::load(None);
+        let (known, testing) = ("3760175088", "3248437232"); // Franklin D. Roosevelt; North Carolina 2, in testing on 2026-12-17
+        assert!(!c.is_test(known) && c.is_test(testing) && c.is_test("1"));
+        let battle = |mine: &str, theirs: &str| serde_json::json!({"vehicles": [{"relation": 0, "shipId": mine.parse::<u64>().unwrap()}, {"relation": 2, "shipId": theirs.parse::<u64>().unwrap()}]});
+        assert!(!c.plays_test_ship(&battle(known, testing)));
+        assert!(!c.plays_test_ship(&battle(known, "1")));
+        assert!(c.plays_test_ship(&battle(testing, known)));
+        assert!(c.plays_test_ship(&battle("1", known)));
+        let mut lesta = battle(testing, known);
+        lesta["clientVersionFromXml"] = serde_json::json!("26.12.0.0");
+        assert!(!c.plays_test_ship(&lesta), "Lesta's battles are not filtered");
     }
 }

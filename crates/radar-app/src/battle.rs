@@ -2,8 +2,25 @@
 //! format files (the web UI was removed on 2026-12-15; it is in Git history).
 use crate::lang::Lang;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+thread_local! {
+    /// 主播模式 while a page is drawn (`streamer`): None off, else account -> the name the streamer mod gives him.
+    static STREAMER: RefCell<Option<HashMap<i64, String>>> = const { RefCell::new(None) };
+}
+
+/// are the streamer mod's, as the latest frame has them.
+pub fn streamer(m: &Model, on: bool) {
+    let names = on.then(|| m.frame.as_ref().map(|f| f.streamer.iter().cloned().collect()).unwrap_or_default());
+    STREAMER.set(names);
+}
+
+/// `Live::streamer` as logged; a list of another shape (the numbers of 2026-12-17's first build) is none.
+fn streamer_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(i64, String)>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
 
 #[derive(Deserialize, Clone)]
 pub struct Ship {
@@ -13,6 +30,9 @@ pub struct Ship {
     /// 0 for a ship the table does not know.
     #[serde(default)]
     pub tier: u8,
+    /// A test ship no table has sails as this one (`radar_core::battle::stand_ins`).
+    #[serde(default)]
+    pub stand_in: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -50,7 +70,9 @@ pub struct Flags {
     pub novice: bool,
     pub reroll: bool,
     pub low_tier_monster: bool,
+    /// 车队组件 since 2026-12-17 (靠车队 before, by another rule).
     pub division_carried: bool,
+    pub super_boss: bool,
     pub afk_bot: bool,
 }
 
@@ -270,7 +292,7 @@ impl PlayerNow {
 }
 
 /// What a swing of the win chance is put down to: "sink", "health", "zone", "start" (the pre-battle number giving
-/// way to the live one) or "m5" (the minute-5 model taking over).
+/// way to the live one), "m5" (the minute-5 model taking over) or "pick" (an Arms Race pick-up, `ally` = ours).
 #[derive(Deserialize, Clone)]
 pub struct Cause {
     pub kind: String,
@@ -315,6 +337,36 @@ pub struct Own {
     /// None in a log from before 2026-12-16.
     #[serde(default)]
     pub even: Option<f64>,
+    /// Damage to three to one; None in a log from before 2026-12-17.
+    #[serde(default)]
+    pub sure: Option<f64>,
+    /// The user's spotting and potential damage as damage worth as much (0 in a log from before 2026-12-17).
+    #[serde(default)]
+    pub credit: f64,
+}
+
+/// The damage line the user goes for, by the chance now (user, 2026-12-17: "中大劣势及以下显示还要c多少才能五五开";
+/// "小劣势，均势，优势显示打多少能稳赢75%胜率"; "如果胜率跳到下一档，自动适用新的进度条"): even odds below 30%, three
+/// to one below 75%, and above that it is done.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Goal {
+    Even(f64),
+    Sure(f64),
+    Done,
+}
+impl Own {
+    pub fn goal(&self, chance: Option<f64>) -> Option<Goal> {
+        let even = self.even.filter(|e| self.target > 0.0 && *e > 0.0)?;
+        Some(match (self.sure, chance) {
+            (Some(_), Some(p)) if p >= 0.75 => Goal::Done,
+            (Some(sure), Some(p)) if p >= 0.30 => Goal::Sure(sure),
+            _ => Goal::Even(even),
+        })
+    }
+    /// What counts towards the goal: the damage dealt, and the spotting and potential damage worth as much.
+    pub fn done(&self) -> f64 {
+        self.dealt + self.credit
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -341,8 +393,26 @@ impl Alert {
             "hot" => ("手热", format!("×{:.1}", self.value)),
             "fire" => ("点火", format!("{:.0} 把", self.value)),
             "tank" => ("抗线", wan(Some(self.value))),
+            "torpedoed" => ("吃雷", format!("{:.0} 条", self.value)),
+            "ap" => ("吃AP", format!("{:.0}%", self.value * 100.0)),
+            "focused" => ("被集火", format!("{:.0}%", self.value * 100.0)),
+            "one_ship" => ("被打穿", format!("{:.0}%", self.value * 100.0)),
+            "sunk_in_one" => ("一波沉", format!("{:.0}%", self.value * 100.0)),
+            "hurt" => ("大掉血", format!("{:.0}%", self.value * 100.0)),
+            "fired" => ("没输出", format!("命中{:.0}%", self.value * 100.0)),
             _ => return None,
         })
+    }
+}
+
+impl Live {
+    /// `Alert::says` for one of this frame's: whoever a clan battle lists for what has just sunk him is told as sunk,
+    /// not by the figure (user, 2026-12-17: "全都要实时+赛后一起报"). A wave keeps the name it was first listed by, so
+    /// one that began as a big loss and sank him is told so too.
+    pub fn says(&self, a: &Alert) -> Option<(&'static str, String)> {
+        let (why, figure) = a.says()?;
+        let sunk = matches!(a.kind.as_str(), "torpedoed" | "ap" | "focused" | "one_ship" | "hurt") && self.players.iter().any(|p| p.account == a.account && p.sunk.is_some());
+        Some((why, if sunk { "沉了".into() } else { figure }))
     }
 }
 
@@ -362,6 +432,10 @@ pub struct Live {
     pub own: Option<Own>,
     pub ship_weights: Vec<ShipWeight>,
     pub zone_weights: Vec<ZoneWeight>,
+    /// 主播模式: (account, name) of everyone the streamer mod renames; empty until the stream's roster is read, and in
+    /// frames logged before 2026-12-17. Frames of the first build logged a number; they read as none.
+    #[serde(default, deserialize_with = "streamer_names")]
+    pub streamer: Vec<(i64, String)>,
     /// The most pressing first; none in frames logged before 2026-12-12.
     #[serde(default)]
     pub alerts: Vec<Alert>,
@@ -421,13 +495,28 @@ impl Player {
     /// 还要小字显示玩家名来区分(长度有上限)不显示公会"): at most 12 columns, a Chinese character taking two. The name
     /// the game gives has no clan tag in it.
     pub fn short_name(&self) -> String {
+        let name = self.shown_name();
         let wide = |c: char| if c >= '\u{2e80}' { 2 } else { 1 };
-        if self.name.chars().map(wide).sum::<usize>() <= 12 {
-            return self.name.clone();
+        if name.chars().map(wide).sum::<usize>() <= 12 {
+            return name;
         }
         let mut room = 11; // the twelfth column is the …
-        let kept: String = self.name.chars().take_while(|c| room >= wide(*c) && { room -= wide(*c); true }).collect();
+        let kept: String = name.chars().take_while(|c| room >= wide(*c) && { room -= wide(*c); true }).collect();
         kept + "…"
+    }
+
+    /// The name as drawn: under 主播模式 (`streamer`) as the streamer mod shows it, `Player_007`, and `Player_???` for
+    /// anyone but the game's bots until the stream's roster tells the names; the real name otherwise. The user is
+    /// renamed too when the mod renames him (without TTaroModUtils), and keeps his name till then.
+    pub fn shown_name(&self) -> String {
+        STREAMER.with_borrow(|s| {
+            let Some(names) = s.as_ref().filter(|_| self.status != "bot") else { return self.name.clone() };
+            if names.is_empty() {
+                return if self.is_self { self.name.clone() } else { "Player_???".into() };
+            }
+            let account = self.account_id.as_deref().and_then(|a| a.parse::<i64>().ok());
+            account.and_then(|a| names.get(&a)).cloned().unwrap_or_else(|| self.name.clone())
+        })
     }
 
     /// Game AI bots and likely AFK farming bots alike.
@@ -569,10 +658,6 @@ pub fn wan(v: Option<f64>) -> String {
         Lang::Tw => format!("{:.1}萬", v / 1e4),
         _ => format!("{:.1}万", v / 1e4),
     })
-}
-/// Our win chance; a rounded 100 drops its decimal, which would not fit the big figure.
-pub fn chance(p: Option<f64>) -> String {
-    pct(p.map(|p| p * 100.0), if p.is_some_and(|p| p >= 0.9995) { 0 } else { 1 })
 }
 /// A win-chance change (0..1) in percentage points, signed.
 pub fn pp(d: f64, digits: usize) -> String {

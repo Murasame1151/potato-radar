@@ -316,3 +316,16 @@ fn large_synthetic_log_round_trips_and_packs_under_three_percent() {
     let pct = packed.len() as f64 * 100.0 / log.len() as f64;
     assert!(packed.len() * 100 < log.len() * 3, "packed {} bytes / {} bytes ({pct:.2}%)", packed.len(), log.len());
 }
+
+#[test]
+fn ship_places_come_back_exactly() {
+    // a clan or ranked battle's places (`live::model::ShipPlace`): to 0.1 of the game's units, which the pack keeps as it is
+    let log = concat!(
+        r#"{"battle":{}}"#, "\n",
+        r#"{"clock":1,"live":{"places":[{"account":1,"seen":true,"x":-512.3,"z":88.1},{"account":2,"seen":false,"x":700,"z":-699.9}]}}"#, "\n",
+        r#"{"clock":1.5,"live":{"places":[{"account":2,"seen":true,"x":699.6,"z":-699.4},{"account":1,"seen":true,"x":-512.1,"z":88.4}]}}"#, "\n",
+        r#"{"clock":2,"live":{"p":0.5}}"#, "\n",
+    );
+    let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
+    assert_eq!(std::str::from_utf8(&back).unwrap(), log);
+}

@@ -21,8 +21,11 @@ fn defs_source(dir: &Path) -> String {
     println!("cargo:rerun-if-changed={}", dir.display());
     let defs: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
     let major = |name: &str| name.split('_').next().and_then(|v| v.parse::<u32>().ok());
-    let newest = defs.iter().filter_map(|d| major(d)).max();
-    let mut names: Vec<&String> = defs.iter().filter(|d| major(d) == newest && d.ends_with(".json")).collect();
+    // per server: WG's versions are at 15, Lesta's go by year (26.12; radar_core::live::lesta::is)
+    let lesta = |m: &u32| *m >= 20;
+    let newest_wg = defs.iter().filter_map(|d| major(d)).filter(|m| !lesta(m)).max();
+    let newest_lesta = defs.iter().filter_map(|d| major(d)).filter(lesta).max();
+    let mut names: Vec<&String> = defs.iter().filter(|d| d.ends_with(".json") && major(d).is_some() && [newest_wg, newest_lesta].contains(&major(d))).collect();
     names.sort();
     if names.is_empty() {
         println!("cargo:warning=no definitions in {}: this build of radar-app has no live estimate", dir.display());

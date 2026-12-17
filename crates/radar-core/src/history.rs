@@ -129,7 +129,8 @@ pub fn review(log_dir: &Path, id: &str, replay_dirs: &[PathBuf], results: &Path,
     let end = |v: &Value| Some((["win", "loss", "draw"].into_iter().find(|r| v["result"] == *r)?, v["duration"].as_f64()?));
     let end = kept.as_ref().and_then(end).or_else(|| replay.as_ref().and_then(|r| replay::outcome(&r.1)).map(|(result, seconds)| (result, seconds as f64)));
     let results = replay.as_ref().and_then(|(arena, results)| Some((results, crate::recent::digest::columns_of(arena, results)?)));
-    Some(crate::review::review(&crate::review::Input { battle: &battle, frames: &frames, players: &players, end, results, rows, id, ctx }))
+    let clan = clan(log_dir, id, &log);
+    Some(crate::review::review(&crate::review::Input { battle: &battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
 }
 
 /// Gives the battles in the log their final damage: the live feed misses every hit on a ship out of the client's sight, and
@@ -147,6 +148,8 @@ pub struct Settler {
     looked: Option<Instant>,
     /// The battle just played goes into this table as soon as its replay is read, whoever asks for /recent or not.
     seen: Option<std::sync::Arc<crate::seen::Table>>,
+    /// The entity definitions (`live::Defs::load`): with them a clan battle's settled frame tells it man by man.
+    defs: Option<PathBuf>,
     /// The last look found nothing to settle: `pack` may take one log.
     idle: bool,
     /// Logs `pack` is not to look at again before then: not over yet, or the packing failed.
@@ -163,7 +166,7 @@ const STALE: Duration = Duration::from_secs(86_400);
 
 impl Settler {
     pub fn new(logs: PathBuf, replays: PathBuf, blame: Option<Blame>) -> Self {
-        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), looked: None, seen: None, idle: false, later: Default::default() }
+        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default() }
     }
 
     pub fn with_seen(mut self, seen: std::sync::Arc<crate::seen::Table>) -> Self {
@@ -173,6 +176,11 @@ impl Settler {
 
     pub fn with_due(mut self, expected: PathBuf) -> Self {
         self.due = Some(expected);
+        self
+    }
+
+    pub fn with_defs(mut self, defs: PathBuf) -> Self {
+        self.defs = Some(defs);
         self
     }
 
@@ -203,11 +211,12 @@ impl Settler {
                 self.done.insert(id);
                 continue;
             };
-            let Some((arena, results)) = replay::read(&file).ok().and_then(|(arena, stream)| Some((arena, replay::results(&stream)?))) else { continue };
+            let Some((arena, stream, results)) = replay::read(&file).ok().and_then(|(arena, stream)| replay::results(&stream).map(|r| (arena, stream, r))) else { continue };
             if let Some(seen) = &self.seen {
                 seen.record(&arena, &results, &id);
             }
             let battle = first_battle(&self.logs, &id).unwrap_or_default();
+            let clan = battle["mode"] == "clan";
             let Some(mut line) = settle(last, &battle, &results, self.blame.as_ref()) else {
                 eprintln!("{id}: 结算里找不到伤害或经验，留着现在的数");
                 continue;
@@ -215,6 +224,12 @@ impl Settler {
             // read when a battle is settled, not at the start: the first battle after an install downloads the expected values
             if let Some((ctx, (_, seconds))) = self.due.as_ref().and_then(|expected| due::Ctx::load(expected)).zip(replay::outcome(&results)) {
                 line = judged(&line, &battle, &ctx, seconds as f64 / 60.0).unwrap_or(line);
+            }
+            // told man by man while the replay is here to read: the game keeps its newest 30
+            let told = self.defs.as_deref().filter(|_| clan).and_then(|defs| crate::clan::told(defs, &arena, &stream, &results, &ships(&battle)));
+            if let Some((told, mut frame)) = told.zip(serde_json::from_str::<Value>(&line).ok()) {
+                frame["live"]["clan"] = json!(told);
+                line = frame.to_string();
             }
             // a log cut off in the middle of a line (the program was killed) must not swallow this one
             let gap = if log.ends_with(b"\n") { "" } else { "\n" };
@@ -294,13 +309,14 @@ fn pack_log(file: &Path, log: &[u8], pack: impl Fn(&[u8]) -> anyhow::Result<Vec<
 }
 
 /// The last frame with players, at the clock of the last frame of all; None when the log is settled or has no players.
-/// A log settled before 2026-12-12 has no experience in it yet, and is taken up again.
+/// A log settled before 2026-12-12 has no experience in it yet, and is taken up again; a clan battle's never has any.
 fn unsettled(log: &[u8]) -> Option<Value> {
     let mut clock = None;
+    let clan = || log.split(|b| *b == b'\n').next().and_then(|l| serde_json::from_slice::<Value>(l).ok()).is_some_and(|first| first["battle"]["mode"] == "clan");
     for mut frame in lines_back(log) {
         clock = clock.or(frame["clock"].as_f64());
         if let Some(players) = frame["live"]["players"].as_array().filter(|a| !a.is_empty()) {
-            if players.iter().any(|p| p["xp"].is_number()) {
+            if players.iter().any(|p| p["xp"].is_number()) || frame["live"]["settled"] == true && clan() {
                 return None;
             }
             frame["clock"] = json!(clock);
@@ -314,18 +330,29 @@ fn unsettled(log: &[u8]) -> Option<Value> {
 /// settled already and there is no experience to add.
 fn settle(mut last: Value, battle: &Value, results: &Value, blame: Option<&Blame>) -> Option<String> {
     let live = &mut last["live"];
-    let (xp, sunk) = (replay::final_xp(results), replay::final_sunk(results));
+    // a clan battle gives a side the same experience each, on borrowed accounts: nobody is judged or coloured by it
+    // (user, 2026-12-17: "结算每个人胜率都是一样的，需要屏蔽掉经验的影响")
+    let (xp, sunk) = (replay::final_xp(results).filter(|_| battle["mode"] != "clan"), replay::final_sunk(results));
     if xp.is_none() && live["settled"] == true {
         return None;
     }
     let players = live["players"].as_array_mut()?;
     let seen: Vec<_> = players.iter().filter_map(|p| Some((p["account"].as_i64()?, p["damage"].as_i64()?))).collect();
-    let damage = replay::final_damage(results, &seen)?;
+    // and the experience and sinkings still come in
+    let damage = replay::final_damage(results, &seen);
+    if damage.is_none() && xp.is_none() {
+        return None;
+    }
     let spot = replay::final_spot(results, &seen);
     let tokens = tokens(battle);
     for p in players {
-        let Some((account, d)) = p["account"].as_i64().and_then(|a| Some((a, damage.get(&a)?))) else { continue };
-        (p["damage"], p["exact"]) = (json!(d), json!(true));
+        let Some(account) = p["account"].as_i64() else { continue };
+        match damage.as_ref().map(|d| d.get(&account)) {
+            Some(Some(d)) => (p["damage"], p["exact"]) = (json!(d), json!(true)),
+            Some(None) => continue,
+            None => {}
+        }
+        let d = p["damage"].as_i64().unwrap_or_default();
         if let Some(spot) = spot.as_ref().and_then(|s| s.get(&account)) {
             p["spot"] = json!(spot);
         }
@@ -337,7 +364,7 @@ fn settle(mut last: Value, battle: &Value, results: &Value, blame: Option<&Blame
         if let Some((xp, blame)) = xp.zip(blame.filter(|b| b.after)) {
             let verdict = tokens.get(&account).zip(p["sunk"].as_f64()).and_then(|(t, sunk)| blame.judge_after(t, sunk, *xp as f64));
             (p["blame"], p["usual_xp"]) = (json!(verdict.map(|v| v.0)), json!(verdict.map(|v| v.1)));
-        } else if p["blame"][1].as_f64().zip(blame).is_some_and(|(usual, blame)| blame.cleared(usual, *d as f64)) {
+        } else if p["blame"][1].as_f64().zip(blame).is_some_and(|(usual, blame)| blame.cleared(usual, d as f64)) {
             p["blame"] = Value::Null; // no experience to go by: he did his share after all
         }
     }
@@ -356,6 +383,44 @@ fn judged(line: &str, battle: &Value, ctx: &due::Ctx, minutes: f64) -> Option<St
     Some(frame.to_string())
 }
 
+/// A ship type's (class, tier), from the ships of a logged battle.
+fn ships(battle: &Value) -> impl Fn(i64) -> (String, u8) + '_ {
+    let all = || ["allies", "enemies"].into_iter().flat_map(|side| battle[side]["players"].as_array().into_iter().flatten()).map(|p| &p["ship"]);
+    move |id| {
+        let ship = all().find(|s| s["id"].as_str().and_then(|i| i.parse().ok()).or(s["id"].as_i64()) == Some(id));
+        ship.map_or_else(Default::default, |s| (s["kind"].as_str().unwrap_or_default().into(), s["tier"].as_u64().unwrap_or(0) as u8))
+    }
+}
+
+/// The clan battle `id` told man by man (`clan::Review`, in its settled frame), with who fired without result by the
+/// medians of the clan battles kept in `log_dir`. None for any other battle, and for one settled without it.
+fn clan(log_dir: &Path, id: &str, log: &[u8]) -> Option<crate::clan::Review> {
+    let kept = |log: &[u8]| lines_back(log).find_map(|mut f| serde_json::from_value::<crate::clan::Review>(f.get_mut("live")?.get_mut("clan")?.take()).ok());
+    let mut told = kept(log)?;
+    let others = clan_battles(log_dir, id);
+    let own = told.clone();
+    let all: Vec<&crate::clan::Review> = others.iter().chain([&own]).collect();
+    crate::clan::fired(&mut told, &all);
+    Some(told)
+}
+
+/// The newest clan battles kept in `log_dir` as their settled frames tell them, but for the battle `but`.
+/// shortcut: every one of these logs is read whenever a clan battle starts or is opened; keep the medians in a file if that is felt
+fn clan_battles(log_dir: &Path, but: &str) -> Vec<crate::clan::Review> {
+    let kept = |log: &[u8]| lines_back(log).find_map(|mut f| serde_json::from_value::<crate::clan::Review>(f.get_mut("live")?.get_mut("clan")?.take()).ok());
+    log_ids(log_dir).into_iter().filter(|id| id != but && first_battle(log_dir, id).is_some_and(|b| b["mode"] == "clan")).take(CLAN_LOGS).filter_map(|id| kept(&read_log(log_dir, &id)?)).collect()
+}
+
+/// What each ship usually fires and deals a second in the clan battles kept in `log_dir`: what the live alerts of the
+/// next one measure "fires without result" by.
+pub fn clan_usual(log_dir: &Path) -> crate::clan::Usual {
+    let all = clan_battles(log_dir, "");
+    crate::clan::Usual::of(&all.iter().collect::<Vec<_>>())
+}
+
+/// The newest clan battles "fired without result" is measured by.
+const CLAN_LOGS: usize = 60;
+
 /// Account -> what `Blame` judges a player of a logged battle by.
 fn tokens(battle: &Value) -> HashMap<i64, Token> {
     let side = |name: &str, ally: f64| {
@@ -371,6 +436,20 @@ fn tokens(battle: &Value) -> HashMap<i64, Token> {
         })
     };
     side("allies", 1.0).chain(side("enemies", 0.0)).collect()
+}
+
+pub const OPS_LOGS: &str = "live-log-ops";
+
+/// Packs every log in `logs` (one outside the history: `OPS_LOGS`) quiet for `QUIET` and not the battle on show
+/// (`current`). Nothing settles these, so there is nothing to wait for. Returns how many were packed.
+pub fn pack_quiet(logs: &Path, current: &str) -> usize {
+    let quiet = |file: &Path| file.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|q| q >= QUIET);
+    let pack = |id: &String| {
+        let file = log_file(logs, id);
+        // no .jsonl: packed already
+        id != current && quiet(&file) && read_log(logs, id).is_some_and(|log| pack_log(&file, &log, log_pack::pack).map_err(|e| eprintln!("{id}: 日志没压成，原样留着: {e:#}")).is_ok())
+    };
+    log_ids(logs).iter().filter(|id| pack(id)).count()
 }
 
 /// Battle ids in the log folder, newest first: the logs as `serve` writes them and the packed ones.
@@ -409,15 +488,26 @@ pub fn read_log(log_dir: &Path, id: &str) -> Option<Vec<u8>> {
     read_file(&log_file(log_dir, id))
 }
 
-/// The `battle` object of a log's first line.
-pub(crate) fn first_battle(log_dir: &Path, id: &str) -> Option<Value> {
+/// A log's first line: `{"battle": …, "seats": …}`, read without the frames after it.
+fn first_line(log_dir: &Path, id: &str) -> Option<Value> {
     let (file, mut line) = (log_file(log_dir, id), String::new());
     match std::fs::File::open(&file) {
         Ok(log) => drop(std::io::BufReader::new(log).read_line(&mut line).ok()?),
         Err(_) => line = String::from_utf8(log_pack::head(std::fs::File::open(file.with_extension("pack")).ok()?).ok()?).ok()?,
     }
-    let battle = serde_json::from_str::<Value>(&line).ok()?.get_mut("battle")?.take();
+    serde_json::from_str(&line).ok()
+}
+
+/// The `battle` object of a log's first line.
+pub(crate) fn first_battle(log_dir: &Path, id: &str) -> Option<Value> {
+    let battle = first_line(log_dir, id)?.get_mut("battle")?.take();
     battle.is_object().then_some(battle)
+}
+
+/// line, written since 2026-12-17. None for a battle without a log, or one logged before. The personal correction
+/// the model saw.
+pub fn seats(log_dir: &Path, id: &str) -> Option<radar_model_sys::PlanView> {
+    serde_json::from_value(first_line(log_dir, id)?.get_mut("seats")?.take()).ok()
 }
 
 /// Recording player's `(account_id, region, name)` from a logged `battle` object.
@@ -447,12 +537,13 @@ pub fn battle_account(log_dir: &Path, id: &str) -> Option<i64> {
     first_battle(log_dir, id).and_then(|b| battle_owner(&b).0)
 }
 
-/// `<id>_*.wowsreplay` directly in one of `dirs` or one folder down (Steam installs keep a folder per version).
+/// `<id>_*.wowsreplay` (Lesta's `.korablireplay`) directly in one of `dirs` or one folder down (Steam installs keep a
+/// folder per version).
 fn find_replay(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
     let prefix = format!("{id}_");
     let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     dirs.iter().flat_map(|d| entries(d)).flat_map(|p| if p.is_dir() { entries(&p) } else { vec![p] }).find(|p| {
-        p.extension().is_some_and(|x| x == "wowsreplay") && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix))
+        replay::is_replay(p) && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix))
     })
 }
 
@@ -599,6 +690,11 @@ mod tests {
             "1": row(1, 0, 1000, 420, 240.4), "2": row(2, 0, 2000, 398, 240.0), "3": row(3, 1, 90000, 10, 300.0), "4": row(4, 1, 5, 10, 421.0), "5": row(5, 1, 5, 12, 100.0) } });
         let mut last = again();
         last["live"]["players"].as_array_mut().unwrap().extend([4, 5].map(|a| json!({ "account": a, "damage": 5, "sunk": null, "blame": null })));
+        // a clan battle's experience is not read: once settled, there is none to wait for
+        let clan = settle(unsettled(log.as_bytes()).unwrap(), &json!({ "mode": "clan" }), &results, None).unwrap();
+        assert!(serde_json::from_str::<Value>(&clan).unwrap()["live"]["players"].as_array().unwrap().iter().all(|p| p["xp"].is_null()));
+        let logged = |mode: &str| format!("{{\"battle\":{{\"mode\":\"{mode}\"}}}}\n{clan}\n");
+        assert!(unsettled(logged("clan").as_bytes()).is_none() && unsettled(logged("pvp").as_bytes()).is_some());
         let line = settle(last, &Value::Null, &results, None).unwrap();
         let got: Value = serde_json::from_str(&line).unwrap();
         let of = |key: &str| got["live"]["players"].as_array().unwrap().iter().map(|p| p[key].clone()).collect::<Vec<_>>();
@@ -638,6 +734,37 @@ mod tests {
             std::fs::write(&file, log).unwrap();
             std::fs::File::options().write(true).open(file).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
         })
+    }
+
+    /// A clan battle's settled frame keeps it told man by man: the game deletes the replay, the log stays.
+    #[test]
+    fn a_clan_battle_is_told_from_its_settled_frame_packed_or_not() {
+        use crate::clan::{Kind, Mark, Review, Row};
+        let (dir, write) = aged_logs("clan");
+        let torpedoed = Mark { kind: Kind::Torpedoed, share: 0.31, n: 2, cost: Some(-0.041_723_456_789), ..Default::default() };
+        let row = |account: i64, damage: f64| Row { account, ship: 7, class: "Cruiser".into(), life: 600.0, shots: 200.0, damage, marks: vec![torpedoed.clone()], ..Default::default() };
+        let told = |rows| Review { length: 900.0, my_team: 0, offset: 12.5, rows, torpedoes: [2, 0, 0], ammo: vec![(7, 1)] };
+        let log = |mode: &str, told: &Review| {
+            let last = json!({ "clock": 21.5, "live": { "players": [{ "account": 1, "damage": 25, "xp": 2500 }], "settled": true, "clan": told } });
+            format!("{{\"battle\":{{\"mode\":\"{mode}\"}}}}\n{{\"clock\":15.5,\"live\":{{\"p\":0.5,\"players\":[{{\"account\":1,\"damage\":5}}],\"sec\":15,\"stage\":0}}}}\n{last}\n")
+        };
+        let (first, second) = (told((1..=3).map(|a| row(a, 60_000.0)).collect()), told(vec![row(4, 60_000.0), row(5, 60_000.0), row(6, 20_000.0)]));
+        write("20261216_100000", &log("clan", &first), 3600);
+        write("20261216_110000", &log("clan", &second), 3600);
+        write("20261216_120000", &log("pvp", &second), 3600); // not a clan battle: no part of the medians
+        write("20261216_130000", "{\"battle\":{\"mode\":\"clan\"}}\n{\"clock\":15.5,\"live\":{\"players\":[{\"account\":1,\"xp\":2500}],\"settled\":true}}\n", 3600);
+        let read = |id: &str| clan(&dir, id, &read_log(&dir, id).unwrap());
+        let before = read("20261216_110000").unwrap();
+        // as it was kept, and with the one who fired as the ship does (six of it here) for a third of its damage
+        assert_eq!((&before.rows[..2], before.offset), (&second.rows[..2], 12.5));
+        assert_eq!(before.rows[2].marks.iter().map(|m| m.kind).collect::<Vec<_>>(), [Kind::Torpedoed, Kind::Fired]);
+        assert_eq!(read("20261216_130000"), None, "settled by a build that did not tell it");
+        for id in ["20261216_100000", "20261216_110000"] {
+            pack_log(&log_file(&dir, id), &read_log(&dir, id).unwrap(), log_pack::pack).unwrap();
+        }
+        let after = read("20261216_110000");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(after, Some(before));
     }
 
     #[test]
@@ -681,6 +808,21 @@ mod tests {
         assert_eq!((curve(&dir, "20261210_140000"), read_log(&dir, "20261210_140000")), (None, None));
         assert!(dir.join("20261210_140000.pack").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_operations_log_is_packed_once_quiet_and_not_on_show() {
+        let (dir, write) = aged_logs("pack-quiet");
+        let log = "{\"battle\":{}}\n{\"clock\":1.5,\"live\":{\"p\":0.5,\"sec\":1}}\n";
+        write("20261210_100000", log, 3600);
+        write("20261210_110000", log, 3600);
+        write("20261210_120000", log, 60);
+        assert_eq!(pack_quiet(&dir, "20261210_110000"), 1);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["20261210_100000.pack", "20261210_110000.jsonl", "20261210_120000.jsonl"]);
+        assert_eq!(read_log(&dir, "20261210_100000").as_deref(), Some(log.as_bytes()));
+        assert_eq!(pack_quiet(&dir, ""), 1, "the one on show, once it is not");
     }
 
     #[test]

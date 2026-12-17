@@ -133,6 +133,16 @@ pub(super) enum News {
     GameDir(std::path::PathBuf),
     /// 近7天 of an account: Some(None) when he played no random battle in seven days, None when there was no answer.
     Seven(String, Option<Option<crate::battle::Recent>>),
+    /// 小本本's box was left with this typed: by account and name, and what it was for.
+    Noted(String, String, Typed, String),
+}
+
+/// What 小本本's box was opened for: a tag of the user's own, a new line (written in this battle), or line `n`.
+#[derive(Debug)]
+pub enum Typed {
+    Tag,
+    Add(radar_core::notes::Place),
+    Edit(usize),
 }
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.

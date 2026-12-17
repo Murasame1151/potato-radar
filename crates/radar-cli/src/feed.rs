@@ -1,6 +1,7 @@
 //! out the numbers, radar_core::live::LiveModel; what it tells is written to the log here).
 use anyhow::{bail, Context, Result};
 use radar_core::plan_a::{self, personal, seat};
+use radar_core::seal::{self, ClosingStake, Origin, Stake, Stakes};
 use radar_core::{arena, battle, expected, fetch, live, win};
 use radar_model_sys::{event, Event};
 use std::collections::HashMap;
@@ -32,6 +33,10 @@ pub(crate) struct LiveFeed {
     read: u64,
     buf: Vec<u8>,
     pub(crate) plan: Option<PlanFeed>,
+    /// stake has failed: such a log cannot be uploaded.
+    stakes: Option<Stakes>,
+    /// Every ship's place goes in each line: a clan or ranked battle (`live::model::Estimate::places`).
+    places: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -55,10 +60,24 @@ pub(crate) struct PlanFeed {
 }
 
 impl LiveFeed {
+    pub(crate) fn streamer(&mut self, rule: radar_core::streamer::Rule) {
+        self.follower.decoder.streamer_rule = rule;
+    }
+
     pub(crate) fn open(arena: &arena::Arena, view: &battle::BattleView, models: &Path, stream: Option<&Path>, expected: &Path, plan: Option<(Plans, seat::Session, Option<PathBuf>)>) -> Result<Self> {
         let mut model = live::LiveModel::new()?;
+        // bound to the battle as its log's first line keeps it; a stream we follow is live, bytes handed over are a replay
+        let stakes = Stakes::open(seal::identity(&serde_json::to_value(view)?), if stream.is_some() { Origin::Live } else { Origin::ImportedReplay });
         // without definitions for this client version there is no live estimate; the pre-battle numbers do not need them
         let defs = live::Defs::load(&models.join("defs"), arena.client_version_from_xml.as_deref().context("阵容文件里没有 clientVersionFromXml")?)?;
+        // side being one division to the game, nothing is said of what rests on whom
+        let (clan, read) = (win::clan(view), win::alike(view));
+        let places = clan || view.mode == "ranked";
+        let (view, plan) = (&*read, plan.filter(|_| !clan));
+        if clan {
+            // the logs lie beside the expected values, in the data folder
+            model.alike(radar_core::history::clan_usual(&expected.with_file_name("live-log")));
+        }
         let players = win::players(view);
         // std opens with FILE_SHARE_READ | WRITE | DELETE on Windows, so the game's writes and its clean-up never fail on us
         let file = stream.map(|s| std::fs::File::open(s).with_context(|| format!("打不开 {}", s.display()))).transpose()?;
@@ -75,7 +94,7 @@ impl LiveFeed {
                 PlanFeed { mode: plans.mode, session, personal: personal.map(|d| (d, None)) }
             })
         });
-        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower: live::Follower::new(live::Decoder::new(defs)), file, read: 0, buf: Vec::new(), plan })
+        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower: live::Follower::new(live::Decoder::new(defs)), file, read: 0, buf: Vec::new(), plan, stakes, places })
     }
 
     /// The full mode's inputs have come in; `missing` pieces were still missing after every try: this battle's minute 5
@@ -89,6 +108,8 @@ impl LiveFeed {
 
     /// New player stats: the estimates to come start from them.
     pub(crate) fn update(&mut self, view: &battle::BattleView) {
+        let read = win::alike(view);
+        let view = &*read;
         self.players = win::players(view);
         win::set_divisions(&mut self.players, &self.divisions);
         self.seats = serde_json::to_value(view).map(|v| live::due::seats(&v, &self.expected)).unwrap_or_default();
@@ -170,7 +191,31 @@ impl LiveFeed {
         self.adapters();
         let (mut live, events) = self.model.estimate(&self.follower.decoder, &self.follower.snaps)?;
         self.tell(&events);
-        live.alerts = self.model.alerts(&self.follower.decoder, &self.follower.snaps)?;
-        Ok(Poll::Line(serde_json::json!({ "clock": self.follower.clock, "live": live })))
+        live.alerts = self.model.alerts(&self.follower.decoder, &self.follower.snaps, &self.follower.sights)?;
+        if self.places {
+            live.places = self.follower.decoder.places();
+        }
+        let mut line = serde_json::json!({ "clock": self.follower.clock, "live": live });
+        crate::one_battle::sanitize_live(&mut line);
+        self.stake(&mut line);
+        Ok(Poll::Line(line))
+    }
+
+    /// The line as it is about to be logged goes into the stakes, read back from its text as the log will be.
+    fn stake(&mut self, line: &mut serde_json::Value) {
+        let Some(stakes) = &mut self.stakes else { return };
+        match stakes.frame(&seal::logged_frame(&serde_json::from_str(&line.to_string()).unwrap_or_default())) {
+            Ok(Some(Stake(stake))) => line["stake"] = seal::hex(&stake).into(),
+            Ok(None) => {}
+            Err(_) => {
+                eprintln!("埋桩失败，这一局不能上传");
+                self.stakes = None;
+            }
+        }
+    }
+
+    /// The battle is over: the line that closes its stakes, to be logged after the last frame.
+    pub(crate) fn close(&mut self) -> Option<String> {
+        self.stakes.take()?.close().ok().map(|ClosingStake(stake)| serde_json::json!({ "stake": seal::hex(&stake) }).to_string())
     }
 }

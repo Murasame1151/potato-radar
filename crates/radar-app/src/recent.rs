@@ -58,6 +58,8 @@ pub struct Answer {
     pub import: Option<Import>,
     /// How the last import since the server started ended; the 设置 row says it.
     pub import_last: Option<ImportLast>,
+    /// Replays of battles before this moment are not read until 导入录像 (`radar_core::recent::store::UNREAD_BEFORE`).
+    pub unread_before: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq)]

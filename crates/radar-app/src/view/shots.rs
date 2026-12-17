@@ -7,7 +7,8 @@ use super::*;
 pub(super) struct Approx;
 impl TextMeasure for Approx {
     fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
-        text.chars().map(|c| if "()（）·".contains(c) { 0.3 } else if c >= '\u{2e80}' { 1.0 } else if c == ' ' { 0.25 } else { 0.54 } * size).sum()
+        // % at 0.8: as drawn beside the left column's big figure (2026-12-17), 0.54 put the English word over it
+        text.chars().map(|c| if "()（）·".contains(c) { 0.3 } else if c >= '\u{2e80}' { 1.0 } else if c == ' ' { 0.25 } else if c == '%' { 0.8 } else { 0.54 } * size).sum()
     }
 }
 
@@ -119,6 +120,9 @@ fn render_the_recent_pages() {
     let waiting: Vec<String> = got.answer.battles.values().rev().filter(|b| !recent::openable(b)).take(3).map(|b| b.id.clone()).collect();
     let importing = Got { answer: recent::Answer { import: Some(recent::Import { phase: "fill".into(), done: 3, total: 42, waiting }), ..got.answer.clone() }, down: false };
     shoot(&dir, "settings-import-840", &none, &Lists { recent: Some(&importing), games: &games[..2], game: Some(0), ..Lists::default() }, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
+    // a new install: the older replays wait for 导入录像
+    let unread = Got { answer: recent::Answer { unread_before: Some("20261217_120000".into()), ..got.answer.clone() }, down: false };
+    shoot(&dir, "settings-unread-840", &none, &Lists { recent: Some(&unread), games: &games[..2], game: Some(0), ..Lists::default() }, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
     let mut history_imp = history.clone();
     history_imp.last_mut().unwrap().battle.imported = true;
     history_imp[0].battle.imported = true;
@@ -200,6 +204,12 @@ fn render_the_battle_pages() {
         shoot(&dir, &format!("settings-{w}"), &live, &d, at(Tab::Settings), None);
     }
     shoot(&dir, "roster-ships-off-1060", &before, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { zh: false, ..base.prefs }, ..base }, None);
+    // 主播模式: everyone but the user numbered, the first ally kept as a division mate would be
+    let mut streamed = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut streamed);
+    let accounts: Vec<i64> = live.battle.as_ref().unwrap().everyone().filter(|p| !p.is_self).filter_map(|p| p.account_id.as_deref()?.parse().ok()).collect();
+    streamed.frame.as_mut().unwrap().streamer = accounts.into_iter().enumerate().skip(1).map(|(i, a)| (a, format!("Player_{i:03}"))).collect();
+    shoot(&dir, "roster-streamer-1060", &streamed, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { streamer: true, ..base.prefs }, ..base }, None);
     let backed = Lists { backup: ["导出了 115 局 · 38.2 MB", "没导入成：不是海猴通鉴的备份"], ..Lists::default() };
     shoot(&dir, "settings-backup", &live, &backed, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
     // the map under its other two names, beside the clock as in a low window
@@ -210,7 +220,7 @@ fn render_the_battle_pages() {
     let mut opening = Model { battle: Some(fixture()), ..Default::default() };
     play(&mut opening);
     let frame = opening.frame.as_mut().unwrap();
-    (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true, even: Some(1.5e5) }));
+    (frame.sec, frame.p, frame.own) = (Some(60.0), Some(0.46), Some(Own { with: 0.46, without: 0.44, target: 1e5, dealt: 0.0, division: true, even: Some(1.5e5), sure: Some(2.4e5), credit: 0.0 }));
     shoot(&dir, "opening", &opening, &d, View { size: (840.0, 440.0), ..base }, None);
     // 阵容 at the loading screen with made-up pulls and divisions, for the README: two divisions a side
     let mut divided = Model { battle: Some(fixture()), frame: opening.frame.clone(), ..Default::default() };
@@ -260,8 +270,29 @@ fn render_the_battle_pages() {
         divided.frame.as_mut().unwrap().divisions = divisions;
     }
     shoot(&dir, "roster-divisions-1060", &divided, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, ..base }, None);
-    let compact = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { compact: true, ..base.prefs }, ..base };
-    shoot(&dir, "roster-compact-1060", &divided, &d, compact, None);
+    let ape = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { ape: true, ..base.prefs }, ..base };
+    shoot(&dir, "roster-ape-1060", &divided, &d, ape, None);
+    // 海猴式 rows with the divisions together, as the layout page can pick
+    let grouped = View { prefs: Prefs { group: Some(true), ..ape.prefs }, ..ape };
+    shoot(&dir, "roster-ape-grouped-1060", &divided, &d, grouped, None);
+    // six other figures, the battle's among them: what the layout page can set
+    let figs = [Some(Fig::Pr), Some(Fig::Score), Some(Fig::Dealt), Some(Fig::Pull), Some(Fig::Karma), Some(Fig::Hp)];
+    let picked = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { figs, ..base.prefs }, ..base };
+    shoot(&dir, "roster-figs-1060", &divided, &d, picked, None);
+    // the battle running, with six of its own (layout.json figs_live)
+    let mut running = divided;
+    let b = running.battle.as_ref().unwrap();
+    running.did = b
+        .everyone()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let account = p.account_id.as_ref()?.parse().ok()?;
+            Some(PlayerNow { account, damage: 12_000.0 * (i % 7 + 1) as f64, exact: false, band: Some((i % 7) as u8), ..Default::default() })
+        })
+        .collect();
+    let six = [Some(Fig::Dealt), Some(Fig::Hp), Some(Fig::ShipDamage), Some(Fig::Battles), Some(Fig::Win), Some(Fig::Xp)];
+    let ran = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { figs_live: Some(six), ..base.prefs }, ..base };
+    shoot(&dir, "roster-figs-live-1060", &running, &d, ran, None);
     // after them the column is at its fullest: the share with its bar, what even odds take, the risk line, and an
     // English map name that leaves the clock no room beside it
     let frame = opening.frame.as_mut().unwrap();
@@ -288,6 +319,42 @@ fn render_a_seen_hidden_player() {
     play(&mut live);
     let v = View { size: (840.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 2)), ..Default::default() };
     shoot(&dir, "roster-seen", &live, &Lists::default(), v, None);
+}
+#[test]
+#[ignore = "writes PNG; run by hand to inspect 玩家备注"]
+fn render_noted_players() {
+    let dir = shots_dir();
+    let mut b = fixture();
+    let mut notes = radar_core::notes::Notes::default();
+    for (team, i, id) in [(0, 1, "7001"), (0, 4, "7002"), (1, 0, "7003"), (1, 3, "7004")] {
+        let p = &mut if team == 0 { &mut b.allies } else { &mut b.enemies }.players[i];
+        p.account_id = Some(id.into());
+    }
+    let at = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into() };
+    let day = 1_797_400_000;
+    notes.toggle("7001", "a", "好队友", day);
+    notes.add("7001", "a", "会报点，跟得上", &at("16_OC_bees_to_honey", "PASB018", "Iowa"), day);
+    notes.add("7002", "b", "上次开局就冲", &at("", "", ""), day);
+    notes.add("7002", "b", "这次又冲了", &at("17_NA_fault_line", "", ""), day + 86_400);
+    notes.toggle("7003", "c", "海猴", day);
+    notes.make("7003", "c", "打野王", day);
+    for (k, text) in ["开局就冲进 B 点送了", "又是他，打野不推点", "这把居然在报点", "老样子", "压着打了一整局", "最后救了一手", "第七条"].iter().enumerate() {
+        notes.add("7003", "c", text, &at("19_OC_prey", "PJSD012", "Shimakaze"), day + k as u64 * 86_400);
+    }
+    notes.toggle("7004", "d", "大佬", day);
+    let mut live = Model { battle: Some(b), ..Default::default() };
+    play(&mut live);
+    let d = Lists { notes: Some(&notes), contacts: "新贴了 23 人 · 好友 20 · 黑名单 3", ..Lists::default() };
+    let v = View { size: (1060.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 0)), ..Default::default() };
+    shoot(&dir, "roster-notes", &live, &d, v, None);
+    shoot(&dir, "notebook", &live, &d, View { tab: Tab::Notebook, open: None, book: Some(7003), ..v }, None);
+    // 导入好友分组: the groups read, two ticked; and the window that asks before the mod goes in
+    let g = |tag: &str, n: usize| radar_core::notes::Group { tag: tag.into(), people: (0..n).map(|i| (i.to_string(), String::new())).collect() };
+    let found = [g("好友", 97), g("黑名单", 23), g("DAlao", 12)];
+    let picking = Lists { found: &found, contacts: "读到了，选要导入的分组", ..d };
+    shoot(&dir, "notebook-groups", &live, &picking, View { tab: Tab::Notebook, open: None, pick: 0b101, ..v }, None);
+    let asking = Lists { mod_at: r"D:\World_of_Warships\bin\13699633\res_mods\PnFMods\PotatoRadarFriends", ..d };
+    shoot(&dir, "notebook-mod-ask", &live, &asking, View { tab: Tab::Notebook, open: None, mod_ask: Some(crate::view::Ask::Notes), ..v }, Some(440.0));
 }
 #[test]
 #[ignore = "writes PNGs; run by hand to inspect a ranked roster"]
@@ -340,6 +407,15 @@ fn render_the_update_window() {
     for (name, update) in [("asking", Update::Asking), ("loading", Update::Loading(3_400_000)), ("broken", Update::Broken(crate::update::BROKEN))] {
         shoot(&dir, &format!("update-{name}"), &m, &found, View { update, ..base }, Some(440.0));
     }
+    shoot(&dir, "update-told", &m, &none, View { told: true, ..base }, Some(440.0));
+    shoot(&dir, "update-share", &m, &none, View { share_ask: true, ..base }, Some(440.0));
+    // 主播模式 being ticked: the window shared with 小本本 asks first; and 设置 with the friends mod's row
+    use radar_core::streamer::Link;
+    let asking = Lists { mod_at: r"D:\World_of_Warships\bin\13699633\res_mods\PnFMods\PotatoRadarFriends", ..none };
+    shoot(&dir, "streamer-ask", &m, &asking, View { tab: Tab::Settings, mod_ask: Some(crate::view::Ask::Streamer), ..base }, Some(560.0));
+    let streamer = View { tab: Tab::Settings, prefs: Prefs { streamer: true, ..base.prefs }, ..base };
+    shoot(&dir, "streamer-settings-linked", &m, &Lists { friends: Some(Link::Friends(97)), ..none }, streamer, None);
+    shoot(&dir, "update-share-smallest", &m, &none, View { share_ask: true, size: crate::app::MIN, ..base }, Some(crate::app::MIN.1));
     let p = mini(&m, &View { size: MINI, update: Update::Found, ..base }, &Approx);
     std::fs::write(dir.join("update-mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
 }

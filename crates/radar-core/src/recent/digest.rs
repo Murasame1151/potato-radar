@@ -88,7 +88,7 @@ pub fn row(arena: &Value, results: &Value, id: &str) -> Option<Row> {
     let winner = results["commonList"][3].as_i64();
     let xp = num(mine, c.raw_exp);
     let results_have_bots = rows.iter().any(|r| int(r, ACCOUNT).is_some_and(|a| a <= 0) || r.get(1).and_then(Value::as_str).is_some_and(crate::arena::is_bot_name));
-    if id.len() != 15 || !id.is_ascii() || !crate::arena::recorded_json(arena) || (crate::arena::random_json(arena) && results_have_bots) {
+    if id.len() != 15 || !id.is_ascii() || !crate::arena::counted_json(arena) || (crate::arena::random_json(arena) && results_have_bots) {
         return None;
     }
     Some(Row {

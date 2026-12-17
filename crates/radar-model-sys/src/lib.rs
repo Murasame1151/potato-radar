@@ -53,4 +53,15 @@ pub mod feed_op {
     /// (Vec<RosterRow>, now: Sample, old: Option<Sample>) -> Vec<Alert>
     pub const ALERTS: u32 = 6;
     pub const PLAN: u32 = 7;
+    /// () -> (): every player is read the same and nothing rests on anyone, for a roster given after this.
+    pub const ALIKE: u32 = 8;
+    /// (my team, battle second, `Record` with the one snapshot, Vec<(roster entry, health)>) -> Vec<f64>: for each, what
+    /// it cost the entry's own side in win chance that the ship has the snapshot's health and not that one.
+    pub const UNDO: u32 = 9;
+    /// A clan battle's alerts: (Vec<RosterRow>, Sample now, Option<Sample> a span before, Vec<(seconds ago, roster
+    /// entry, health)> of the last minute's samples of a ship in sight, Vec<(seconds ago, roster entry)> of the torpedoes that hit, Vec<Option<(main-gun shells seen so far, how
+    /// many of them hit, his ship's usual shells a second, its usual damage a second, its usual share of shells that
+    /// hit)>> per roster entry, Vec<(seconds ago, entry that took it, entry that dealt it, damage, whether
+    /// armour-piercing shells)> of the last minute's damage) -> Vec<Alert>.
+    pub const CLAN_ALERTS: u32 = 10;
 }

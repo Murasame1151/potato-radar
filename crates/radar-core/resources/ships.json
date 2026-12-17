@@ -1,6 +1,6 @@
 {
 	"version": "15.9.0",
-	"date": "20261214",
+	"date": "20261217",
 	"ships": {
 		"3247387984": {
 			"name_en-us": "Cordillera",
@@ -7323,6 +7323,1504 @@
 			"nation": "netherlands",
 			"tier": 10,
 			"type": "Battleship"
+		},
+		"3257808336": {
+			"name_en-us": "Veles",
+			"name_zh-cn": "维列斯",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3257841488": {
+			"name_en-us": "Svarog",
+			"name_zh-cn": "斯瓦洛格",
+			"nation": "france",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3334354384": {
+			"name_en-us": "Uporny",
+			"name_zh-cn": "顽强",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Destroyer"
+		},
+		"3334387152": {
+			"name_en-us": "Makarov U",
+			"name_zh-cn": "马卡洛夫U",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Cruiser"
+		},
+		"3435018224": {
+			"name_en-us": "Lynch CLR",
+			"name_zh-cn": "林奇CLR",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3444488016": {
+			"name_en-us": "Condé CLR",
+			"name_zh-cn": "孔代CLR",
+			"nation": "france",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"3444520912": {
+			"name_en-us": "Devastation CLR",
+			"name_zh-cn": "毁灭CLR",
+			"nation": "uk",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"3445569232": {
+			"name_en-us": "Yamato CLR",
+			"name_zh-cn": "大和CLR",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3445569328": {
+			"name_en-us": "Schlieffen CLR",
+			"name_zh-cn": "施里芬CLR",
+			"nation": "germany",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3446552528": {
+			"name_en-us": "Jutland CLR",
+			"name_zh-cn": "日德兰CLR",
+			"nation": "uk",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3446584752": {
+			"name_en-us": "Andalucía CLR",
+			"name_zh-cn": "安达卢西亚CLR",
+			"nation": "spain",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3446584784": {
+			"name_en-us": "Riga CLR",
+			"name_zh-cn": "里加CLR",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3447600848": {
+			"name_en-us": "Akizuki CLR",
+			"name_zh-cn": "秋月CLR",
+			"nation": "japan",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3447633232": {
+			"name_en-us": "I. Allende CLR",
+			"name_zh-cn": "伊格纳西奥·阿连德CLR",
+			"nation": "pan_america",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3448747280": {
+			"name_en-us": "Ranger",
+			"name_zh-cn": "突击者",
+			"nation": "events",
+			"tier": 6,
+			"type": "AirCarrier"
+		},
+		"3552490960": {
+			"name_en-us": "Grem",
+			"name_zh-cn": "格列姆",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3644732720": {
+			"name_en-us": "Värmland",
+			"name_zh-cn": "韦姆兰",
+			"nation": "europe",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3644766192": {
+			"name_en-us": "Chesapeake",
+			"name_zh-cn": "切萨皮克",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3644798160": {
+			"name_en-us": "Huángdì",
+			"name_zh-cn": "黄帝",
+			"nation": "pan_asia",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3646862800": {
+			"name_en-us": "Albatross",
+			"name_zh-cn": "信天翁",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3654727664": {
+			"name_en-us": "Archerfish",
+			"name_zh-cn": "射水鱼",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Submarine"
+		},
+		"3655218384": {
+			"name_en-us": "Huang Long Chuan",
+			"name_zh-cn": "黄龙船",
+			"nation": "pan_asia",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3655218896": {
+			"name_en-us": "Natsukaze",
+			"name_zh-cn": "夏风",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3655219024": {
+			"name_en-us": "Châteaurenault",
+			"name_zh-cn": "雷诺堡",
+			"nation": "france",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3655283920": {
+			"name_en-us": "Changzheng",
+			"name_zh-cn": "长征",
+			"nation": "pan_asia",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3656299984": {
+			"name_en-us": "Kometa",
+			"name_zh-cn": "彗星",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3657348304": {
+			"name_en-us": "Tanifa",
+			"name_zh-cn": "塔尼法",
+			"nation": "pan_asia",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3657348560": {
+			"name_en-us": "Latanu",
+			"name_zh-cn": "拉塔努",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3658429904": {
+			"name_en-us": "Spear of Skadi",
+			"name_zh-cn": "斯卡蒂之矛",
+			"nation": "ussr",
+			"tier": 7,
+			"type": "Battleship"
+		},
+		"3666752816": {
+			"name_en-us": "Jäger B",
+			"name_zh-cn": "耶格尔B",
+			"nation": "europe",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3666818768": {
+			"name_en-us": "Owari-no-Oni",
+			"name_zh-cn": "尾张之鬼",
+			"nation": "japan",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3667867472": {
+			"name_en-us": "Gascogne B",
+			"name_zh-cn": "加斯科涅B",
+			"nation": "france",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3676222832": {
+			"name_en-us": "Brisbane B",
+			"name_zh-cn": "布里斯班B",
+			"nation": "commonwealth",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3678320432": {
+			"name_en-us": "Prinz Eugen B",
+			"name_zh-cn": "欧根亲王B",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3678386160": {
+			"name_en-us": "Hornet B",
+			"name_zh-cn": "大黄蜂B",
+			"nation": "usa",
+			"tier": 8,
+			"type": "AirCarrier"
+		},
+		"3687757264": {
+			"name_en-us": "Dukh Kronshlota",
+			"name_zh-cn": "喀琅施洛特之魂",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3687790288": {
+			"name_en-us": "Hizen B",
+			"name_zh-cn": "肥前B",
+			"nation": "japan",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3688805840": {
+			"name_en-us": "Kn. Olga",
+			"name_zh-cn": "奥尔加女大公",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3698276048": {
+			"name_en-us": "Hakusan",
+			"name_zh-cn": "白山",
+			"nation": "japan",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3707680208": {
+			"name_en-us": "G. Suvorov",
+			"name_zh-cn": "苏沃洛夫大元帅",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3708728784": {
+			"name_en-us": "Sverdlovsk",
+			"name_zh-cn": "斯维尔德洛夫斯克",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3709744944": {
+			"name_en-us": "Z-38",
+			"name_zh-cn": "Z-38",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3709777904": {
+			"name_en-us": "Constitution",
+			"name_zh-cn": "宪法",
+			"nation": "usa",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3709810128": {
+			"name_en-us": "Borodino B",
+			"name_zh-cn": "博罗季诺B",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3718166224": {
+			"name_en-us": "Kaimon",
+			"name_zh-cn": "海门",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3718198736": {
+			"name_en-us": "GDR",
+			"name_zh-cn": "民主德国",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3719214544": {
+			"name_en-us": "Rus. Alaska",
+			"name_zh-cn": "罗西亚阿拉斯加",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3719214896": {
+			"name_en-us": "Nibelung",
+			"name_zh-cn": "尼伯龙根",
+			"nation": "germany",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3719247056": {
+			"name_en-us": "Julang",
+			"name_zh-cn": "巨浪",
+			"nation": "pan_asia",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3719247312": {
+			"name_en-us": "Gruziya",
+			"name_zh-cn": "格鲁吉亚",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3719247600": {
+			"name_en-us": "San Giorgio",
+			"name_zh-cn": "圣乔治奥",
+			"nation": "italy",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3720230608": {
+			"name_en-us": "Mika",
+			"name_zh-cn": "未来",
+			"nation": "japan",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3720230704": {
+			"name_en-us": "Z-33",
+			"name_zh-cn": "Z-33",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3720263472": {
+			"name_en-us": "Schill B",
+			"name_zh-cn": "席尔B",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3720295888": {
+			"name_en-us": "Frunze",
+			"name_zh-cn": "伏龙芝",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3720296240": {
+			"name_en-us": "Odin B",
+			"name_zh-cn": "奥丁B",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3720296432": {
+			"name_en-us": "Oregon",
+			"name_zh-cn": "俄勒冈",
+			"nation": "usa",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3728651728": {
+			"name_en-us": "Moonsund",
+			"name_zh-cn": "莫昂宗德",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3728651984": {
+			"name_en-us": "Chikugo",
+			"name_zh-cn": "筑后",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3728652272": {
+			"name_en-us": "Shenandoah",
+			"name_zh-cn": "谢南多厄",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3728684496": {
+			"name_en-us": "Strana Sovetov",
+			"name_zh-cn": "苏维埃国家",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3729668080": {
+			"name_en-us": "Benham B",
+			"name_zh-cn": "贝纳姆B",
+			"nation": "usa",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3729700048": {
+			"name_en-us": "Chìdì",
+			"name_zh-cn": "赤帝",
+			"nation": "pan_asia",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3729700304": {
+			"name_en-us": "Y. Dolgoruky",
+			"name_zh-cn": "尤里·多尔戈鲁基",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3729700656": {
+			"name_en-us": "Danzig",
+			"name_zh-cn": "但泽",
+			"nation": "germany",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3729733072": {
+			"name_en-us": "Ural",
+			"name_zh-cn": "乌拉尔",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3729733360": {
+			"name_en-us": "Impero",
+			"name_zh-cn": "帝国",
+			"nation": "italy",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3730716464": {
+			"name_en-us": "Z-32",
+			"name_zh-cn": "Z-32",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3730749232": {
+			"name_en-us": "Sabie",
+			"name_zh-cn": "佩剑",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3731830576": {
+			"name_en-us": "Pfalz",
+			"name_zh-cn": "普法尔茨",
+			"nation": "germany",
+			"tier": 7,
+			"type": "Battleship"
+		},
+		"3739137744": {
+			"name_en-us": "Kuzuryū",
+			"name_zh-cn": "九头龙",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3739137840": {
+			"name_en-us": "Wotan",
+			"name_zh-cn": "沃坦",
+			"nation": "germany",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3739170256": {
+			"name_en-us": "Krasnoye Znamya",
+			"name_zh-cn": "红旗",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3739170768": {
+			"name_en-us": "Jellicoe",
+			"name_zh-cn": "杰利科",
+			"nation": "uk",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3740153040": {
+			"name_en-us": "Ben Ma",
+			"name_zh-cn": "奔马",
+			"nation": "pan_asia",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3740186064": {
+			"name_en-us": "Tolyatti",
+			"name_zh-cn": "陶里亚蒂",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3740186320": {
+			"name_en-us": "Chōkai",
+			"name_zh-cn": "鸟海",
+			"nation": "japan",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3740218832": {
+			"name_en-us": "Sov. Russia",
+			"name_zh-cn": "苏维埃俄罗斯",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3740219120": {
+			"name_en-us": "Tranclucator",
+			"name_zh-cn": "多态",
+			"nation": "italy",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3740219216": {
+			"name_en-us": "Artois",
+			"name_zh-cn": "阿图瓦",
+			"nation": "france",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3741234384": {
+			"name_en-us": "Dou Jian",
+			"name_zh-cn": "斗舰",
+			"nation": "pan_asia",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"3743331792": {
+			"name_en-us": "Molotov B",
+			"name_zh-cn": "莫洛托夫B",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Cruiser"
+		},
+		"3743364560": {
+			"name_en-us": "Top Secret",
+			"name_zh-cn": "绝密",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Battleship"
+		},
+		"3748542448": {
+			"name_en-us": "Jenkins",
+			"name_zh-cn": "詹金斯",
+			"nation": "usa",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"3749099216": {
+			"name_en-us": "I-2",
+			"name_zh-cn": "I-2",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Submarine"
+		},
+		"3749590384": {
+			"name_en-us": "Anzac",
+			"name_zh-cn": "澳新军团",
+			"nation": "commonwealth",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3749623600": {
+			"name_en-us": "Falkenhayn",
+			"name_zh-cn": "法金汉",
+			"nation": "germany",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3749623760": {
+			"name_en-us": "City",
+			"name_zh-cn": "城",
+			"nation": "uk",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3749623792": {
+			"name_en-us": "Northampton",
+			"name_zh-cn": "北安普敦",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3749656016": {
+			"name_en-us": "Severomorsk",
+			"name_zh-cn": "北莫尔斯克",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3749656272": {
+			"name_en-us": "Raijū",
+			"name_zh-cn": "雷兽",
+			"nation": "japan",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3749656304": {
+			"name_en-us": "R. Lauria B",
+			"name_zh-cn": "鲁杰罗·迪·劳里亚B",
+			"nation": "italy",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3749656528": {
+			"name_en-us": "Zeus",
+			"name_zh-cn": "宙斯",
+			"nation": "uk",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3749656560": {
+			"name_en-us": "President",
+			"name_zh-cn": "总统",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3750639056": {
+			"name_en-us": "Ognenny",
+			"name_zh-cn": "炽热",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3750639440": {
+			"name_en-us": "Forbin",
+			"name_zh-cn": "福尔班",
+			"nation": "france",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3750671568": {
+			"name_en-us": "Hengshui",
+			"name_zh-cn": "衡水",
+			"nation": "pan_asia",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3750671824": {
+			"name_en-us": "Shcherbakov",
+			"name_zh-cn": "谢尔巴科夫",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3750672336": {
+			"name_en-us": "Mita",
+			"name_zh-cn": "米塔",
+			"nation": "uk",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3750704432": {
+			"name_en-us": "Budapest",
+			"name_zh-cn": "布达佩斯",
+			"nation": "europe",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3750704592": {
+			"name_en-us": "Perm Velikaya",
+			"name_zh-cn": "大彼尔姆",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3750704976": {
+			"name_en-us": "Jean Bart '43",
+			"name_zh-cn": "让·巴尔'43",
+			"nation": "france",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3751196112": {
+			"name_en-us": "S-189 B",
+			"name_zh-cn": "S-189 B",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Submarine"
+		},
+		"3751687472": {
+			"name_en-us": "Błyskawica '63",
+			"name_zh-cn": "闪电'63",
+			"nation": "europe",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3751753680": {
+			"name_en-us": "Anson",
+			"name_zh-cn": "安森",
+			"nation": "uk",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3751785680": {
+			"name_en-us": "Xian Deng",
+			"name_zh-cn": "先登",
+			"nation": "pan_asia",
+			"tier": 8,
+			"type": "AirCarrier"
+		},
+		"3752736048": {
+			"name_en-us": "Błyskawica B",
+			"name_zh-cn": "闪电B",
+			"nation": "europe",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"3752736752": {
+			"name_en-us": "Mayo",
+			"name_zh-cn": "梅奥",
+			"nation": "usa",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"3752768848": {
+			"name_en-us": "25 de Mayo",
+			"name_zh-cn": "五月二十五日",
+			"nation": "pan_america",
+			"tier": 7,
+			"type": "Cruiser"
+		},
+		"3752768976": {
+			"name_en-us": "Hanko",
+			"name_zh-cn": "汉科",
+			"nation": "ussr",
+			"tier": 7,
+			"type": "Cruiser"
+		},
+		"3752769520": {
+			"name_en-us": "Chancellorsville",
+			"name_zh-cn": "钱斯勒斯维尔",
+			"nation": "usa",
+			"tier": 7,
+			"type": "Cruiser"
+		},
+		"3753784784": {
+			"name_en-us": "Shaumyan",
+			"name_zh-cn": "邵武勉",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Destroyer"
+		},
+		"3753817552": {
+			"name_en-us": "Kerch",
+			"name_zh-cn": "刻赤",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Cruiser"
+		},
+		"3754898896": {
+			"name_en-us": "P. Commune",
+			"name_zh-cn": "巴黎公社",
+			"nation": "ussr",
+			"tier": 5,
+			"type": "Battleship"
+		},
+		"3759027952": {
+			"name_en-us": "A. Vespucci",
+			"name_zh-cn": "亚美利哥·韦斯普奇",
+			"nation": "italy",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"3759028176": {
+			"name_en-us": "Waterloo",
+			"name_zh-cn": "滑铁卢",
+			"nation": "uk",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"3759028208": {
+			"name_en-us": "Stonewall",
+			"name_zh-cn": "石墙",
+			"nation": "usa",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"3759060432": {
+			"name_en-us": "Ivan Grozny",
+			"name_zh-cn": "伊凡雷帝",
+			"nation": "ussr",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"3759093552": {
+			"name_en-us": "Schwaben",
+			"name_zh-cn": "施瓦本",
+			"nation": "germany",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"3759093584": {
+			"name_en-us": "Aquitaine",
+			"name_zh-cn": "阿基坦",
+			"nation": "france",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"3759585104": {
+			"name_en-us": "Surcouf",
+			"name_zh-cn": "絮库夫",
+			"nation": "france",
+			"tier": 10,
+			"type": "Submarine"
+		},
+		"3760076624": {
+			"name_en-us": "Voltigeur",
+			"name_zh-cn": "腾跃兵",
+			"nation": "france",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3760108848": {
+			"name_en-us": "Tordenskjold",
+			"name_zh-cn": "托登肖尔",
+			"nation": "europe",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3760108880": {
+			"name_en-us": "Simón Bolívar",
+			"name_zh-cn": "西蒙·玻利瓦尔",
+			"nation": "pan_america",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3760108976": {
+			"name_en-us": "Madrid",
+			"name_zh-cn": "马德里",
+			"nation": "spain",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"3760141744": {
+			"name_en-us": "Conquistador",
+			"name_zh-cn": "西班牙征服者",
+			"nation": "spain",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3760142128": {
+			"name_en-us": "Lothringen",
+			"name_zh-cn": "洛特林根",
+			"nation": "germany",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3760174800": {
+			"name_en-us": "Shinano",
+			"name_zh-cn": "信浓",
+			"nation": "japan",
+			"tier": 10,
+			"type": "AirCarrier"
+		},
+		"3760174832": {
+			"name_en-us": "Lazio",
+			"name_zh-cn": "拉齐奥",
+			"nation": "italy",
+			"tier": 10,
+			"type": "AirCarrier"
+		},
+		"3761124816": {
+			"name_en-us": "Sovremenny",
+			"name_zh-cn": "现代",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3761125200": {
+			"name_en-us": "Duperré",
+			"name_zh-cn": "杜皮尔",
+			"nation": "france",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3761157456": {
+			"name_en-us": "F. de Miranda",
+			"name_zh-cn": "弗朗西斯科·米兰达",
+			"nation": "pan_america",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3761157840": {
+			"name_en-us": "Azuma B",
+			"name_zh-cn": "吾妻B",
+			"nation": "japan",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3761157872": {
+			"name_en-us": "Isonzo",
+			"name_zh-cn": "伊松佐",
+			"nation": "italy",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3761158096": {
+			"name_en-us": "Resistance",
+			"name_zh-cn": "抵抗",
+			"nation": "uk",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"3761190224": {
+			"name_en-us": "Patagonia",
+			"name_zh-cn": "巴塔哥尼亚",
+			"nation": "pan_america",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3761190736": {
+			"name_en-us": "Bernadotte",
+			"name_zh-cn": "贝尔纳多特",
+			"nation": "france",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3761681616": {
+			"name_en-us": "Pasopati",
+			"name_zh-cn": "帕索帕蒂",
+			"nation": "pan_asia",
+			"tier": 8,
+			"type": "Submarine"
+		},
+		"3761681712": {
+			"name_en-us": "Saldıray",
+			"name_zh-cn": "进攻之月",
+			"nation": "europe",
+			"tier": 8,
+			"type": "Submarine"
+		},
+		"3761682160": {
+			"name_en-us": "G. Nani",
+			"name_zh-cn": "贾科莫·纳尼",
+			"nation": "italy",
+			"tier": 8,
+			"type": "Submarine"
+		},
+		"3762271952": {
+			"name_en-us": "Akagi",
+			"name_zh-cn": "赤城",
+			"nation": "japan",
+			"tier": 8,
+			"type": "AirCarrier"
+		},
+		"3763221808": {
+			"name_en-us": "Piorun",
+			"name_zh-cn": "霹雳",
+			"nation": "europe",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"3763779408": {
+			"name_en-us": "Saphir",
+			"name_zh-cn": "蓝宝石",
+			"nation": "france",
+			"tier": 6,
+			"type": "Submarine"
+		},
+		"3764270864": {
+			"name_en-us": "Kortenaer",
+			"name_zh-cn": "科顿艾尔",
+			"nation": "netherlands",
+			"tier": 6,
+			"type": "Destroyer"
+		},
+		"3764303568": {
+			"name_en-us": "Ōyodo",
+			"name_zh-cn": "大淀",
+			"nation": "japan",
+			"tier": 6,
+			"type": "Cruiser"
+		},
+		"3764336592": {
+			"name_en-us": "Royal Sovereign",
+			"name_zh-cn": "君权",
+			"nation": "uk",
+			"tier": 6,
+			"type": "Battleship"
+		},
+		"3767448848": {
+			"name_en-us": "Ship",
+			"name_zh-cn": "战舰",
+			"nation": "events",
+			"tier": 1,
+			"type": "Cruiser"
+		},
+		"3767481808": {
+			"name_en-us": "Borodino '04",
+			"name_zh-cn": "博罗季诺'04",
+			"nation": "ussr",
+			"tier": 3,
+			"type": "Battleship"
+		},
+		"3767482064": {
+			"name_en-us": "Mikasa '04",
+			"name_zh-cn": "三笠'04",
+			"nation": "japan",
+			"tier": 3,
+			"type": "Battleship"
+		},
+		"3959305680": {
+			"name_en-us": "Gordelivy",
+			"name_zh-cn": "自豪",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"3960354256": {
+			"name_en-us": "Spokoiny",
+			"name_zh-cn": "平静",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"3961402832": {
+			"name_en-us": "Smely",
+			"name_zh-cn": "英勇",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"3962451408": {
+			"name_en-us": "Osmotritelny",
+			"name_zh-cn": "缜密",
+			"nation": "ussr",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"3969857520": {
+			"name_en-us": "New Jersey",
+			"name_zh-cn": "新泽西",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"3970906096": {
+			"name_en-us": "Indiana",
+			"name_zh-cn": "印第安纳",
+			"nation": "usa",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"3971954672": {
+			"name_en-us": "Washington",
+			"name_zh-cn": "华盛顿",
+			"nation": "usa",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"3973003248": {
+			"name_en-us": "Connecticut",
+			"name_zh-cn": "康涅狄格",
+			"nation": "usa",
+			"tier": 7,
+			"type": "Battleship"
+		},
+		"3973985744": {
+			"name_en-us": "Soobrazitelny",
+			"name_zh-cn": "灵敏",
+			"nation": "ussr",
+			"tier": 6,
+			"type": "Destroyer"
+		},
+		"4066260432": {
+			"name_en-us": "Opytny",
+			"name_zh-cn": "熟练",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"4073633520": {
+			"name_en-us": "Liguria",
+			"name_zh-cn": "利古里亚",
+			"nation": "italy",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4073666352": {
+			"name_en-us": "Seydlitz",
+			"name_zh-cn": "塞德利茨",
+			"nation": "germany",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"4073666544": {
+			"name_en-us": "Virginia",
+			"name_zh-cn": "弗吉尼亚",
+			"nation": "usa",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"4074649584": {
+			"name_en-us": "Lynch",
+			"name_zh-cn": "林奇",
+			"nation": "usa",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"4074682096": {
+			"name_en-us": "Ulpio Traiano",
+			"name_zh-cn": "乌尔皮乌斯·图拉真",
+			"nation": "italy",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"4074682160": {
+			"name_en-us": "Hansa",
+			"name_zh-cn": "汉莎",
+			"nation": "germany",
+			"tier": 10,
+			"type": "Cruiser"
+		},
+		"4074714576": {
+			"name_en-us": "Lazarev",
+			"name_zh-cn": "拉扎列夫",
+			"nation": "ussr",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"4074747600": {
+			"name_en-us": "Taihō",
+			"name_zh-cn": "大凤",
+			"nation": "japan",
+			"tier": 10,
+			"type": "AirCarrier"
+		},
+		"4074747888": {
+			"name_en-us": "Essex",
+			"name_zh-cn": "埃塞克斯",
+			"nation": "usa",
+			"tier": 10,
+			"type": "AirCarrier"
+		},
+		"4075698160": {
+			"name_en-us": "Maffitt",
+			"name_zh-cn": "马菲特",
+			"nation": "usa",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"4075730672": {
+			"name_en-us": "Elio Adriano",
+			"name_zh-cn": "埃利乌斯·哈德良",
+			"nation": "italy",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"4075730736": {
+			"name_en-us": "Freya",
+			"name_zh-cn": "芙蕾雅",
+			"nation": "germany",
+			"tier": 9,
+			"type": "Cruiser"
+		},
+		"4075763152": {
+			"name_en-us": "Kornilov",
+			"name_zh-cn": "科尔尼洛夫",
+			"nation": "ussr",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"4076746736": {
+			"name_en-us": "Hogg",
+			"name_zh-cn": "霍格",
+			"nation": "usa",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"4076779248": {
+			"name_en-us": "Marco Aurelio",
+			"name_zh-cn": "马可·奥勒留",
+			"nation": "italy",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"4076779312": {
+			"name_en-us": "Hertha",
+			"name_zh-cn": "赫塔",
+			"nation": "germany",
+			"tier": 8,
+			"type": "Cruiser"
+		},
+		"4076811728": {
+			"name_en-us": "Istomin",
+			"name_zh-cn": "伊斯托明",
+			"nation": "ussr",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"4076844752": {
+			"name_en-us": "Hiryū",
+			"name_zh-cn": "飞龙",
+			"nation": "japan",
+			"tier": 8,
+			"type": "AirCarrier"
+		},
+		"4076845040": {
+			"name_en-us": "Yorktown",
+			"name_zh-cn": "约克城",
+			"nation": "usa",
+			"tier": 8,
+			"type": "AirCarrier"
+		},
+		"4077795312": {
+			"name_en-us": "Farrand",
+			"name_zh-cn": "法兰德",
+			"nation": "usa",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"4077827824": {
+			"name_en-us": "V. Constantino",
+			"name_zh-cn": "瓦莱里乌斯·君士坦丁",
+			"nation": "italy",
+			"tier": 7,
+			"type": "Cruiser"
+		},
+		"4077827888": {
+			"name_en-us": "Vineta",
+			"name_zh-cn": "菲内塔",
+			"nation": "germany",
+			"tier": 7,
+			"type": "Cruiser"
+		},
+		"4077860304": {
+			"name_en-us": "Senyavin",
+			"name_zh-cn": "谢尼亚文",
+			"nation": "ussr",
+			"tier": 7,
+			"type": "Battleship"
+		},
+		"4078876400": {
+			"name_en-us": "A. Diocleziano",
+			"name_zh-cn": "奥理略·戴克里先",
+			"nation": "italy",
+			"tier": 6,
+			"type": "Cruiser"
+		},
+		"4078941904": {
+			"name_en-us": "Zuihō",
+			"name_zh-cn": "瑞凤",
+			"nation": "japan",
+			"tier": 6,
+			"type": "AirCarrier"
+		},
+		"4078942192": {
+			"name_en-us": "Independence",
+			"name_zh-cn": "独立",
+			"nation": "usa",
+			"tier": 6,
+			"type": "AirCarrier"
+		},
+		"4177966544": {
+			"name_en-us": "B-4",
+			"name_zh-cn": "B-4",
+			"nation": "ussr",
+			"tier": 11,
+			"type": "Submarine"
+		},
+		"4177966896": {
+			"name_en-us": "U-796",
+			"name_zh-cn": "U-796",
+			"nation": "germany",
+			"tier": 11,
+			"type": "Submarine"
+		},
+		"4178457936": {
+			"name_en-us": "20 de Julio",
+			"name_zh-cn": "七月二十日",
+			"nation": "pan_america",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"4178458448": {
+			"name_en-us": "Robespierre",
+			"name_zh-cn": "罗伯斯庇尔",
+			"nation": "france",
+			"tier": 11,
+			"type": "Destroyer"
+		},
+		"4178490576": {
+			"name_en-us": "Xi'an",
+			"name_zh-cn": "西安",
+			"nation": "pan_asia",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4178491088": {
+			"name_en-us": "Senjō",
+			"name_zh-cn": "仙丈",
+			"nation": "japan",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4178523888": {
+			"name_en-us": "Galileo",
+			"name_zh-cn": "伽利略",
+			"nation": "italy",
+			"tier": 11,
+			"type": "Battleship"
+		},
+		"4178556368": {
+			"name_en-us": "Ulyanovsk",
+			"name_zh-cn": "乌里扬诺夫斯克",
+			"nation": "ussr",
+			"tier": 11,
+			"type": "AirCarrier"
+		},
+		"4179015504": {
+			"name_en-us": "Casabianca",
+			"name_zh-cn": "卡萨比安卡",
+			"nation": "france",
+			"tier": 10,
+			"type": "Submarine"
+		},
+		"4179506512": {
+			"name_en-us": "Nueva Esparta",
+			"name_zh-cn": "新埃斯帕塔",
+			"nation": "pan_america",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"4179571920": {
+			"name_en-us": "Tiangong",
+			"name_zh-cn": "天宫",
+			"nation": "pan_asia",
+			"tier": 10,
+			"type": "Battleship"
+		},
+		"4180555088": {
+			"name_en-us": "Pará",
+			"name_zh-cn": "帕拉",
+			"nation": "pan_america",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"4180620496": {
+			"name_en-us": "Dongfeng",
+			"name_zh-cn": "东风",
+			"nation": "pan_asia",
+			"tier": 9,
+			"type": "Battleship"
+		},
+		"4181112656": {
+			"name_en-us": "L'Africaine",
+			"name_zh-cn": "非洲女郎",
+			"nation": "france",
+			"tier": 8,
+			"type": "Submarine"
+		},
+		"4181603664": {
+			"name_en-us": "Carvajal",
+			"name_zh-cn": "卡瓦哈尔",
+			"nation": "pan_america",
+			"tier": 8,
+			"type": "Destroyer"
+		},
+		"4181669072": {
+			"name_en-us": "Hanoi",
+			"name_zh-cn": "升龙",
+			"nation": "pan_asia",
+			"tier": 8,
+			"type": "Battleship"
+		},
+		"4182652240": {
+			"name_en-us": "Acre",
+			"name_zh-cn": "阿克里",
+			"nation": "pan_america",
+			"tier": 7,
+			"type": "Destroyer"
+		},
+		"4182717648": {
+			"name_en-us": "Zulfiqar",
+			"name_zh-cn": "佐勒菲卡尔",
+			"nation": "pan_asia",
+			"tier": 7,
+			"type": "Battleship"
+		},
+		"4183209808": {
+			"name_en-us": "Diane",
+			"name_zh-cn": "黛安",
+			"nation": "france",
+			"tier": 6,
+			"type": "Submarine"
+		},
+		"4183700816": {
+			"name_en-us": "Buenos Aires",
+			"name_zh-cn": "布宜诺斯艾利斯",
+			"nation": "pan_america",
+			"tier": 6,
+			"type": "Destroyer"
+		},
+		"4183766224": {
+			"name_en-us": "Chakri",
+			"name_zh-cn": "差克里",
+			"nation": "pan_asia",
+			"tier": 6,
+			"type": "Battleship"
+		},
+		"4184749392": {
+			"name_en-us": "Serrano",
+			"name_zh-cn": "塞拉诺",
+			"nation": "pan_america",
+			"tier": 5,
+			"type": "Destroyer"
+		},
+		"4267586832": {
+			"name_en-us": "Gearing",
+			"name_zh-cn": "齿轮",
+			"nation": "events",
+			"tier": 9,
+			"type": "Destroyer"
+		},
+		"4269683984": {
+			"name_en-us": "Mutantovsk",
+			"name_zh-cn": "突变的夫斯克",
+			"nation": "events",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"4271781136": {
+			"name_en-us": "Angler",
+			"name_zh-cn": "垂钓者",
+			"nation": "events",
+			"tier": 10,
+			"type": "Destroyer"
+		},
+		"4271813904": {
+			"name_en-us": "Vodyanoi",
+			"name_zh-cn": "水妖",
+			"nation": "events",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4272862480": {
+			"name_en-us": "Gorynych",
+			"name_zh-cn": "恶龙",
+			"nation": "events",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4273911056": {
+			"name_en-us": "Likho",
+			"name_zh-cn": "祸祟",
+			"nation": "events",
+			"tier": 11,
+			"type": "Cruiser"
+		},
+		"4287509776": {
+			"name_en-us": "Schnellboot",
+			"name_zh-cn": "鱼雷快艇",
+			"nation": "events",
+			"tier": 1,
+			"type": "Destroyer"
 		}
 	}
 }

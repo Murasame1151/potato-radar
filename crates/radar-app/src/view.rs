@@ -6,6 +6,7 @@ mod shots;
 pub(crate) mod tests;
 mod focus;
 mod history;
+mod notebook;
 mod parts;
 mod pen;
 mod playback;
@@ -128,6 +129,7 @@ pub enum Tab {
     Stats,
     History,
     Settings,
+    Notebook,
 }
 
 /// A day (`2026-12-11`) or a battle (`20261211_025530`) as a key that can be copied.
@@ -226,6 +228,8 @@ pub enum Toggle {
     Zh,
     Karma,
     Yuyuko,
+    /// 主播模式: the names as the streamer mod shows them.
+    Streamer,
     /// The full win model (Mode::Full) or the one without extra requests.
     Full,
     Personal,
@@ -233,8 +237,179 @@ pub enum Toggle {
     Update,
     /// 匿名统计: each account counted once in the stats release's downloads.
     Stats,
-    /// 简约 by the tabs: the roster draws only the key players in full.
-    Compact,
+    Relay,
+    /// Whether the battles of one mode go up (`radar_core::upload::MODES`, the same order as `Prefs::uploads`).
+    Upload(usize),
+}
+
+/// A figure the roster can show beside a player (user, 2026-12-17: "可以把所有的字段都加到可选项目里，反正就五个，让他们自己挑").
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fig {
+    ShipBattles,
+    ShipWin,
+    ShipDamage,
+    Battles,
+    Win,
+    Xp,
+    Pr,
+    Solo,
+    Karma,
+    Score,
+    Pull,
+    /// Known once the battle runs; a dash before.
+    Dealt,
+    LiveXp,
+    Spot,
+    Ratio,
+    Hp,
+}
+impl Fig {
+    /// In the order the layout page lists them (user, 2026-12-17: "该玩家能拿到的全部信息都作为备选字段").
+    pub const ALL: [Fig; 16] = [
+        Fig::ShipBattles,
+        Fig::ShipWin,
+        Fig::ShipDamage,
+        Fig::Battles,
+        Fig::Win,
+        Fig::Xp,
+        Fig::Pr,
+        Fig::Solo,
+        Fig::Karma,
+        Fig::Score,
+        Fig::Pull,
+        Fig::Dealt,
+        Fig::LiveXp,
+        Fig::Spot,
+        Fig::Ratio,
+        Fig::Hp,
+    ];
+    /// The most the roster shows (user, 2026-12-17: "最多五项", then "最多显示六项").
+    pub const MOST: usize = 6;
+    /// Its name over its column, and in the panel that picks them.
+    pub fn name(self) -> &'static str {
+        match self {
+            Fig::ShipBattles => "船场次",
+            Fig::ShipWin => "船胜率",
+            Fig::ShipDamage => "船场均",
+            Fig::Battles => "总场次",
+            Fig::Win => "总胜率",
+            Fig::Xp => "经验",
+            Fig::Pr => "PR",
+            Fig::Solo => "单排",
+            Fig::Karma => "人品",
+            Fig::Score => "评分",
+            Fig::Pull => "分量",
+            Fig::Dealt => "伤害",
+            Fig::LiveXp => "局经验",
+            Fig::Spot => "点亮",
+            Fig::Ratio => "表现",
+            Fig::Hp => "血量",
+        }
+    }
+    /// What the panel says it is.
+    pub fn long(self) -> &'static str {
+        match self {
+            Fig::ShipBattles => "单船场次",
+            Fig::ShipWin => "单船胜率",
+            Fig::ShipDamage => "单船场均",
+            Fig::Battles => "账号场次",
+            Fig::Win => "账号胜率",
+            Fig::Xp => "平均经验",
+            Fig::Pr => "账号PR",
+            Fig::Solo => "单排胜率",
+            Fig::Karma => "人品",
+            Fig::Score => "评分",
+            Fig::Pull => "分量",
+            Fig::Dealt => "本局伤害",
+            Fig::LiveXp => "本局经验",
+            Fig::Spot => "点亮伤害",
+            Fig::Ratio => "本局表现",
+            Fig::Hp => "剩余血量",
+        }
+    }
+}
+
+/// A band of the mini panel under its head (user, 2026-12-17: "悬浮窗也做成可以自选显示拖动的"; "加个组队队友实时打出的
+/// 伤害"; "结算之后也有修正"; "时间比分不需要，加上为什么跳的字段").
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Band {
+    /// The enemy ship worth most to sink, and the next.
+    Target1,
+    Target2,
+    /// 还得打: the damage line by the chance now, the band its progress.
+    Goal,
+    /// The most pressing alert, red.
+    Alert,
+    /// The user's division mates, each his damage on the colour of his showing.
+    Mate1,
+    Mate2,
+    /// 我的纸面分量 / 车队纸面分量 (全队要我扛 before).
+    Carry,
+    /// 为什么跳: the newest swing and what caused it.
+    Why,
+}
+impl Band {
+    pub const ALL: [Band; 8] = [Band::Target1, Band::Target2, Band::Goal, Band::Alert, Band::Mate1, Band::Mate2, Band::Carry, Band::Why];
+    /// The most bands under the head.
+    pub const MOST: usize = 6;
+    /// A target's band is taller: its name is larger.
+    pub fn height(self) -> f32 {
+        if matches!(self, Band::Target1 | Band::Target2) { 31.0 } else { 26.0 }
+    }
+}
+/// The mini panel's bands as they were before they could be picked.
+pub const BANDS_MINI: [Option<Band>; Band::MOST] = [Some(Band::Target1), Some(Band::Target2), Some(Band::Goal), Some(Band::Alert), None, None];
+/// The mini panel's size for its bands: the head (44), each band and the gap of 2 over it, 4 round the edge (174 for
+/// the four of old).
+pub fn mini_size(bands: &[Option<Band>; Band::MOST]) -> (f32, f32) {
+    (MINI.0, 4.0 + 44.0 + bands.iter().flatten().map(|b| 2.0 + b.height()).sum::<f32>() + 4.0)
+}
+
+/// The roster's layout, in `layout.json` beside ui.json: the layout page (`/layout` of the local server, a plain web
+/// page, user 2026-12-17: "都不用写套壳了，就是一个网页") writes it, the window reads it and the 自定义 / 海猴式 tabs.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(default)]
+pub struct Layout {
+    pub ape: bool,
+    /// Slot k: line one for 0–2, line two for 3–5, left to right.
+    #[serde(deserialize_with = "any_figs")]
+    pub figs: [Option<Fig>; Fig::MOST],
+    /// The six once the battle runs (`Prefs::shown`); none in a layout.json from before, which shows `figs` then too.
+    #[serde(deserialize_with = "some_figs", skip_serializing_if = "Option::is_none")]
+    pub figs_live: Option<[Option<Fig>; Fig::MOST]>,
+    /// The mini panel's bands, top down; a layout.json from before has the four of old.
+    #[serde(deserialize_with = "any_bands")]
+    pub mini: [Option<Band>; Band::MOST],
+    /// Divisions together on top (`Prefs::together`); none in a layout.json from before, which follows `ape`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<bool>,
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self { ape: false, figs: FIGS, figs_live: None, mini: BANDS_MINI, group: None }
+    }
+}
+/// As `any_figs`; null (or anything not a list) is none picked.
+fn some_figs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[Option<Fig>; Fig::MOST]>, D::Error> {
+    let saved = serde_json::Value::deserialize(d)?;
+    Ok(saved.as_array().map(|s| std::array::from_fn(|i| s.get(i).and_then(|v| Fig::deserialize(v).ok()))))
+}
+/// As `any_figs`, the bands picked closed up: a name this version does not know is left out.
+fn any_bands<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Option<Band>; Band::MOST], D::Error> {
+    let saved: Vec<Band> = Vec::<serde_json::Value>::deserialize(d)?.iter().filter_map(|v| Band::deserialize(v).ok()).collect();
+    Ok(std::array::from_fn(|i| saved.get(i).copied()))
+}
+impl Layout {
+    pub const FILE: &str = "layout";
+    /// From `layout.json`; None when there is none yet (or it is no JSON at all).
+    pub fn read() -> Option<Self> {
+        kit::platform::read(&radar_core::data::dir(), Self::FILE, |text| serde_json::from_str(text).ok())
+    }
+    pub fn write(self) {
+        if let Ok(text) = serde_json::to_string(&self) {
+            let _ = kit::platform::write_atomic(&radar_core::data::dir(), Self::FILE, &text);
+        }
+    }
 }
 
 /// The settings: Chinese ship names, and what an opened player shows.
@@ -250,17 +425,84 @@ pub struct Prefs {
     pub personal: bool,
     pub update: bool,
     pub stats: bool,
+    /// The shared stats cache: asked first, fed what this computer fetched, a check now and then between battles
+    pub relay: bool,
     pub lang: Lang,
-    /// The roster's 简约 version: players with no mark and little pull on one line, ship, name and score
-    /// (user, 2026-12-16: "只显示关键人的数据即可，普通人就略过写个pr").
-    pub compact: bool,
+    /// The window about what goes to the author's server has been answered; till then neither 收集对局信息帮助进行改进
+    /// nor 匿名统计 sends anything (user, 2026-12-17: "下次更新后直接弹框告诉用户有这回事"). Off in a ui.json from before it.
+    pub share_asked: bool,
+    /// The modes whose battles go up, in the order of `radar_core::upload::MODES` (random, ranked, clan, operations);
+    /// with 收集对局信息帮助进行改进 only (user, 2026-12-17: "上传按各个模式区分，让玩家分别打勾选择"). All on in a
+    /// ui.json from before them.
+    pub uploads: [bool; 4],
+    /// The roster 海猴式: divisions where their classes put them, each marked by a numbered chip, everyone on two lines.
+    /// Off, it is 自定义: divisions together on top, the key players on two lines and the rest on one (user,
+    /// 2026-12-17: "就是简约那个开关，切换会海猴式还是自定义的自适应式面板").
+    /// Kept in `layout.json` (`Layout`); a ui.json from before it still has it, read once for the first layout.json.
+    #[serde(skip_serializing)]
+    pub ape: bool,
+    /// The roster's figures beside each player, three on line one and three on line two; in `layout.json` as `ape`.
+    #[serde(deserialize_with = "any_figs", skip_serializing)]
+    pub figs: [Option<Fig>; Fig::MOST],
+    /// The mini panel's bands (`Layout::mini`), never in ui.json.
+    #[serde(skip)]
+    pub mini: [Option<Band>; Band::MOST],
+    /// `Layout::group`, never in ui.json.
+    #[serde(skip)]
+    pub group: Option<bool>,
+    /// `Layout::figs_live`, never in ui.json.
+    #[serde(skip)]
+    pub figs_live: Option<[Option<Fig>; Fig::MOST]>,
+    /// 主播模式: every name the streamer mod hides drawn as it shows it, `Player_007` (user, 2026-12-17: "对齐那个mod即可";
+    pub streamer: bool,
+}
+impl Prefs {
+    /// The six beside each player: once the battle runs, those picked for it (user, 2026-12-17: "不能开打前和开打后显示
+    /// 不同的信息吗"), or those for before it when none were.
+    pub fn shown(&self, live: bool) -> [Option<Fig>; Fig::MOST] {
+        if live { self.figs_live.unwrap_or(self.figs) } else { self.figs }
+    }
+    /// Divisions together on top with a bar in their colour, or where their classes put them with a numbered chip
+    /// (user, 2026-12-17: "自选界面里还可以选择是否把组队的放在一起显示"); unpicked, as the 自定义 / 海猴式 tab had it.
+    pub fn together(&self) -> bool {
+        self.group.unwrap_or(!self.ape)
+    }
+}
+/// The figures as saved, however many there were (a ui.json from when five was the most has five): cut or padded to
+/// `MOST`; a name this version does not know (from a newer one) is an empty slot.
+fn any_figs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Option<Fig>; Fig::MOST], D::Error> {
+    let saved = Vec::<serde_json::Value>::deserialize(d)?;
+    Ok(std::array::from_fn(|i| saved.get(i).and_then(|v| Fig::deserialize(v).ok())))
 }
 impl Default for Prefs {
     fn default() -> Self {
-        // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"
-        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh, compact: false }
+        // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"; 2026-12-16: "下版本发版默认把个人修正勾上吧"
+        Self {
+            zh: true,
+            karma: true,
+            yuyuko: true,
+            maps: Maps::Asia,
+            model: Mode::Full,
+            personal: true,
+            update: true,
+            stats: true,
+            relay: true,
+            lang: Lang::Zh,
+            share_asked: false,
+            uploads: [true; 4],
+            ape: false,
+            figs: FIGS,
+            mini: BANDS_MINI,
+            group: None,
+            figs_live: None,
+            streamer: false,
+        }
     }
 }
+/// What the roster shows before the user picks (user, 2026-12-17: "开打前默认这几项").
+/// The sixth, 账号场次, is where the 中轴 roster had it, before the account's win rate.
+pub const FIGS: [Option<Fig>; Fig::MOST] =
+    [Some(Fig::ShipBattles), Some(Fig::ShipWin), Some(Fig::ShipDamage), Some(Fig::Battles), Some(Fig::Win), Some(Fig::Xp)];
 
 /// What can be pointed at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -286,6 +528,8 @@ pub enum Hit {
     /// Asks /recent again after it failed.
     Reload,
     Toggle(Toggle),
+    /// 界面设置 by the roster's tabs: the layout page in the browser.
+    Figs,
     /// One of the three names a map goes by, in 设置.
     Maps(Maps),
     /// One of the three languages, in 设置.
@@ -303,6 +547,10 @@ pub enum Hit {
     /// The two answers of that window; the second also closes it after a failure.
     UpdateNow,
     UpdateLater,
+    /// Closes the one-time window that says 个人修正 is now on.
+    Told,
+    /// 确定 of the one-time window about what goes to the author's server.
+    Shared,
     /// To the mini panel, and back from it.
     Mini,
     Restore,
@@ -315,6 +563,22 @@ pub enum Hit {
     Replay,
     Scrub,
     Node(usize),
+    /// the user's own, ＋记一条, one of his lines to say anew or take away (newest first), and 展开全部 / 收起.
+    NoteTag(usize),
+    NoteMake,
+    NoteAdd,
+    NoteEdit(usize),
+    NoteDel(usize),
+    NoteAll,
+    /// 小本本's page: someone in its list, by account, opened under his row or closed; 导入好友分组.
+    Book(u64),
+    Contacts,
+    /// 导入好友分组's groups read from the game, one to tick (`View::pick`; `Pick` above is 阵容's), and 导入选中的; the window that asks
+    /// before the mod goes into the game: 装 and 不装.
+    Group(usize),
+    Take,
+    ModYes,
+    ModNo,
     /// The scrollbar thumbs of the right pane, the history in it, and the two tables of 战绩.
     PaneBar,
     ListBar,
@@ -349,6 +613,13 @@ pub enum Update {
 pub struct View {
     pub tab: Tab,
     pub open: Option<(bool, usize)>,
+    /// 小本本's page: whom it has opened, by account; and whether the opened player's lines are all on show.
+    pub book: Option<u64>,
+    pub note_all: bool,
+    /// 导入好友分组: the groups ticked, a bit each by their place in `Lists::found`; the window asking whether the
+    /// mod may go into the game is open, and for which of the two that use it.
+    pub pick: u32,
+    pub mod_ask: Option<Ask>,
     pub hover: Option<Hit>,
     /// Where the pointer has rested long enough for a tip.
     pub tip: Option<(f32, f32)>,
@@ -366,8 +637,20 @@ pub struct View {
     /// The mini panel is pinned: only its padlock answers.
     pub locked: bool,
     pub update: Update,
+    /// The one-time window that says 个人修正 is now on is open (`update::told`).
+    pub told: bool,
+    /// The one-time window about what goes to the author's server is open (`update::share`).
+    pub share_ask: bool,
     pub size: (f32, f32),
     pub scale: f32,
+}
+
+/// Who asks to put the friends mod into the game (`notebook::ask_mod`, one window for both; user, 2026-12-17:
+/// "换成共用确认窗"): 小本本's 导入好友分组, or 主播模式 being ticked (turned on only if the user says yes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask {
+    Notes,
+    Streamer,
 }
 
 /// Something that scrolls: where it is seen, and how high all of it is.
@@ -410,6 +693,7 @@ pub struct Page {
 }
 
 pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
+    crate::battle::streamer(m, v.prefs.streamer);
     // a replayed battle has its strip under all of it
     let strip = d.playback.map_or(0.0, |_| playback::STRIP);
     let (w, h) = (v.size.0, v.size.1 - strip);
@@ -447,6 +731,9 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         playback::strip(&mut pen, p, v, h);
     }
     update::window(&mut pen, d, v);
+    update::told(&mut pen, v);
+    update::share(&mut pen, v);
+    notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
     // 战绩, and a finished battle told in full, are taller than a screen: the window stops growing and the pane scrolls
     let tall = v.tab == Tab::Stats || (v.tab == Tab::Focus && m.review.is_some());
@@ -468,7 +755,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
     }));
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
     let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
-    let links = [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩")];
+    let links = [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩"), (Hit::Tab(Tab::Notebook), "小本本")];
     let links: Vec<_> = links.into_iter().filter(|(hit, _)| Some(*hit) != from).collect();
     // the tabs get smaller, down to 15, where they would run into the links at the right (English at 720)
     let found = matches!(v.update, Update::Found | Update::Asking);
@@ -487,20 +774,16 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
         pen.hit(Rect::new(x, top, w, 37.0), hit);
         x += w + gap;
     }
-    // 简约 after the tabs while the roster is on show: its name, then a switch (user, 2026-12-16: "做成一个开关样式")
+    // after the tabs while the roster is on show: a button to the layout page in the browser, where 自定义 / 海猴式 is
+    // picked too (user, 2026-12-17: "自定义和海猴式都放到界面设置里，就是那个改数据"; "名字换一下做成按钮")
     if v.tab == Tab::Roster {
-        let (hit, on) = (Hit::Toggle(Toggle::Compact), v.prefs.compact);
-        let ink = (14.0, 500, if on || v.hover == Some(hit) { INK } else { MUTE });
-        let named = pen.width("简约", ink);
-        let (track, knob) = ((32.0, 18.0), 14.0);
-        let r = Rect::new(x, top + 7.5, named + 6.0 + track.0, 22.0);
-        pen.text("简约", x, r.y + base(22.0, 14.0), Align::Left, ink);
-        let (tx, ty) = (x + named + 6.0, r.y + (r.h - track.1) / 2.0);
-        pen.fill(tx, ty, track.0, track.1, track.1 / 2.0, if on { US } else { Color::hex(0xc4cad0, 1.0) });
-        let kx = if on { tx + track.0 - 2.0 - knob } else { tx + 2.0 };
-        pen.fill(kx, ty + 2.0, knob, knob, knob / 2.0, WHITE);
-        pen.hit(r, hit);
-        pen.tip(r, "compact");
+        let ink = (13.0, 600, INK);
+        let label = "界面设置";
+        let r = Rect::new(x, top + 7.0, pen.width(label, ink) + 20.0, 24.0);
+        pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(if v.hover == Some(Hit::Figs) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
+        pen.text(label, r.x + r.w / 2.0, r.y + base(24.0, 13.0), Align::Center, ink);
+        pen.hit(r, Hit::Figs);
+        pen.tip(r, "figs");
     }
     if matches!(v.tab, Tab::Stats | Tab::History)
         && let Some(acc) = d.account
@@ -553,6 +836,7 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, y: f32) -> f32 {
         Tab::Stats if d.recent.is_none() => note(pen, y, "读取战绩", true),
         Tab::Stats => stats::page(pen, d, v, y),
         Tab::Settings => settings::settings(pen, d, v, y),
+        Tab::Notebook => notebook::page(pen, d, v, y),
         _ => match &m.battle {
             Some(b) => focus::battle(pen, m, b, d, v, y),
             None => note(pen, y, "进入对局后自动显示", false),

@@ -36,6 +36,20 @@ fn civil(z: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
+/// `2026-12-17` of Unix seconds, on the machine's clock (its offset from UTC now; the tests' is 0).
+pub fn local_date(secs: u64) -> String {
+    static OFFSET: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        // SAFETY: takes nothing
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let local = days_from_civil(t.wYear.into(), t.wMonth.into(), t.wDay.into()) * 86_400 + i64::from(t.wHour) * 3600 + i64::from(t.wMinute) * 60 + i64::from(t.wSecond);
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        ((local - utc) as f64 / 900.0).round() as i64 * 900
+    });
+    civil((secs as i64 + *OFFSET).div_euclid(86_400))
+}
 /// `2026-12-11` or `2026-12-11T06:09:57` -> days since 1970-01-01 of its date.
 fn day_number(s: &str) -> i64 {
     let n = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse().ok()).unwrap_or(0);

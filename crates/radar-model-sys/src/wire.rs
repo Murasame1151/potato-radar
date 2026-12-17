@@ -189,6 +189,7 @@ tuple!(0 A, 1 B, 2 C);
 tuple!(0 A, 1 B, 2 C, 3 D);
 tuple!(0 A, 1 B, 2 C, 3 D, 4 E);
 tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F);
+tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G);
 
 /// `Wire` for a struct, field by field in the order given (all of them; numbers for a tuple struct).
 #[macro_export]

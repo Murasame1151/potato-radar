@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use radar_core::plan_a::{personal, Mode};
 use radar_core::recent::store;
-use radar_core::{arena, cache, game, history, recent, seen};
+use radar_core::{arena, cache, history, recent, seen};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
@@ -244,9 +244,8 @@ pub(crate) fn run(data: &Path, game_dir: Option<&Path>, dry_run: bool) -> Result
                 if !missing.is_empty() {
                     anyhow::bail!("{}: 缺 {} 份录像（如 {}），无法精确重算", path.display(), missing.len(), missing[0]);
                 }
-                let fallback_region = game::Region::from_account(account).unwrap_or(game::Region::Asia);
                 let seen_vec: Vec<String> = p.pre.seen.iter().cloned().collect();
-                let rebuilt = crate::learn::rebuild_personal(account, &seen_vec, &replay_dirs, data, fallback_region, &models)?;
+                let rebuilt = crate::learn::rebuild_personal(account, &seen_vec, &replay_dirs, data, &models)?;
                 personal::save(&rebuilt, &path).context("写个人修正失败")?;
                 println!(
                     "  -> rebuilt {}: pre.n_battles={}, m5.n_battles={}",

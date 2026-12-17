@@ -32,6 +32,7 @@ struct Vortex<'a> {
     turns: Semaphore,
     failures: AtomicU32,
     patience: Duration,
+    sink: Option<std::sync::Arc<std::sync::Mutex<crate::relay::Sink>>>,
 }
 
 impl Vortex<'_> {
@@ -68,6 +69,11 @@ impl Vortex<'_> {
                 let (mut account, ships) = stats?;
                 let account = account.get_mut("data").and_then(|d| d.get_mut(id)).context("战绩服务返回了未知内容")?.take();
                 let ships = if is_hidden(&account) { HashMap::new() } else { parse_vortex_ships(&ships["data"][id]).context("战绩服务返回了未知内容")? };
+                if let (Some(sink), Some(record), Ok(n)) = (&self.sink, relay_proto::Account::from_vortex(&account), id.parse::<u64>()) {
+                    let mut sink = sink.lock().unwrap();
+                    sink.stats.push((n, relay_proto::Stats { account: record, ships: ships.clone() }));
+                    sink.clans.extend(clan.clone().map(|c| (n, c)));
+                }
                 Ok(Some((account, ships, clan)))
             })
             .await;
@@ -90,7 +96,7 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
         Extras(usize, Update),
     }
     let Clients { vortex, wg, yuyuko, .. } = clients;
-    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(vortex.config.concurrency), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE * clients.patience };
+    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(vortex.config.concurrency), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE * clients.patience, sink: clients.sink.clone() };
     let full = opts.mode == Mode::Full;
     let mut players = plan.players.clone();
     let mut extras_left = plan.need_extras.clone();
@@ -297,7 +303,7 @@ mod tests {
     fn malformed_vortex_account_returns_an_error() {
         let mut http = Http::new(ApiConfig::vortex()).unwrap();
         http.answer = Some(std::sync::Arc::new(|_| (Duration::ZERO, Some(serde_json::json!({"status":"ok", "data":[]})))));
-        let vortex = Vortex { http: &http, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE };
+        let vortex = Vortex { http: &http, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE, sink: None };
         let (id, result) = paused().block_on(vortex.player("p1", Some("1".into()), false));
         assert_eq!(id.as_deref(), Some("1"));
         assert!(result.is_err());
@@ -383,6 +389,39 @@ mod tests {
         // both down: a failure worth asking again for everyone
         let (rows, _) = fetch(24, &["vortex", "worldofwarships"], "", on);
         assert!(rows.iter().all(|p| p.status == Status::Unavailable && p.transient && p.error.is_some()));
+    }
+
+    #[test]
+    fn only_vortex_answers_go_to_the_upload() {
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(|url: &str| {
+            let pvp = serde_json::json!({"battles_count": 10, "wins": 5});
+            let id = url.split("accounts/").nth(1).map(|u| u.split('/').next().unwrap()).unwrap_or_default();
+            if url.contains("vortex") && url.contains("accounts/2/") {
+                return (Duration::from_millis(10), None);
+            }
+            let data = if url.contains("account/info") {
+                serde_json::json!({"2": {"statistics": {"pvp": {"battles": 10, "wins": 5}}}})
+            } else if url.contains("ships/stats") {
+                serde_json::json!({"2": [{"ship_id": 99, "pvp": {"battles": 10, "wins": 5}}]})
+            } else if url.contains("ships/pvp") {
+                serde_json::json!({id: {"statistics": {"99": {"pvp": pvp}}}})
+            } else {
+                serde_json::json!({id: {"statistics": {"pvp": pvp}}})
+            };
+            (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+        }));
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::Sink::default()));
+        let clients = Clients { sink: Some(sink.clone()), ..clients(http) };
+        let names: Vec<String> = ["p1", "p2"].map(String::from).to_vec();
+        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
+        plan.know(&HashMap::from([("p1".to_string(), 1), ("p2".to_string(), 2)]));
+        let mut rows = plan.players.clone();
+        paused().block_on(fetch_progressive(&clients, Region::Asia, &plan, Options::default(), |i, u| rows[i].apply(u)));
+        assert!(rows.iter().all(|p| p.status == Status::Ready));
+        let sink = sink.lock().unwrap();
+        assert_eq!(sink.stats.iter().map(|(id, s)| (*id, s.account.pvp.battles, s.ships.len())).collect::<Vec<_>>(), [(1, 10, 1)]);
+        assert!(relay_proto::check::sound(&sink.stats[0].1));
     }
 
     /// China: only by the ids from the replay's roster, never by name, and no public API; Lesta: by name on its vortex.

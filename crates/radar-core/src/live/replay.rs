@@ -1,5 +1,5 @@
 //! The packet stream: framing, following the game's growing `temp.wowsreplay`, and unwrapping a
-use super::decoder::{Decoder, RawSnap};
+use super::decoder::{Decoder, RawSnap, Sight};
 use anyhow::{bail, Context, Result};
 use blowfish::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use std::collections::HashMap;
@@ -25,7 +25,8 @@ pub fn next_packet<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Packet<'a>> {
     Some(Packet { kind: word(4), time: f32::from_bits(word(8)), data })
 }
 
-/// Parses `"<account id>.<digits>"` from the last block of a replay header (`bytes` starting at `MAGIC`).
+/// Parses `"<account id>.<digits>"` from a block after the arena's of a replay header (`bytes` starting at `MAGIC`):
+/// WG's last, Lesta's third.
 pub fn header_account(bytes: &[u8]) -> Option<i64> {
     if bytes.get(..4) != Some(&MAGIC) {
         return None;
@@ -36,17 +37,17 @@ pub fn header_account(bytes: &[u8]) -> Option<i64> {
         return None;
     }
     let mut off = 8;
-    let mut last = None;
-    for _ in 0..n {
+    let mut owner = None;
+    for i in 0..n {
         let len = word(off)?;
         if len > (4 << 20) {
             return None;
         }
         let block = bytes.get(off + 4..off + 4 + len)?;
-        last = Some(block);
+        owner = owner.or(parse_owner_block(block).filter(|_| i > 0));
         off += 4 + len;
     }
-    parse_owner_block(last?)
+    owner
 }
 
 fn parse_owner_block(block: &[u8]) -> Option<i64> {
@@ -71,7 +72,7 @@ pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
         return None;
     }
     let mut arena_name = None;
-    let mut last_block = Vec::new();
+    let mut account = None;
     for i in 0..n {
         let mut len_buf = [0u8; 4];
         f.read_exact(&mut len_buf).ok()?;
@@ -86,9 +87,9 @@ pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
                 arena_name = v["playerName"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             }
         }
-        last_block = block;
+        // WG's last block; Lesta's third, before a hash of its own
+        account = account.or(parse_owner_block(&block).filter(|_| i > 0));
     }
-    let account = if n >= 2 { parse_owner_block(&last_block) } else { None };
     Some((account, arena_name))
 }
 
@@ -102,16 +103,16 @@ pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
     let b = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
     let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).context("录像文件不完整");
     if b.get(..4) != Some(&MAGIC) {
-        bail!("{} 不是 .wowsreplay 录像", path.display());
+        bail!("{} 不是对局录像", path.display());
     }
     let mut off = 8;
-    let mut arena = None;
+    let mut blocks = Vec::new();
     for _ in 0..word(4)? {
         let block = b.get(off + 4..off + 4 + word(off)?).context("录像文件不完整")?;
-        arena.get_or_insert(block);
+        blocks.push(block);
         off += 4 + block.len();
     }
-    let arena = serde_json::from_slice(arena.context("录像里没有阵容块")?)?;
+    let mut arena = serde_json::from_slice(blocks.first().context("录像里没有阵容块")?)?;
     // u32 raw size, u32 stream size, then 8-byte Blowfish-ECB blocks, each XORed with the previous plaintext
     let cipher: blowfish::Blowfish = KeyInit::new_from_slice(&KEY).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut data = b.get(off + 8..).context("录像文件不完整")?.to_vec();
@@ -123,8 +124,18 @@ pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
     }
     let mut stream = Vec::new();
     flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut stream).context("录像数据流解压失败")?;
+    if super::lesta::is(&arena) {
+        super::lesta::adapt(&mut arena, &mut stream, blocks.get(1).copied());
+    }
     Ok((arena, stream))
 }
+
+/// A replay file of either server, by its extension: WG's `.wowsreplay`, Lesta's `.korablireplay`.
+pub fn is_replay(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e))
+}
+
+pub const EXTENSIONS: [&str; 2] = ["wowsreplay", "korablireplay"];
 
 /// The results packet of a finished replay. The client adds it only once the battle is over, even if the player left
 pub fn results(stream: &[u8]) -> Option<serde_json::Value> {
@@ -207,7 +218,14 @@ fn xp_column(results: &serde_json::Value) -> Option<usize> {
 /// Account -> battle second he was sunk, None = survived. Also of those sunk after the player had left.
 pub fn final_sunk(results: &serde_json::Value) -> HashMap<i64, Option<i64>> {
     let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
-    rows.filter_map(|r| Some((r[0].as_i64()?, if r[21].as_bool()? { None } else { Some(r[22].as_f64()? as i64) }))).collect()
+    // (alive, seconds alive): WG's columns, else Lesta's of client 26.12 (29 random battles: the ships sunk by these are
+    // the ones the decoder saw sunk, in each replay that runs to the end; lesta::tests::real_lesta_replays_decode)
+    let alive = |r: &serde_json::Value| r[21].as_bool().map(|a| (a, 22)).or_else(|| r[29].as_bool().map(|a| (a, 20)));
+    rows.filter_map(|r| {
+        let (alive, life) = alive(r)?;
+        Some((r[0].as_i64()?, if alive { None } else { Some(r[life].as_f64()? as i64) }))
+    })
+    .collect()
 }
 
 /// Each player's account id by name from the roster in `stream`: a finished replay's, or what the game has written of
@@ -231,13 +249,17 @@ pub struct Follower {
     /// (`Decoder::samples`). Taken while the packets are played, so a stream read in one piece has them all.
     pub snaps: Vec<RawSnap>,
     next: f64,
+    /// The running battle every `SIGHT` seconds, with where every ship is and whether it is in sight: what the review of
+    pub sights: Vec<Sight>,
+    due: f64,
 }
 
 const STEP: f64 = 10.0;
+pub const SIGHT: f64 = 5.0;
 
 impl Follower {
     pub fn new(decoder: Decoder) -> Self {
-        Self { decoder, buf: Vec::new(), clock: 0.0, snaps: Vec::new(), next: 0.0 }
+        Self { decoder, buf: Vec::new(), clock: 0.0, snaps: Vec::new(), next: 0.0, sights: Vec::new(), due: 0.0 }
     }
 
     /// Appends the bytes read since last time and plays every packet that is now complete; returns how many.
@@ -246,9 +268,15 @@ impl Follower {
         self.buf.extend_from_slice(bytes);
         let (mut pos, mut n) = (0, 0);
         while let Some(p) = next_packet(&self.buf, &mut pos) {
-            if self.decoder.packet(p.kind, p.data).is_ok() && p.time as f64 >= self.next {
+            self.decoder.clock = p.time as f64;
+            let ok = self.decoder.packet(p.kind, p.data).is_ok();
+            if ok && p.time as f64 >= self.next {
                 self.next = p.time as f64 + STEP;
                 self.snaps.extend(self.decoder.snapshot());
+            }
+            if ok && p.time as f64 >= self.due {
+                self.due = p.time as f64 + SIGHT;
+                self.sights.extend(self.decoder.sight());
             }
             self.clock = self.clock.max(p.time); // the closing packet of a replay carries time 0
             n += 1;
@@ -335,6 +363,39 @@ mod tests {
             assert!(spot.values().all(|v| (0..2_000_000).contains(v)));
         }
         assert!(with * 2 > all, "{with} of {all}");
+    }
+
+    /// Over the newest replays (RADAR_REPLAYS, or the usual folder): the user's own spotting and potential damage as
+    /// the battle reports them (`Decoder::own_stat`), held against the results screen's.
+    #[test]
+    #[ignore = "reads the game's replay folder"]
+    fn own_spotting_and_potential_damage_match_the_results() {
+        let dir = std::env::var("RADAR_REPLAYS").unwrap_or_else(|_| r"D:\World_of_Warships\replays".into());
+        let defs = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join(r"potato-radar\model\export\defs");
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wowsreplay")).collect();
+        files.sort();
+        let (mut checked, mut same) = (0, 0);
+        for file in files.iter().rev().take(20) {
+            let Ok((arena, stream)) = read(file) else { continue };
+            let Some(results) = super::results(&stream) else { continue };
+            let Ok(d) = crate::live::Defs::load(&defs, arena["clientVersionFromXml"].as_str().unwrap_or_default()) else { continue };
+            let mut f = Follower::new(Decoder::new(d));
+            f.feed(&stream);
+            let me = results["accountDBID"].as_i64().unwrap();
+            let row = results["playersPublicInfo"].as_object().unwrap().values().find(|r| r[0].as_i64() == Some(me)).unwrap().as_array().unwrap().clone();
+            let dealt = f.decoder.own_stat(0).unwrap_or(0);
+            let Some(c) = damage_column(&results, &[(me, dealt)]).or_else(|| row.iter().position(|v| v.as_i64() == Some(dealt))) else { continue };
+            // the four kinds of potential damage, as review.rs counts them back from the damage column
+            let cell = |back: usize| row[c - back].as_f64().unwrap_or(-1.0) as i64;
+            let (spot, agro) = (cell(crate::review::SPOT_BACK), (7..=10).map(cell).sum::<i64>());
+            let (s, a) = (f.decoder.own_stat(super::super::decoder::OWN_SPOT), f.decoder.own_stat(super::super::decoder::OWN_AGRO));
+            println!("{} | 伤害 {dealt} | 侦察 结算 {spot} 实况 {s:?} | 潜在 结算 {agro} 实况 {a:?}", file.file_name().unwrap().to_string_lossy());
+            checked += 1;
+            same += usize::from(s.unwrap_or(0).abs_diff(spot) <= 1 && a.unwrap_or(0).abs_diff(agro) <= 1);
+        }
+        println!("{same} / {checked} 局一致");
+        // 2026-12-17: 18 of 20 (two off by 2 and by 0.3%, the last report of the battle missed)
+        assert!(checked > 0 && same * 5 >= checked * 4, "{same} / {checked}");
     }
 
     #[test]

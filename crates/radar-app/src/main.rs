@@ -34,6 +34,12 @@ pub fn serve(port: u16, game: Option<&Path>, prefs: view::Prefs) {
     STARTS.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+pub fn friends_mod(game: &Path, on: bool) {
+    // shortcut: a game folder that will not take it says nothing (the window has no log); friends then show as
+    // numbers, never by name. Upgrade to a note in 设置 if users report it.
+    let _ = radar_core::streamer::keep_mod(game, on);
+}
+
 /// Stops the server and waits until it is gone.
 pub fn stop() {
     if let Some(mut old) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -48,6 +54,17 @@ fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Ch
     cmd.args(["serve", "--karma", "--yuyuko", "--port", &port.to_string(), "--model", prefs.model.arg()]);
     if prefs.personal {
         cmd.arg("--personal");
+    }
+    // neither till the window about them is answered (`Prefs::share_asked`)
+    if prefs.relay && prefs.share_asked {
+        cmd.arg("--relay");
+        let modes: Vec<&str> = radar_core::upload::MODES.iter().zip(prefs.uploads).filter(|(_, on)| *on).map(|(m, _)| *m).collect();
+        if !modes.is_empty() {
+            cmd.args(["--upload", &modes.join(",")]);
+        }
+    }
+    if prefs.stats && prefs.share_asked {
+        cmd.args(["--beat", update::running()]);
     }
     if let Some(game) = game {
         cmd.arg("--game").arg(game);
@@ -98,6 +115,7 @@ fn main() {
     // what an update left behind: the program this one replaced
     std::thread::spawn(update::clean);
     std::thread::spawn(|| remove_unpacked(&radar_core::data::dir().join("model")));
+    std::thread::spawn(|| update::place(&radar_core::data::dir()));
     let closed = window::run(config, |start| app::Radar::new(port, given.is_none(), start));
     if let Some(mut child) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = child.kill();

@@ -1,4 +1,5 @@
-//! Under 转折 of a finished battle: 赛后分析, 精彩瞬间, 超常发挥 and 战犯. What they say is crate::review's.
+//! Under 转折 of a finished battle: 军团战 (of a clan battle), 赛后分析, 精彩瞬间, 超常发挥 and 战犯. What they say is
+//! crate::review's.
 use super::parts::*;
 use super::*;
 use crate::review::{self, Line, Moment, Review, Stood, Tone};
@@ -14,6 +15,7 @@ fn inks(tone: Tone) -> (Color, Color) {
 
 /// Everything under 转折. Returns the bottom.
 pub(super) fn review(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+    let y = clan(pen, r, b, y);
     let y = analysis(pen, r, b, y);
     let y = moments(pen, r, b, y);
     // before the results are in nobody has been judged: that is not "nobody". Nor is a battle of which nothing is told
@@ -135,22 +137,51 @@ pub(super) fn portrait(pen: &mut Pen, a: &crate::recent::Answer, v: &View, y: f3
 /// One moment in `row`: when, its tag in the colour of its side, the ship, who and what, the number.
 fn moment(pen: &mut Pen, m: &Moment, b: &Battle, row: Rect) {
     let Some((label, what, figure)) = m.says() else { return };
+    told(pen, b, row, &m.when(), (label, m.ally), m.account, &what, (&figure, INK));
+}
+
+/// A line of 精彩瞬间 or 军团战 in `row`: when, the tag in the colour of its side, the ship, who and what, the number.
+#[allow(clippy::too_many_arguments)]
+fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, bool), account: Option<i64>, what: &str, (figure, color): (&str, Color)) {
     let c = row.y + row.h / 2.0 + pen.hair / 2.0;
     let (mut x, right) = (row.x + 12.0, row.right() - 12.0);
-    mid(pen, &m.when(), x, c, Align::Left, SMALL);
+    mid(pen, when, x, c, Align::Left, SMALL);
     x += 44.0;
-    let (ground, ink) = inks(if m.ally { Tone::Good } else { Tone::Bad });
+    let (ground, ink) = inks(if ally { Tone::Good } else { Tone::Bad });
     let w = pen.width(label, (15.0, 600, ink)) + 12.0;
     pen.fill(x, c - 11.5, w, 23.0, 4.0, ground);
     pen.text(label, x + 6.0, c - 11.5 + base(23.0, 15.0), Align::Left, (15.0, 600, ink));
     x += w + 10.0;
-    let ink = (FIGURE, 600, INK);
-    mid(pen, &figure, right, c, Align::Right, ink);
-    let end = right - pen.width(&figure, ink) - 12.0;
-    let p = m.account.and_then(|a| b.player(a));
+    let ink = (FIGURE, 600, color);
+    mid(pen, figure, right, c, Align::Right, ink);
+    let end = right - pen.width(figure, ink) - 12.0;
+    let p = account.and_then(|a| b.player(a));
     let w = p.map_or(0.0, |p| mid_ell(pen, p.ship_name(pen.zh), x, c, end - x, (17.0, 600, INK)) + 8.0);
-    let small = p.map_or(what.clone(), |p| format!("{} · {what}", p.short_name()));
+    let small = p.map_or(what.to_owned(), |p| format!("{} · {what}", p.short_name()));
     mid_ell(pen, &small, x + w, c, end - x - w, SMALL);
+}
+
+fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+    let lines = r.clan.as_ref().map(|c| c.told()).unwrap_or_default();
+    if lines.is_empty() {
+        return y;
+    }
+    let top = pen.heading(y, review::CLAN, review::CLAN_OF);
+    let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
+    let h = 44.0 * lines.len() as f32;
+    pen.fill(left, top, w, h, 8.0, WHITE);
+    for (i, (who, m)) in lines.into_iter().enumerate() {
+        let Some((label, what, figure)) = m.says() else { continue };
+        let row = Rect::new(left, top + 44.0 * i as f32, w, 44.0);
+        if i > 0 {
+            pen.hairline(row.x, row.y, row.w);
+        }
+        // what it moved the chance by; where the model was not asked, the health it cost or the damage dealt
+        let (figure, color) = who.moved(m).map_or((figure, INK), |(points, tone)| (points, inks(tone).1));
+        told(pen, b, row, &m.when(), (label, who.own), Some(who.account), &what, (&figure, color));
+    }
+    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "clan_marks");
+    top + h
 }
 
 /// 精彩瞬间: the biggest first.

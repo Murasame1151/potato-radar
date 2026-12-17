@@ -78,6 +78,7 @@ impl Store {
             self.retry_read = false;
         }
         let mut known: HashSet<String> = self.rows.iter().map(|r| r.id.clone()).collect();
+        let before = self.path.parent().and_then(unread_before);
         let seen = self.seen.clone();
         let noted = |id: &str| seen.as_ref().is_none_or(|s| s.has(id));
         let mut files = Vec::new();
@@ -88,7 +89,7 @@ impl Store {
         // only the replays to open count, so a sync with nothing new shows 0 / 0 rather than 0 / every replay
         let todo: Vec<(PathBuf, (u64, SystemTime))> = files
             .into_iter()
-            .filter(|f| f.file_name().and_then(|n| n.to_str()).and_then(replay_id).is_some_and(|id| !known.contains(id) || !noted(id)))
+            .filter(|f| f.file_name().and_then(|n| n.to_str()).and_then(replay_id).is_some_and(|id| read_now(id, before.as_deref()) && (!known.contains(id) || !noted(id))))
             .filter_map(|f| {
                 let now = f.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)))?;
                 (self.tried.get(&f) != Some(&now)).then_some((f, now))
@@ -96,6 +97,8 @@ impl Store {
             .collect();
         self.progress.done.store(0, Ordering::Relaxed);
         self.progress.total.store(todo.len(), Ordering::Relaxed);
+        // a battle the player sails in a test ship is neither a row nor seen (`Catalog::plays_test_ship`)
+        let catalog = crate::ships::Catalog::load(Some(self.path.with_file_name("ships-extra.json")));
         for (file, now) in todo {
             let id = file.file_name().and_then(|n| n.to_str()).and_then(replay_id).unwrap_or_default();
             // the same battle can sit in two folders
@@ -104,7 +107,7 @@ impl Store {
                 self.progress.done.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let finished = read(&file).ok().and_then(|(arena, results)| Some((arena, results?)));
+            let finished = read(&file).ok().and_then(|(arena, results)| Some((arena, results?))).filter(|(arena, _)| !catalog.plays_test_ship(arena));
             let noted = finished.as_ref().is_some_and(|(arena, results)| seen.as_ref().is_none_or(|s| s.record(arena, results, id)));
             let digested = finished.filter(|_| !has_row).and_then(|(arena, results)| {
                 let mut row = digest::row(&arena, &results, id)?;
@@ -237,18 +240,42 @@ impl Store {
     }
 }
 
+/// In the data folder: the moment (a `replay_id`) of the first start; battles before it are left unread until
+/// 导入录像 removes the file (user, 2026-12-17: "默认不加载历史只有在设置里点击导入最近30天的录像才会"). No file:
+/// every replay is read, as for whoever had the program before.
+pub const UNREAD_BEFORE: &str = "unread-before.txt";
+
+/// The moment before which the replays of `data` are left unread.
+pub fn unread_before(data: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(data.join(UNREAD_BEFORE)).ok()?;
+    replay_id(text.trim()).map(str::to_owned)
+}
+
+/// Whether the battle of replay `id` is read, under `unread_before`.
+pub fn read_now(id: &str, before: Option<&str>) -> bool {
+    before.is_none_or(|b| id >= b)
+}
+
+/// At the first start (no rows in `data` yet): from now on only.
+pub fn start_unread(data: &Path, now: &str) -> std::io::Result<()> {
+    if data.join("recent.jsonl").exists() || data.join(UNREAD_BEFORE).exists() {
+        return Ok(());
+    }
+    std::fs::write(data.join(UNREAD_BEFORE), now)
+}
+
 /// `yyyymmdd_hhmmss`, the start of a replay's file name.
 pub fn replay_id(name: &str) -> Option<&str> {
     let id = name.get(..15)?;
     id.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'_' } else { b.is_ascii_digit() }).then_some(id)
 }
 
-/// Every `.wowsreplay` in `dir` and below, but the one the game is still writing.
+/// Every replay (`.wowsreplay`, Lesta's `.korablireplay`) in `dir` and below, but the one the game is still writing.
 pub fn replays(dir: &Path, out: &mut Vec<PathBuf>) {
     for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
         if path.is_dir() {
             replays(&path, out);
-        } else if path.extension().is_some_and(|x| x == "wowsreplay") && path.file_name().is_some_and(|n| n != "temp.wowsreplay") {
+        } else if replay::is_replay(&path) && path.file_stem().is_some_and(|n| n != "temp") {
             out.push(path);
         }
     }
@@ -377,6 +404,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(again.rows(), store.rows());
         assert_eq!(again.rows().len(), 3);
+    }
+
+    #[test]
+    fn a_new_install_reads_the_older_replays_only_once_asked() {
+        let dir = temp("unread");
+        for id in ["20261212_031000", "20261217_210000"] {
+            std::fs::write(dir.join(format!("{id}_x.wowsreplay")), "done").unwrap();
+        }
+        let read = |_: &Path| -> Result<(Value, Option<Value>)> { Ok((arena("15,11,0,1"), Some(packet(1, 0, vec![player(1, 0, 0, true, 700.0)])))) };
+        start_unread(&dir, "20261217_200000").unwrap();
+        assert_eq!(unread_before(&dir).as_deref(), Some("20261217_200000"));
+        let mut store = Store::open(dir.join("recent.jsonl"));
+        assert_eq!(store.sync_with(std::slice::from_ref(&dir), &dir, &read).unwrap(), 1, "the battle after the first start only");
+        // 导入录像 removes the mark; a start with rows on disk never writes one again
+        std::fs::remove_file(dir.join(UNREAD_BEFORE)).unwrap();
+        start_unread(&dir, "20261218_000000").unwrap();
+        assert_eq!(unread_before(&dir), None);
+        assert_eq!(store.sync_with(std::slice::from_ref(&dir), &dir, &read).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

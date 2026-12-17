@@ -4,7 +4,7 @@ use super::divisions::{self, Division, PlayerPull};
 use super::due;
 use crate::win::{Players, Token};
 use anyhow::{bail, Result};
-use radar_model_sys::{call, event, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, RichSnap, Thresholds};
+use radar_model_sys::{call, event, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, Record, RichSnap, Thresholds};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -65,6 +65,28 @@ pub struct Estimate {
     /// Before the battle, what each player and each division is worth to his side (`divisions`); empty until the
     pub pulls: Vec<PlayerPull>,
     pub divisions: Vec<Division>,
+    /// Where every ship is, in clan and ranked battles only (user, 2026-12-17: "cw和rank需要这些走位坐标"); empty, and
+    /// not written, in any other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<ShipPlace>,
+    /// Arms Race pick-ups so far by team 0 and team 1, which move the live chance (`swings` books them); None in a
+    /// battle without them, and in logs from before 2026-12-17.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picks: Option<[i64; 2]>,
+    /// 主播模式: (account, name) of those the streamer mod renames, `Player_000`… (`Decoder::streamer`); empty until
+    /// the roster is in, and in logs from before 2026-12-17.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub streamer: Vec<(i64, String)>,
+}
+
+/// A ship's place on the map (`Decoder::places`), in the game's units to 0.1.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShipPlace {
+    pub account: Option<i64>,
+    pub x: f64,
+    pub z: f64,
+    /// In this client's sight now; false: where it was last seen.
+    pub seen: bool,
 }
 
 /// The 战犯 mark once the battle is settled (`history::Settler`).
@@ -96,6 +118,8 @@ pub struct LiveModel {
     feed: Feed,
     m5_done: bool,
     alerts: Option<Thresholds>,
+    /// A clan battle (`alike`): each account's ship class, and what the ships usually do in the clan battles kept here.
+    clan: Option<(HashMap<i64, String>, crate::clan::Usual)>,
     /// Division win rate by account, for the divisions' record.
     div_wr: HashMap<i64, f64>,
 }
@@ -103,13 +127,28 @@ pub struct LiveModel {
 impl LiveModel {
     pub fn new() -> Result<Self> {
         let Some(feed) = Feed::new() else { bail!("没有实况模型") };
-        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), div_wr: HashMap::new() })
+        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), clan: None, div_wr: HashMap::new() })
+    }
+
+    /// clan battle's, "fires without result" measured by `usual`. Before `players`.
+    pub fn alike(&mut self, usual: crate::clan::Usual) {
+        self.feed.call::<_, ()>(feed_op::ALIKE, &());
+        self.clan = Some((HashMap::new(), usual));
+    }
+
+    /// For each (roster entry of `record`, health): what it cost that ship's own side in win chance that at `sec` it has
+    /// the health of `record`'s one snapshot and not that one (`clan::costs`). After `players`.
+    pub fn undo(&mut self, my_team: i64, sec: f64, record: &Record, asks: &[(u32, i64)]) -> Option<Vec<f64>> {
+        self.feed.call(feed_op::UNDO, &(my_team, sec, record.clone(), asks.to_vec()))
     }
 
     /// Everyone's numbers: the estimates to come start from them.
     pub fn players(&mut self, players: &Players, seats: &HashMap<i64, due::Seat>, who: &HashMap<i64, Who>) -> Result<()> {
         self.div_wr = players.iter().filter_map(|(a, t)| Some(((*a)?, t.get("div_wr")?))).collect();
         let seats: Vec<(i64, due::Seat)> = seats.iter().map(|(a, s)| (*a, s.clone())).collect();
+        if let Some((classes, _)) = &mut self.clan {
+            *classes = who.iter().map(|(a, w)| (*a, w.cls.clone())).collect();
+        }
         let who: Vec<(i64, Who)> = who.iter().map(|(a, w)| (*a, w.clone())).collect();
         self.feed.call::<_, ()>(feed_op::PLAYERS, &(players.clone(), seats, who)).ok_or_else(|| anyhow::anyhow!("实况模型不收这份名单"))
     }
@@ -162,6 +201,8 @@ impl LiveModel {
             record,
             m5: (!self.m5_done && sec.is_some_and(|s| s as f64 >= crate::plan_a::M5_S)).then(|| m5_in(dec, snaps)).flatten(),
             picks,
+            own_spot: dec.own_stat(super::decoder::OWN_SPOT),
+            own_agro: dec.own_stat(super::decoder::OWN_AGRO),
         };
         let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
         self.m5_done = out.m5_done;
@@ -170,11 +211,23 @@ impl LiveModel {
         Ok((e, out.events.clone()))
     }
 
-    pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<Vec<Alert>> {
+    pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight]) -> Result<Vec<Alert>> {
         let (Some(a), Some(0)) = (&self.alerts, snaps.last().and_then(|s| s.stage)) else { return Ok(Vec::new()) };
         let samples = dec.samples(snaps)?;
         let Some(now) = samples.last() else { return Ok(Vec::new()) };
         let old = samples.iter().rev().find(|s| s.0 as f64 <= now.0 as f64 - a.span);
+        // 「实时预警」)
+        if let Some((classes, usual)) = &self.clan {
+            // the closing packet of a replay carries time 0: never before the last sample
+            let clock = sights.last().map_or(dec.clock, |s| s.clock.max(dec.clock));
+            let (torps, shells, taken, health) = crate::clan::lately(dec.players(), &dec.deeds, &crate::clan::seen(sights), clock, usual);
+            let fired = |(p, (shells, hits)): (&super::decoder::Player, &(f64, f64))| {
+                let ([pace, damage, hit_rate], _) = usual.get(p.ship?, classes.get(&p.account?)?)?;
+                Some((*shells, *hits, pace, damage, hit_rate))
+            };
+            let fired: Vec<Option<(f64, f64, f64, f64, f64)>> = dec.players().iter().zip(&shells).map(fired).collect();
+            return Ok(self.feed.call(feed_op::CLAN_ALERTS, &(dec.roster(), now.clone(), old.cloned(), health, torps, fired, taken)).unwrap_or_default());
+        }
         Ok(self.feed.call(feed_op::ALERTS, &(dec.roster(), now.clone(), old.cloned())).unwrap_or_default())
     }
 }
@@ -226,6 +279,9 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
         alerts: Vec::new(),
         pulls: Vec::new(),
         divisions: Vec::new(),
+        places: Vec::new(),
+        picks: fi.picks,
+        streamer: dec.streamer(),
     };
     let (Some(r), Some(my_team)) = (&fi.record, fi.my_team) else { return e };
     let Some(Snap(sec, s0, s1, zones, _, dealt)) = r.snaps.first().cloned() else { return e };

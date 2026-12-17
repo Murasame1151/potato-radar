@@ -21,14 +21,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct Combat {
-    pub battles: u64,
-    pub wins: u64,
-    pub damage: u64,
-    pub frags: u64,
-    pub survived: u64,
-}
+pub use relay_proto::Combat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -90,6 +83,13 @@ pub struct Options {
     /// Yuyuko seven-day stats.
     pub yuyuko: bool,
     pub mode: Mode,
+}
+
+impl Options {
+    /// What a battle of `arena` is looked up with: a clan battle asks for no clans and no deep stats, nothing reads
+    pub fn of(self, arena: &crate::arena::Arena) -> Self {
+        if arena.clan() { Self { mode: Mode::NoApi, ..self } } else { self }
+    }
 }
 
 /// One thing that arrived for one player.
@@ -187,6 +187,7 @@ fn needs(stats: bool, extras: bool) -> impl Iterator<Item = String> {
 
 /// What is known about a roster before the network is asked, and what `fetch_progressive` still has to get
 /// (`cache::PlayerCache::plan` fills this from the cache). All three are in roster order.
+#[derive(Clone)]
 pub struct Plan {
     pub players: Vec<RawPlayer>,
     /// Account, overall and per-ship stats, and the karma that comes with them (WG).
@@ -285,6 +286,7 @@ pub struct Clients {
     /// How many times the usual wait a lookup gets before it counts as failed: the waits are sized for a battle
     /// being played, and a lookup of the slow clients spends most of its time queueing for their two slots.
     pub patience: u32,
+    pub sink: Option<std::sync::Arc<std::sync::Mutex<crate::relay::Sink>>>,
 }
 
 /// `Clients::slow`: over all services together at most 2 requests in flight and 2 starts a second.
@@ -296,13 +298,13 @@ const SLOW_PATIENCE: u32 = 6;
 
 impl Clients {
     pub fn new() -> Result<Self> {
-        Ok(Self { vortex: Http::new(ApiConfig::vortex())?, wg: Http::new(ApiConfig::default())?, yuyuko: Http::new(ApiConfig::default())?, clans: Http::new(ApiConfig::default())?, patience: 1 })
+        Ok(Self { vortex: Http::new(ApiConfig::vortex())?, wg: Http::new(ApiConfig::default())?, yuyuko: Http::new(ApiConfig::default())?, clans: Http::new(ApiConfig::default())?, patience: 1, sink: None })
     }
 
     /// Replay import: one shared client (2 in flight, 500 ms spacing) across all services (2026-12-13: "查战绩把rpm放缓，大量访问容易出问题").
     pub fn slow() -> Result<Self> {
         let http = Http::new(slow_config())?;
-        Ok(Self { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: SLOW_PATIENCE })
+        Ok(Self { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: SLOW_PATIENCE, sink: None })
     }
 }
 
@@ -317,7 +319,7 @@ pub(crate) mod tests {
 
     /// Every service answered by the one test server.
     pub fn clients(http: Http) -> Clients {
-        Clients { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: 1 }
+        Clients { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: 1, sink: None }
     }
 
     /// tokio's paused clock: no real waiting.

@@ -5,9 +5,9 @@ use crate::feed::Plans;
 use crate::{http, import, learn, models_dir, one_battle};
 use anyhow::{Context, Result};
 use radar_core::history::{self, Settler};
-use radar_core::recent::store::{Progress, Store};
+use radar_core::recent::store::{self, Progress, Store};
 use radar_core::recent::{summary, Log, Row};
-use radar_core::{arena, expected, fetch, game, live, seen, ships};
+use radar_core::{arena, expected, fetch, game, live, relay, seen, ships, upload};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,14 +29,37 @@ pub(crate) struct Served {
     pub(crate) region: Option<game::Region>,
 }
 
-/// POST /recent7's answer for one account: `{"recent": …}` (null: no battles in seven days), or `{"error": …}`.
-fn seven_days(file: &Path, region: game::Region, id: &str) -> String {
-    let ask = || tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(fetch::seven_days(region, id));
+/// POST /recent7's answer for one account: `{"recent": …}` (null: no battles in seven days), or `{"error": …}`. The
+fn seven_days(file: &Path, region: game::Region, id: &str, cached: Option<&relay::Relay>, expected: &Path) -> String {
+    let ask = || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            if let (Some(r), Ok(n)) = (cached, id.parse::<u64>()) {
+                let table = radar_core::expected::cached(expected).ok();
+                if let Some(week) = r.recent(region, n).await.and_then(|x| relay::week(&x, table.as_ref())) {
+                    return Ok(week);
+                }
+            }
+            fetch::seven_days(region, id).await
+        })
+    };
     match radar_core::cache::seven_days(file, region, id, ask) {
         Ok(recent) => serde_json::json!({ "recent": recent }),
         Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
     }
     .to_string()
+}
+
+/// POST /layout.json from the layout page: a JSON object goes to `layout.json` in `dir` whole (written aside, then put
+/// in place, so the window never reads half of it); `{"ok": true}` or `{"error": …}`.
+fn save_layout(dir: &Path, text: &str) -> String {
+    if !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object()) {
+        return serde_json::json!({ "error": "不是布局" }).to_string();
+    }
+    let (aside, file) = (dir.join("layout.json.part"), dir.join("layout.json"));
+    match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&aside, text)).and_then(|()| std::fs::rename(&aside, &file)) {
+        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+        Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+    }
 }
 
 /// Resolves the region for the next battle: `--region` forces it, otherwise re-detects from `game_dir`.
@@ -59,7 +82,7 @@ fn split_account_query(path: &str) -> (&str, Option<i64>) {
     (base, account)
 }
 
-pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool) -> Result<()> {
+pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool, use_relay: bool, beat: Option<String>, uploads: Vec<String>) -> Result<()> {
     let mut region = match forced_region {
         Some(r) => r,
         None => game::detect_region(game_dir)?,
@@ -67,9 +90,15 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // seven-day stats are asked for one player at a time, when the user opens his row (POST /recent7), never for a roster
     let opts = fetch::Options { yuyuko: false, ..opts };
     let state = Arc::new(Mutex::new(Served::default()));
+    // the shared stats cache (it asks for Asia only)
+    let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten().map(Arc::new);
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("端口 {port} 用不了"))?;
     let (log_dir, models, expected) = (data.join("live-log"), models_dir(data), data.join("expected.json"));
     std::fs::create_dir_all(&log_dir)?;
+    // a new install reads the battles played from now on; the older replays wait for 导入录像
+    if let Err(e) = store::start_unread(data, &local_now().replace(['-', ':'], "").replace('T', "_")) {
+        eprintln!("记不下从哪一局开始读: {e:#}");
+    }
     // one table for both who add to it: the sync of finished replays and the settling of the battle just played
     let table = Arc::new(seen::Table::open(data.join(seen::FILE)));
     let store = Arc::new(Recent::open(Store::open(data.join("recent.jsonl")).with_seen(table.clone())));
@@ -78,7 +107,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let importing = Arc::new(import::Status::default());
     let replays = vec![game_dir.join("replays"), data.join("model").join("replays")];
     // the personal correction learns from the replays already in the game folder now, and from each battle once it is settled
-    let learner = personal.then(|| learn::Learner::new(game_dir, data, region, models.clone()));
+    let learner = personal.then(|| learn::Learner::new(game_dir, data, models.clone()));
     // what an import works with, for 录像回放 as well: set once the models are loaded
     let viewing: Arc<std::sync::OnceLock<Arc<import::Cfg>>> = Arc::default();
     {
@@ -94,19 +123,25 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 store.ready.store(true, Ordering::Release);
             });
         }
+        let (unread, learns) = (data.join(store::UNREAD_BEFORE), learner.clone());
         let data = data.to_path_buf();
         // /history keeps the results it finds in a file that an imported backup adds to as well: one at a time
         let listing = Arc::new(Mutex::new(()));
         let backup = Arc::new(Backup::new(data.clone(), store.clone(), listing.clone(), learner.clone()));
         let viewing = viewing.clone();
-        let (served, seven_file) = (state.clone(), data.join("recent7.json"));
+        let (served, seven_file, cached, table_file, layout) = (state.clone(), data.join("recent7.json"), relay.clone(), data.join("expected.json"), data.clone());
         let long = move |path: &str, body: &str| -> Option<http::Job> {
             let import = match path {
                 // the body is the account id; the server is the battle's, or else the one its id belongs to
                 "/recent7" => {
-                    let (file, id) = (seven_file.clone(), body.trim().to_string());
+                    let (file, id, cached, expected) = (seven_file.clone(), body.trim().to_string(), cached.clone(), table_file.clone());
                     let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.parse().ok()?))?;
-                    return Some(Box::new(move || seven_days(&file, region, &id)));
+                    return Some(Box::new(move || seven_days(&file, region, &id, cached.as_deref(), &expected)));
+                }
+                // the layout page's save: any JSON object, the window reads what it knows of it
+                http::LAYOUT => {
+                    let (dir, text) = (layout.clone(), body.to_string());
+                    return Some(Box::new(move || save_layout(&dir, &text)));
                 }
                 "/backup/export" => false,
                 "/backup/import" => true,
@@ -123,6 +158,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         // read from disk on every call: the past battles with their results, or one battle's win-rate curve or players
         let history = move |path: &str| {
             let (base, account) = split_account_query(path);
+            if base == http::LAYOUT {
+                return std::fs::read_to_string(data.join("layout.json")).ok();
+            }
             if base == "/recent" {
                 return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
             }
@@ -163,6 +201,15 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             }
         };
         let import = move || {
+            // the older replays too, from now on: the import's sync and the personal correction read them
+            if let Err(e) = std::fs::remove_file(&unread).map(|_| eprintln!("导入录像：以后旧录像也读")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("删不掉 {}: {e:#}", unread.display());
+                }
+            }
+            if let Some(l) = &learns {
+                l.kick();
+            }
             clicked.begin();
             _ = kick.send(());
         };
@@ -173,8 +220,24 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // the whole encyclopedia, so that a ship released since this program was built is known before the first battle
     // that has it; and ShipTool's table of how strong each ship is, which changes with every game version. A failure
     // costs nothing: the catalogue on disk and the table on disk or built in stay in use. Battles read both afresh.
+    // The expected values for PR: the release's zip carries a whole table beside the exe, taken into the data folder
+    // here (the user, 2026-12-16: "由新程序自己放入appdata里面去"); then today's, as the encyclopedia and ShipTool.
+    // Until now only a battle fetched them, and the recent page went unscored for whoever had only imported replays.
+    let expected_file = data.join("expected.json");
+    if let Some(beside) = std::env::current_exe().ok().map(|e| e.with_file_name("expected.json")).filter(|p| p.exists()) {
+        match expected::adopt(&beside, &expected_file) {
+            Ok(taken) => eprintln!("随程序带的期望值表{}", if taken { "放进了数据目录" } else { "不比已有的新，没用" }),
+            Err(e) => eprintln!("随程序带的期望值表读不了: {e:#}"),
+        }
+    }
     {
         let (file, table, wg) = (data.join("ships-extra.json"), radar_core::shiptool::file(data), fetch::Clients::new()?.wg);
+        let http = wg.clone();
+        tokio::spawn(async move {
+            if let Err(e) = expected::load(&http, &expected_file).await {
+                eprintln!("{e:#}");
+            }
+        });
         // each on its own: the encyclopedia is eleven slow pages, ShipTool three quick requests
         let http = wg.clone();
         tokio::spawn(async move {
@@ -194,14 +257,40 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         l.kick();
     }
     let (mut seen, mut queued) = (None, None);
+    // registered now so the first battle's lookup does not wait for it
+    if let Some(r) = relay.clone().filter(|_| region == game::Region::Asia) {
+        tokio::spawn(async move { r.warm().await });
+    }
+    // the online count, at start and hourly while 匿名统计 is on; the region only with the shared cache's switch too
+    let beats = beat.and_then(|version| Some((relay.clone().or_else(|| relay::Relay::new(data).map(Arc::new).map_err(|e| eprintln!("在线统计不可用: {e:#}")).ok())?, version)));
+    if let Some((r, version)) = beats {
+        // shortcut: the region found at start; a game moved to another server is counted on the old one until a restart
+        let region = use_relay.then_some(region);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                every.tick().await;
+                let _ = r.beat(region, &version).await;
+            }
+        });
+    }
+    let mut last_task = std::time::Instant::now();
+    let mut uploader = relay.as_ref().filter(|_| !uploads.is_empty()).map(|_| upload::Uploader::new(data, &log_dir, uploads.clone()));
+    // the battle being made again from its replay for the server, one at a time
+    let mut again: Option<tokio::task::JoinHandle<()>> = None;
     let plans = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型，用原来的赛前模型: {e:#}")).ok();
     let blame = live::model::Blame::load();
     {
         let cfg = Arc::new(import::Cfg { data: data.into(), models: models.clone(), region, opts, personal, replays, plans: plans.clone(), blame: blame.clone() });
         let _ = viewing.set(cfg.clone());
-        tokio::spawn(import::run(cfg, store, state.clone(), importing, kicked, Arc::new(|file: &Path| live::replay::read(file)), Arc::new(import::fill)));
+        // the personal correction's battles without seats get their players looked up: stats alone, whatever 设置 has on
+        if let Some(l) = &learner {
+            let lookups = import::Cfg { data: data.into(), models: models.clone(), region, opts: fetch::Options { mode: radar_core::plan_a::Mode::NoApi, ..Default::default() }, personal: false, replays: vec![game_dir.join("replays")], plans: None, blame: None };
+            tokio::spawn(import::seats_for_learning(Arc::new(lookups), store.clone(), state.clone(), importing.clone(), l.clone()));
+        }
+        tokio::spawn(import::run(cfg, store, state.clone(), importing, kicked, Arc::new(|file: &Path| live::replay::read(file)), Arc::new(import::fill), learner.clone()));
     }
-    let mut settle = Settle { settler: Settler::new(log_dir.clone(), game_dir.join("replays"), blame).with_due(expected).with_seen(table), current: String::new(), state: state.clone(), learner };
+    let mut settle = Settle { settler: Settler::new(log_dir.clone(), game_dir.join("replays"), blame).with_due(expected).with_defs(models.join("defs")).with_seen(table), current: String::new(), state: state.clone(), learner };
     loop {
         match queued.take().or_else(|| new_battle(game_dir, &mut seen)) {
             Some((file, arena)) => {
@@ -213,7 +302,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     queued = new_battle(game_dir, &mut seen).filter(|(_, a)| a.date_time.is_some() && a.date_time != current);
                     queued.is_some()
                 };
-                if let Err(e) = one_battle::one_battle(&file, arena, region, data, opts, personal, plans.as_ref(), &state, &log_dir, &mut settle, next).await {
+                if let Err(e) = one_battle::one_battle(&file, arena, region, data, opts, personal, plans.as_ref(), relay.as_ref(), &uploads, &state, &log_dir, &mut settle, next).await {
                     eprintln!("这一局出错: {e:#}");
                 }
                 eprintln!("等待下一局…");
@@ -223,6 +312,25 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 settle.poll();
                 // only between battles, where the half second it takes holds nothing up: a finished log is packed
                 settle.settler.pack(&settle.current);
+                if let Some(r) = relay.as_ref().filter(|r| r.has_task() && last_task.elapsed() >= Duration::from_secs(relay::TASK_GAP)) {
+                    last_task = std::time::Instant::now();
+                    let r = r.clone();
+                    tokio::spawn(async move { r.work().await });
+                }
+                if let (Some(u), Some(r)) = (uploader.as_mut(), relay.as_ref()) {
+                    u.tick(r, &settle.current);
+                    // made on a task of its own: lookups and a replay run take seconds, and a battle may start meanwhile
+                    if let Some(w) = again.as_ref().is_none_or(|j| j.is_finished()).then(|| u.take_wanted()).flatten() {
+                        let (cfg, r) = (viewing.get().cloned(), r.clone());
+                        again = Some(tokio::spawn(async move {
+                            let pack = match cfg {
+                                Some(cfg) => import::again(&cfg, &w.id).await,
+                                None => None,
+                            };
+                            upload::send_again(&r, w, pack).await;
+                        }));
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await
             }
         }
@@ -361,7 +469,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "summary": summary, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json() })
+    serde_json::json!({ "summary": summary, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_before(data) })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.

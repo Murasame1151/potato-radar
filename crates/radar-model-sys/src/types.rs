@@ -117,7 +117,7 @@ wire!(Who { ally, me, cls, whole, judged });
 /// Why a player is listed; he is listed once, for the first of these that holds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Kind {
     /// Sank enough enemies lately; `value` = how many.
     Kill,
@@ -129,6 +129,21 @@ pub enum Kind {
     Fire,
     /// An ally who took a large share of his own health lately and is still afloat; that damage.
     Tank,
+    /// A clan battle's (`feed_op::CLAN_ALERTS`), where a ship that has just sunk by it is listed too. Torpedoes hit him
+    /// lately; how many.
+    Torpedoed,
+    /// Lost a large share of his health in a short while, from several ships and still afloat; that share.
+    Hurt,
+    /// Fires at his ship's pace, hits far less than it usually does and has dealt a fraction of what it usually has by
+    /// now; the share of his shells that hit.
+    Fired,
+    /// A cruiser or battleship that took a large share of his health in armour-piercing shells lately; that share.
+    Ap,
+    /// The large share of health lost, as `Hurt`: a destroyer several ships shot at; one ship dealt nearly all of it;
+    /// he sank by it. That share.
+    Focused,
+    OneShip,
+    SunkInOne,
 }
 
 impl crate::Wire for Kind {
@@ -136,7 +151,7 @@ impl crate::Wire for Kind {
         w.push(*self as u8)
     }
     fn take(r: &mut &[u8]) -> Option<Self> {
-        [Kind::Kill, Kind::Burst, Kind::Hot, Kind::Fire, Kind::Tank].get(u8::take(r)? as usize).copied()
+        [Kind::Kill, Kind::Burst, Kind::Hot, Kind::Fire, Kind::Tank, Kind::Torpedoed, Kind::Hurt, Kind::Fired, Kind::Ap, Kind::Focused, Kind::OneShip, Kind::SunkInOne].get(u8::take(r)? as usize).copied()
     }
 }
 
@@ -177,8 +192,13 @@ pub struct Own {
     pub division: bool,
     /// Damage that brings the battle to even odds (user, 2026-12-16: "按五五开线开工").
     pub even: f64,
+    /// Damage that brings it to three to one (user, 2026-12-17: "打多少能稳赢75%胜率").
+    pub sure: f64,
+    /// The user's spotting and potential damage so far, as the damage worth the same base experience; spotting only
+    /// for a destroyer, submarine or carrier (user, 2026-12-17: "区分（dd/ss/cv的视野分）和bb与ca的正常分数").
+    pub credit: f64,
 }
-wire!(Own { with, without, target, dealt, division, even });
+wire!(Own { with, without, target, dealt, division, even, sure, credit });
 
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
@@ -297,7 +317,7 @@ impl Default for ShipSpec {
 
 /// 90-minute returning-player momentum per account (`s90_n`, `s90_wr`, `s90_dmg`).
 #[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Debug))]
+#[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 pub struct SessionStat {
     pub n: i64,
     pub wr: f64,
@@ -493,8 +513,11 @@ pub struct FrameIn {
     pub m5: Option<M5In>,
     /// Arms Race pick-ups so far by team 0 and team 1 (`RawSnap::picks`); None in a battle without them.
     pub picks: Option<[i64; 2]>,
+    /// The user's own spotting and potential damage as the server reports them; None before the first report.
+    pub own_spot: Option<i64>,
+    pub own_agro: Option<i64>,
 }
-wire!(FrameIn { stage, my_team, me, group, own_damage, named, players, record, m5, picks });
+wire!(FrameIn { stage, my_team, me, group, own_damage, named, players, record, m5, picks, own_spot, own_agro });
 
 /// Something the app writes in its log; `x` as the kind says.
 #[derive(Clone, Copy)]
@@ -547,7 +570,10 @@ pub struct Pull {
 }
 wire!(Pull { accounts, ally, logit });
 
+/// (`seats` of the first line): the personal correction learns from that and from nothing looked up later.
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct SeatPlayer {
     pub ally: bool,
     pub name: String,
@@ -577,14 +603,19 @@ pub struct SeatPlayer {
     pub frags_ratio: Option<f64>,
     pub clan: Option<PlayerClan>,
     pub deep: Option<DeepStats>,
-    /// ShipTool's [games, wins] of the ship by level, and its hard specs.
+    /// ShipTool's [games, wins] of the ship by level, and its hard specs. Not in the log: they come from the tables
+    /// in the program by the ship's id.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub shiptool: Option<[[u64; 2]; 3]>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub spec: Option<ShipSpec>,
 }
 wire!(SeatPlayer { ally, name, account_id, is_self, ship_id, tier, kind, status, afk_account, overall, score, ship_stats, wr, level, band_wr, solo_wr, div_wr, ship_str, wr_raw, survival_rate, dmg_ratio, frags_ratio, clan, deep, shiptool, spec });
 
 /// The players and the session stats of everyone in them.
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct PlanView {
     pub players: Vec<SeatPlayer>,
     pub session: Vec<(i64, SessionStat)>,

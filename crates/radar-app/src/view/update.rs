@@ -69,3 +69,92 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
     pen.text(text, rect.x - 20.0, row + 7.0 + base(22.0, 15.0), Align::Right, ink);
     pen.hit(Rect::new(rect.x - 20.0 - wide - 8.0, row, wide + 16.0, 36.0), hit);
 }
+
+/// Once, at the first start of a version that ticked 个人修正 for those who had it unticked (user, 2026-12-16:
+/// "一次性都勾上，在更新通知里标红"): the update window of the old version cannot colour a line, so the new one says it.
+pub(super) fn told(pen: &mut Pen, v: &View) {
+    if !v.told || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
+        return;
+    }
+    pen.cover();
+    pen.section("told");
+    let (w, h) = v.size;
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let height = PAD + 30.0 + 12.0 + 48.0 + 20.0 + 36.0 + PAD;
+    let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
+    let (x, right) = (left + PAD, left + W - PAD);
+    pen.fill(left, top, W, height, 12.0, WHITE);
+    pen.text(&format!("已更新到 v{}", crate::update::running()), x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
+    let at = top + PAD + 30.0 + 12.0;
+    pen.ell("「个人修正」已默认打开", x, at + base(24.0, 15.0), right - x, Align::Left, (15.0, 600, THEM));
+    pen.ell("不想要可在 设置 → 高级 里关掉", x, at + 24.0 + base(24.0, 15.0), right - x, Align::Left, (15.0, 400, MUTE));
+    let (row, ink) = (at + 48.0 + 20.0, (15.0, 600, WHITE));
+    let wide = pen.width("知道了", ink) + 36.0;
+    let rect = Rect::new(right - wide, row, wide, 36.0);
+    pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Told) { EVEN } else { INK } });
+    pen.next();
+    pen.text("知道了", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+    pen.hit(rect, Hit::Told);
+}
+
+/// What the window about the author's server says (user, 2026-12-17: "下次更新后直接弹框告诉用户有这回事"), a paragraph each.
+pub(super) const SHARE_SAYS: [&str; 3] = [
+    "勾着「收集对局信息帮助进行改进」，查过的公开战绩共享缓存、进图加载更快；所选模式打完的局会加密发我这边，只用来调胜率模型，不碰录像和其他文件。",
+    "「匿名统计」只记多少人、几点在用，不带名字和账号。",
+    "「设置」里随时能改。",
+];
+
+/// Once, until it is answered: what goes to the author's server, and the two tick boxes of 设置 that send it, to choose
+/// here ("把两个复选框都放在窗口里让用户选"). After the other two windows.
+pub(super) fn share(pen: &mut Pen, v: &View) {
+    if !v.share_ask || v.told || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
+        return;
+    }
+    pen.cover();
+    pen.section("share");
+    let (w, h) = v.size;
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let say = (15.0, 400, INK);
+    // wider than the other windows so that it fits the smallest window (app::MIN, 720 × 400) in every language
+    const W: f32 = 560.0;
+    let room = W - 2.0 * PAD;
+    let paragraphs: Vec<Vec<String>> = SHARE_SAYS.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
+    let lines = paragraphs.iter().map(Vec::len).sum::<usize>() as f32;
+    let body = 22.0 * lines + 8.0 * (paragraphs.len() - 1) as f32;
+    let boxes = [(Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay), (Toggle::Stats, "匿名统计", v.prefs.stats)];
+    // the modes' boxes under the first, indented as its words are
+    let strips = settings::mode_strips(pen, 15.0, room - 32.0);
+    let height = PAD + 30.0 + 12.0 + body + 12.0 + 34.0 * (boxes.len() + strips) as f32 + 20.0 + 36.0 + PAD;
+    let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
+    let (x, right) = (left + PAD, left + W - PAD);
+    pen.fill(left, top, W, height, 12.0, WHITE);
+    pen.text("对局数据上传", x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
+    let mut at = top + PAD + 30.0 + 12.0;
+    for (i, lines) in paragraphs.iter().enumerate() {
+        let ink = if i == 0 { say } else { (15.0, 400, MUTE) };
+        for line in lines {
+            pen.put(line, x, at + base(22.0, 15.0), Align::Left, ink);
+            at += 22.0;
+        }
+        at += 8.0;
+    }
+    at += 4.0;
+    for (which, text, on) in boxes {
+        let rect = Rect::new(x - 8.0, at - 3.0, right - x + 16.0, 40.0);
+        pen.hit(rect, Hit::Toggle(which));
+        pen.check(Rect::new(x, at + 7.0, 20.0, 20.0), 2.0, on);
+        pen.ell(text, x + 32.0, at + 5.0 + base(24.0, 15.0), right - x - 32.0, Align::Left, choice(15.0, false, v.hover == Some(Hit::Toggle(which))));
+        at += 34.0;
+        if which == Toggle::Relay {
+            settings::modes(pen, x + 32.0, at - 3.0, 15.0, room - 32.0, v);
+            at += 34.0 * strips as f32;
+        }
+    }
+    let (row, ink) = (at + 20.0, (15.0, 600, WHITE));
+    let wide = pen.width("确定", ink) + 48.0;
+    let rect = Rect::new(right - wide, row, wide, 36.0);
+    pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Shared) { EVEN } else { INK } });
+    pen.next();
+    pen.text("确定", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+    pen.hit(rect, Hit::Shared);
+}

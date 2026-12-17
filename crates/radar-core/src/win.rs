@@ -65,6 +65,29 @@ pub fn players(view: &BattleView) -> Players {
     [side(&view.allies.players, true), side(&view.enemies.players, false)].concat()
 }
 
+/// Whether the view is a clan battle's (`matchGroup`).
+pub fn clan(view: &BattleView) -> bool {
+    view.mode == "clan"
+}
+
+/// A clan battle's roster as the models read it: everyone the same, a profile nobody can see. The accounts are
+/// borrowed, so their numbers say nothing of who is playing (user, 2026-12-17: "假设每个人都是一样的，标注玩家，只靠
+/// 实时胜率来预判"); the rows keep showing them. Any other battle's roster as it is.
+pub fn alike(view: &BattleView) -> std::borrow::Cow<'_, BattleView> {
+    if !clan(view) {
+        return std::borrow::Cow::Borrowed(view);
+    }
+    let mut view = view.clone();
+    for p in view.allies.players.iter_mut().chain(&mut view.enemies.players) {
+        if p.status != Status::Bot {
+            p.status = Status::Hidden;
+        }
+        (p.overall, p.ship_stats, p.score, p.score_band, p.seen, p.ranked) = (None, None, None, None, None, None);
+        (p.flags, p.inputs) = Default::default();
+    }
+    std::borrow::Cow::Owned(view)
+}
+
 /// `map` is the arena's mapName without the `spaces/` prefix. Empty without the model.
 pub fn predict(view: &BattleView, map: &str) -> WinProbability {
     let toks: Vec<Token> = players(view).into_iter().map(|p| p.1).collect();
@@ -82,5 +105,26 @@ mod tests {
         let view = crate::battle::player_view(raw, catalog.get("3248404240"), false, &catalog, &Default::default());
         assert_eq!(view.overall.as_ref().unwrap().win_rate, 0.0); // what the row shows
         assert_eq!(token(&view, true).get("wr"), Some(50.0));
+    }
+
+    #[test]
+    fn in_a_clan_battle_the_models_read_everyone_alike() {
+        let catalog = crate::ships::Catalog::load(None);
+        let fought = crate::fetch::Combat { battles: 3000, wins: 1900, damage: 200_000_000, frags: 3000, survived: 1500 };
+        let built = |group: &str| {
+            let vehicles: Vec<String> = (1..=4).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 2 { 1 } else { 2 })).collect();
+            let arena = crate::arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"{group}","playersPerTeam":7}}"#, vehicles.join(",")).as_bytes()).unwrap();
+            let raws = arena.vehicles.iter().map(|v| crate::fetch::RawPlayer { status: Status::Ready, overall: fought, ships: HashMap::from([("3248404240".to_string(), fought)]), ..crate::fetch::RawPlayer::new(&v.name) }).collect();
+            crate::battle::build(&arena, crate::game::Region::Asia, raws, &catalog, &Default::default())
+        };
+        assert!(matches!(alike(&built("ranked")), std::borrow::Cow::Borrowed(_)));
+        let shown = built("clan");
+        let read = alike(&shown);
+        // the rows keep their numbers; the models' copy has none, and one player's token differs from another's by his ship alone
+        assert!(shown.allies.players[0].overall.is_some());
+        for (_, t) in players(&read) {
+            assert_eq!((t.hidden, t.afk), (1.0, 0.0));
+            assert!(t.vals.values().all(Option::is_none), "{:?}", t.vals);
+        }
     }
 }

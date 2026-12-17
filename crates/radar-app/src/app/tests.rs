@@ -3,8 +3,46 @@ use crate::view::tests::{Flat, answer, logged, replayed};
 use std::time::Duration;
 
 #[test]
+fn the_friends_mod_goes_to_the_install_found_as_well_as_one_picked() {
+    // the install found, none picked by hand (2026-12-17: the test exe skipped it, `chosen` being none)
+    let game = std::env::temp_dir().join(format!("potato-radar-friends-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&game);
+    std::fs::create_dir_all(game.join("bin").join("1")).unwrap();
+    let ours = game.join(r"bin\1\res_mods\PnFMods\PotatoRadarFriends");
+    let mut r = radar(1110.0);
+    r.games = vec![Found { path: game.clone(), source: Source::GameCenter, played: None }];
+    assert_eq!((r.saved.game.as_ref(), r.in_use()), (None, Some(0)));
+    r.word_games();
+    r.go(Tab::Settings);
+    r.settle();
+    // ticked: the window shared with 小本本 asks first (user, 2026-12-17: "换成共用确认窗"); 取消 leaves it all off
+    use crate::view::Ask;
+    use radar_core::streamer::Link;
+    r.press(Hit::Toggle(Toggle::Streamer));
+    assert_eq!((r.view.mod_ask, r.view.prefs.streamer), (Some(Ask::Streamer), false));
+    assert!(r.mod_at.ends_with("PotatoRadarFriends") && !ours.exists());
+    r.press(Hit::ModNo);
+    assert_eq!((r.view.mod_ask, r.view.prefs.streamer, r.contacts.as_str()), (None, false, ""));
+    assert!(!ours.exists());
+    // 装并打开: on, the mod in; 设置 says it waits for the game
+    r.press(Hit::Toggle(Toggle::Streamer));
+    r.press(Hit::ModYes);
+    assert!(r.view.prefs.streamer && r.view.mod_ask.is_none() && ours.join("Main.py").is_file());
+    assert_eq!(r.lists().friends, Some(Link::Waiting));
+    // the game started and wrote its friends: 设置 follows within seconds
+    std::fs::write(ours.join("friends.json"), r#"{"time": 1, "friends": [1, 2, 3], "how": "hub", "error": ""}"#).unwrap();
+    let later = r.now + 5.0;
+    r.tick(later, r.view.size, 1.0);
+    assert_eq!(r.lists().friends, Some(Link::Friends(3)));
+    // unticked: no window, no row, the mod out
+    r.press(Hit::Toggle(Toggle::Streamer));
+    assert!(!ours.exists());
+    assert_eq!((r.view.mod_ask, r.lists().friends), (None, None));
+}
+
+#[test]
 fn a_click_on_another_install_is_kept_and_followed() {
-    let mut r = radar(960.0);
+    let mut r = radar(1110.0);
     let ago = |days: u64| Some(std::time::SystemTime::now() - Duration::from_secs(days * 86_400));
     r.games = vec![
         Found { path: r"D:\wgc".into(), source: Source::GameCenter, played: ago(0) },
@@ -24,12 +62,12 @@ fn a_click_on_another_install_is_kept_and_followed() {
     // the same page: a map's name the way the China server has it, and kept
     r.press(Hit::Maps(crate::battle::Maps::China));
     assert_eq!((r.view.prefs.maps, r.saved.prefs.maps), (crate::battle::Maps::China, crate::battle::Maps::China));
-    // and the win model: the full one until unticked, the personal correction off until ticked, kept like the rest
-    assert_eq!((r.view.prefs.model, r.view.prefs.personal), (Mode::Full, false));
+    // and the win model: both on until unticked, kept like the rest
+    assert_eq!((r.view.prefs.model, r.view.prefs.personal), (Mode::Full, true));
     r.press(Hit::Toggle(Toggle::Full));
-    assert_eq!((r.view.prefs.model, r.saved.prefs.model, r.view.prefs.personal), (Mode::NoApi, Mode::NoApi, false));
+    assert_eq!((r.view.prefs.model, r.saved.prefs.model, r.view.prefs.personal), (Mode::NoApi, Mode::NoApi, true));
     r.press(Hit::Toggle(Toggle::Personal));
-    assert_eq!((r.saved.prefs.model, r.saved.prefs.personal), (Mode::NoApi, true));
+    assert_eq!((r.saved.prefs.model, r.saved.prefs.personal), (Mode::NoApi, false));
     r.go(Tab::Focus);
     assert!(!r.want_recent.load(Ordering::Relaxed));
 }
@@ -37,7 +75,7 @@ fn a_click_on_another_install_is_kept_and_followed() {
 /// 手动选择: a folder without the client says so; a China server one that nothing finds is listed and followed.
 #[test]
 fn a_folder_picked_by_hand_is_listed_and_followed() {
-    let mut r = radar(900.0);
+    let mut r = radar(1050.0);
     let root = std::env::temp_dir().join(format!("potato-radar-pick-{}", std::process::id()));
     let cn = root.join("World_of_Warships_CN360");
     std::fs::create_dir_all(&cn).unwrap();
@@ -57,7 +95,7 @@ fn a_folder_picked_by_hand_is_listed_and_followed() {
 
 #[test]
 fn a_replay_opens_at_its_first_swing_and_goes_wherever_it_is_dragged_or_sent() {
-    let mut r = radar(1020.0);
+    let mut r = radar(1170.0);
     r.go(Tab::Settings);
     r.settle();
     assert!(r.at(Hit::Replay).is_some());
@@ -351,6 +389,72 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     assert!(r.asking.is_empty());
 }
 
+/// 玩家备注: a chip of the opened player ticks and unticks its tag, and what the box sends back is kept, by account.
+#[test]
+fn a_note_is_kept_on_the_opened_player() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    b.enemies.players[0].account_id = Some("2001".into());
+    r.live = Model { battle: Some(b), ..Default::default() };
+    r.click(Hit::NoteTag(0)); // nobody opened: nothing
+    assert!(r.notes.people.is_empty());
+    r.click(Hit::Player(true, 0));
+    r.click(Hit::NoteTag(1));
+    assert_eq!(r.notes.get("2001").unwrap().tags, [radar_core::notes::QUICK[1]]);
+    // the place a line is written in comes from the battle on show
+    let (_, _, place) = r.noted().unwrap();
+    assert_eq!((place.map.as_str(), place.ship.as_str()), (r.live.battle.as_ref().unwrap().map.as_str(), r.live.battle.as_ref().unwrap().enemies.players[0].ship.id.as_str()));
+    tell.send(News::Noted("2001".into(), "x".into(), Typed::Add(place.clone()), "会报点".into())).unwrap();
+    tell.send(News::Noted("2001".into(), "x".into(), Typed::Add(place), "又遇到了".into())).unwrap();
+    tell.send(News::Noted("2001".into(), "x".into(), Typed::Tag, "打野王".into())).unwrap();
+    tell.send(News::Noted("2001".into(), "x".into(), Typed::Edit(1), "很会报点".into())).unwrap();
+    r.woken();
+    let n = r.notes.get("2001").unwrap();
+    assert_eq!(n.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["又遇到了", "很会报点"]);
+    assert_eq!((n.tags.len(), r.notes.custom.as_slice()), (2, &["打野王".to_string()][..]));
+    r.click(Hit::NoteDel(0));
+    r.click(Hit::NoteTag(1));
+    assert_eq!(r.notes.get("2001").map(|n| (n.tags.clone(), n.lines.len())), Some((vec!["打野王".to_string()], 1)));
+    // 小本本's page: whom it opens is the one noted, the battle's player or not
+    r.click(Hit::Tab(Tab::Notebook));
+    assert!(r.noted().is_none());
+    r.click(Hit::Book(2001));
+    // by the name he had when last noted: the battle's, which the clicks there passed
+    let name = r.live.battle.as_ref().unwrap().enemies.players[0].name.clone();
+    assert_eq!(r.noted().map(|n| (n.0, n.1)), Some(("2001".into(), name)));
+    r.click(Hit::NoteDel(0));
+    r.click(Hit::NoteTag(QUICK_LEN));
+    assert!(r.notes.people.is_empty(), "the last tag and line gone: he is out of 小本本");
+}
+
+const QUICK_LEN: usize = radar_core::notes::QUICK.len();
+
+/// 导入好友分组: the groups the mod wrote go on as tags, and the page says how many.
+#[test]
+fn the_games_groups_are_put_on() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let g = |tag: &str, ids: &[&str]| radar_core::notes::Group { tag: tag.into(), people: ids.iter().map(|i| (i.to_string(), format!("p{i}"))).collect() };
+    // read from the game: listed, nothing put on until picked (user, 2026-12-17: "拉的时候没有让我选分组再导入")
+    r.found(vec![g("好友", &["1", "2"]), g("黑名单", &["3"]), g("DAlao", &["1"])]);
+    assert!(r.notes.people.is_empty() && r.found.len() == 3);
+    r.click(Hit::Take);
+    assert!(r.notes.people.is_empty(), "nothing picked");
+    r.click(Hit::Group(1));
+    r.click(Hit::Group(2));
+    r.click(Hit::Group(0));
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    assert_eq!(r.notes.people.len(), 2);
+    assert_eq!(r.contacts, "新贴了 2 人 · 黑名单 1 · DAlao 1");
+    assert!(r.found.is_empty() && r.view.pick == 0);
+    // the window asking before the mod goes in: 不装 closes it and says so
+    r.view.mod_ask = Some(crate::view::Ask::Notes);
+    r.click(Hit::ModNo);
+    assert!(r.view.mod_ask.is_none() && r.contacts == "没装 mod，没导入");
+}
+
 #[test]
 fn an_account_is_counted_once_and_only_with_the_switch_on() {
     let (tell, news) = channel();
@@ -358,6 +462,10 @@ fn an_account_is_counted_once_and_only_with_the_switch_on() {
     let mut b = crate::view::tests::fixture();
     b.allies.players.iter_mut().find(|p| p.is_self).unwrap().account_id = Some("2007854337".into());
     r.live = Model { battle: Some(b), ..Default::default() };
+    // not before the window about the author's server is answered
+    r.woken();
+    assert!(r.counting.is_empty());
+    r.view.prefs.share_asked = true;
     r.woken();
     assert_eq!(r.counting, ["2007854337"]);
     // no line took it: not kept, and not asked again before the next start
@@ -386,7 +494,7 @@ fn an_account_is_counted_once_and_only_with_the_switch_on() {
 
 #[test]
 fn a_window_kept_from_before_the_centre_line_roster_is_widened_once() {
-    let read = |text: &str| serde_json::from_str::<Saved>(text).unwrap().widened();
+    let read = |text: &str| serde_json::from_str::<Saved>(text).unwrap().upgraded();
     // a file from before 2026-12-16: brought up to the new width
     let old = read(r#"{"width": 840.0}"#);
     assert_eq!((old.width, old.wide), (SIZE.0, true));
@@ -395,6 +503,20 @@ fn a_window_kept_from_before_the_centre_line_roster_is_widened_once() {
     assert_eq!(after.width, 900.0);
     // wider already: untouched
     assert_eq!(read(r#"{"width": 1300.0}"#).width, 1300.0);
+}
+
+#[test]
+fn the_personal_correction_is_ticked_once_for_a_file_from_before() {
+    let read = |text: &str| serde_json::from_str::<Saved>(text).unwrap().upgraded();
+    // saved unticked before it was on by default: ticked
+    let old = read(r#"{"prefs": {"personal": false}}"#);
+    assert!(old.prefs.personal && old.personal_on);
+    // unticked again after that: it stays
+    let mut off = old;
+    off.prefs.personal = false;
+    assert!(!read(&serde_json::to_string(&off).unwrap()).prefs.personal);
+    // a first start: on
+    assert!(Saved::default().upgraded().prefs.personal);
 }
 
 #[test]
@@ -418,4 +540,14 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     assert_eq!(r.lists().account.map(|a| a.id), Some(676_290_577));
     r.press(Hit::Account);
     assert_eq!(r.account, Some(2_031_646_775));
+}
+
+#[test]
+fn the_first_start_ends_on_settings_once_the_window_is_answered() {
+    let mut r = radar(1060.0);
+    r.view.share_ask = true;
+    r.frame();
+    r.press(Hit::Shared);
+    assert!(r.view.prefs.share_asked && !r.view.share_ask);
+    assert_eq!(r.view.tab, Tab::Settings);
 }

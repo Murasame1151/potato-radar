@@ -2,6 +2,9 @@ use crate::wire::{from_bytes, to_bytes, Wire};
 use core::ffi::c_void;
 use std::vec::Vec;
 
+/// with one build and kept on disk (the personal correction) is worked out again under another.
+pub const LIB_ID: &str = env!("RADAR_MODEL_LIB_ID");
+
 /// A buffer the module allocated; given back with `rm_free`.
 #[repr(C)]
 struct Buf {

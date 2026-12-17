@@ -1,5 +1,5 @@
 //! A finished battle told again: what radar-core's `review` answers (`GET /history/<id>/review`), and every sentence
-//! the page makes of it. All the wording of 赛后分析, 精彩瞬间, 超常发挥 and 战犯 is in this file and nowhere else,
+//! the page makes of it. All the wording of 赛后分析, 军团战, 精彩瞬间, 超常发挥 and 战犯 is in this file and nowhere else,
 use crate::battle::{kind_zh, mmss, wan, Battle, Outcome};
 use serde::Deserialize;
 
@@ -73,9 +73,42 @@ pub struct Stood {
     pub band: u8,
 }
 
+/// What a clan battle marks a player for (radar-core's `clan::Mark`): "torpedoed", "focused", "ap" (the three mistakes),
+/// "one_ship", "sunk_in_one", "hurt", "early" or "fired". `cost` = what it cost his own side in win chance.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Mark {
+    pub kind: String,
+    pub at: Option<f64>,
+    pub secs: f64,
+    pub share: f64,
+    pub n: usize,
+    pub sunk: bool,
+    pub dealt: f64,
+    pub hit: f64,
+    pub own_ship: bool,
+    pub cost: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ClanRow {
+    pub account: i64,
+    pub own: bool,
+    pub marks: Vec<Mark>,
+}
+
+/// A clan battle told man by man.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Clan {
+    pub rows: Vec<ClanRow>,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Review {
+    pub clan: Option<Clan>,
     pub result: Option<Outcome>,
     /// The results are in: everyone has been judged by his final damage and experience.
     pub settled: bool,
@@ -105,6 +138,11 @@ fn tone(up: bool) -> Tone {
 
 pub const TITLE: &str = "赛后复盘";
 pub const MOMENTS: &str = "精彩瞬间";
+pub const CLAN: &str = "军团战";
+/// Beside the heading of 军团战: what the number at the right of each line is.
+pub const CLAN_OF: &str = "失误在前 · 右边是胜率涨跌";
+/// The lines of 军团战 at most: the mistakes first, the costliest first.
+const CLAN_LINES: usize = 12;
 pub const BEST: &str = "超常发挥";
 pub const BLAMED: &str = "战犯";
 pub const NONE: &str = "暂无";
@@ -256,6 +294,64 @@ impl Portrait {
             lines.push(Line { label: "地图", title: format!("{} 赢得最少", map(name)), detail: listed(&self.maps, map), figure: (share(*won, *n), Tone::Bad) });
         }
         lines
+    }
+}
+
+impl Mark {
+    /// One of the three things done against what the moment asked for (user, 2026-12-17: "做了相反的动作 比如说吃雷，
+    /// dd被集火掉大血, ca/bb短时间吃到大量ap伤害").
+    fn mistake(&self) -> bool {
+        matches!(self.kind.as_str(), "torpedoed" | "focused" | "ap")
+    }
+
+    /// The tag, what happened in a few words, and the number where the model was not asked what it cost; None for a
+    /// kind this build does not know.
+    pub fn says(&self) -> Option<(&'static str, String, String)> {
+        let pct = |x: f64| format!("{:.0}", x * 100.0);
+        let (secs, share, lost) = (self.secs, pct(self.share), pct(self.share) + "%");
+        // by how many ships, where any were seen shooting at him
+        let drop = match (self.n > 0, self.sunk) {
+            (true, true) => format!("{:.0}秒被{}条船打掉{}%血，沉了", secs, self.n, share),
+            (true, false) => format!("{:.0}秒被{}条船打掉{}%血", secs, self.n, share),
+            (false, true) => format!("{:.0}秒掉{}%血，沉了", secs, share),
+            (false, false) => format!("{:.0}秒掉{}%血", secs, share),
+        };
+        Some(match self.kind.as_str() {
+            "torpedoed" => ("吃雷", format!("吃了{}条雷，掉{}%血", self.n, share), lost),
+            "focused" => ("被集火", drop, lost),
+            "ap" if self.sunk => ("吃AP", format!("{:.0}秒吃穿甲弹掉{}%血，沉了", secs, share), lost),
+            "ap" => ("吃AP", format!("{:.0}秒吃穿甲弹掉{}%血", secs, share), lost),
+            "one_ship" if self.sunk => ("被打穿", format!("{:.0}秒被一条船打掉{}%血，沉了", secs, share), lost),
+            "one_ship" => ("被打穿", format!("{:.0}秒被一条船打掉{}%血", secs, share), lost),
+            "sunk_in_one" => ("一波沉", drop, lost),
+            "hurt" => ("大掉血", drop, lost),
+            "early" => ("早沉", format!("沉前打掉对面{:.2}条船的血", self.dealt), String::new()),
+            "fired" if self.own_ship => ("没输出", format!("主炮{}发命中{}%，分均伤害仅同船的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
+            "fired" => ("没输出", format!("主炮{}发命中{}%，分均伤害仅同舰种的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
+            _ => return None,
+        })
+    }
+    pub fn when(&self) -> String {
+        self.at.map_or(WHOLE.into(), mmss)
+    }
+}
+
+impl Clan {
+    /// (the player's row, his mark) as they are told: the three mistakes first, then the rest, each the costliest to
+    /// its own side first; `CLAN_LINES` at most.
+    pub fn told(&self) -> Vec<(&ClanRow, &Mark)> {
+        let mut all: Vec<(&ClanRow, &Mark)> = self.rows.iter().flat_map(|r| r.marks.iter().map(move |m| (r, m))).filter(|(_, m)| m.says().is_some()).collect();
+        all.sort_by(|a, b| (!a.1.mistake()).cmp(&!b.1.mistake()).then(a.1.cost.unwrap_or(0.0).total_cmp(&b.1.cost.unwrap_or(0.0))));
+        all.truncate(CLAN_LINES);
+        all
+    }
+}
+
+impl ClanRow {
+    /// What `m` moved the user's chance by, in points: a mistake of theirs is a gain of ours.
+    pub fn moved(&self, m: &Mark) -> Option<(String, Tone)> {
+        let d = m.cost.map(|c| if self.own { c } else { -c })?;
+        Some((points(d), if (d * 100.0).round() == 0.0 { Tone::Plain } else { tone(d > 0.0) }))
     }
 }
 

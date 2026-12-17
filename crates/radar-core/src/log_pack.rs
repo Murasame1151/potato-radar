@@ -35,6 +35,8 @@ const SCALES: &[(&str, i64)] = &[
     ("live.own.without", 1_000_000),
     ("live.own.target", 1),
     ("live.own.even", 1),
+    ("live.own.sure", 1),
+    ("live.own.credit", 1),
     ("live.named", 1000),
     ("live.players.ratio", 100),
     ("live.players.due", -1000),
@@ -44,6 +46,9 @@ const SCALES: &[(&str, i64)] = &[
     ("live.divisions.points", 10),
     ("live.divisions.record", 10),
     ("rest.p", 1000),
+    // the game's units to 0.1, as `Decoder::places` rounds them: kept exactly
+    ("live.places.x", 10),
+    ("live.places.z", 10),
 ];
 const SHIP: &str = "live.ship_weights";
 const HP: &str = "live.ship_weights.hp";
@@ -115,6 +120,57 @@ fn derived(ship: &Map<String, Value>) -> Option<f64> {
     let float = |key: &str| ship.get(key).filter(|v| v.is_f64()).and_then(Value::as_f64);
     let made = per_bar(steps(float("dp")?, scale(DP))?, steps(float("hp")?, scale(HP))?);
     ((float("per_bar")? - made).abs() <= PER_BAR_SLACK).then_some(made)
+}
+
+/// A frame as `pack` keeps it, in bytes that are the same before packing and after (`seal::digest`): the numbers of
+/// `SCALES` as their steps, any other whole number as itself, any other float to single precision; keys in order; no stake at
+/// the top, and no per_bar, which `unpack` works out again.
+pub(crate) fn canonical(v: &Value, rule: &mut String, out: &mut Vec<u8>) {
+    let bytes = |tag: u8, b: &[u8], out: &mut Vec<u8>| {
+        out.push(tag);
+        out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    match v {
+        Value::Null => out.push(0),
+        Value::Bool(b) => out.push(1 + *b as u8),
+        Value::Number(n) => {
+            let scale = scale(rule);
+            let stepped = match n.as_f64() {
+                Some(f) if n.is_f64() => steps(f, scale),
+                _ => n.as_i64().filter(|_| scale < 0).and_then(|i| steps(i as f64, scale)),
+            };
+            let whole = n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64));
+            match (stepped, whole, n.as_u64()) {
+                (Some(k), _, _) => bytes(3, &k.to_le_bytes(), out),
+                (None, Some(i), _) => bytes(4, &i.to_le_bytes(), out),
+                (None, None, Some(u)) => bytes(5, &u.to_le_bytes(), out),
+                // to single precision: the app reads a float back from text a last bit off now and then (its
+                // serde_json is without float_roundtrip), the author's side reads it exactly
+                _ => bytes(6, &(n.as_f64().unwrap_or_default() as f32).to_bits().to_le_bytes(), out),
+            }
+        }
+        Value::String(s) => bytes(7, s.as_bytes(), out),
+        Value::Array(list) => {
+            bytes(8, &(list.len() as u64).to_le_bytes(), out);
+            list.iter().for_each(|x| canonical(x, rule, out));
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().filter(|k| !(rule.is_empty() && *k == "stake" || rule == SHIP && *k == "per_bar")).collect();
+            keys.sort();
+            bytes(9, &(keys.len() as u64).to_le_bytes(), out);
+            for key in keys {
+                bytes(7, key.as_bytes(), out);
+                let len = rule.len();
+                if len > 0 {
+                    rule.push('.');
+                }
+                rule.push_str(key);
+                canonical(&map[key], rule, out);
+                rule.truncate(len);
+            }
+        }
+    }
 }
 
 fn varint(mut n: u64, out: &mut Vec<u8>) {

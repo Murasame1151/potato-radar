@@ -65,9 +65,15 @@ pub fn random(group: Option<&str>, per_team: Option<u64>) -> bool {
     group == Some("pvp") && per_team.is_none_or(|n| n == 12)
 }
 
-/// Kept in the history and the stats: random battles without game-spawned bots, and ranked ones (shown as not
+/// Kept in the history: random battles without game-spawned bots, ranked ones (shown as not fitted for), and clan
+/// battles, which stay out of the stats, the personal correction and the seen table (`counted_json`; user, 2026-12-17).
 pub fn recorded(group: Option<&str>, per_team: Option<u64>) -> bool {
-    random(group, per_team) || group == Some("ranked")
+    random(group, per_team) || matches!(group, Some("ranked" | "clan"))
+}
+
+/// An operation (行动): not in the history, but its log is kept for the upload alone (user, 2026-12-17, "普通剧情是行动不是指人机";
+pub fn operation(group: Option<&str>) -> bool {
+    group == Some("pve")
 }
 
 /// `random` of an arena block as JSON (a replay's header).
@@ -90,12 +96,21 @@ pub fn recorded_json(arena: &serde_json::Value) -> bool {
     recorded(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64()) && !(random_json(arena) && has_bots_json(arena))
 }
 
+/// Has a row in the stats (战绩): what is recorded, but for clan battles: they are played on borrowed accounts, and
+/// winners and losers get the same experience each.
+pub fn counted_json(arena: &serde_json::Value) -> bool {
+    recorded_json(arena) && arena["matchGroup"] != "clan"
+}
+
 impl Arena {
     pub fn random(&self) -> bool {
         random(self.match_group.as_deref(), self.players_per_team)
     }
     pub fn has_bots(&self) -> bool {
         self.vehicles.iter().any(Vehicle::is_bot)
+    }
+    pub fn clan(&self) -> bool {
+        self.match_group.as_deref() == Some("clan")
     }
     pub fn recorded(&self) -> bool {
         recorded(self.match_group.as_deref(), self.players_per_team) && !(self.random() && self.has_bots())
@@ -153,14 +168,17 @@ mod tests {
     }
 
     #[test]
-    fn only_random_and_ranked_battles_are_recorded() {
+    fn random_ranked_and_clan_battles_are_recorded() {
         let kept = |group: &str, per_team: Option<u64>| {
             let json = serde_json::json!({ "vehicles": [{ "id": 1, "name": "a", "relation": 0, "shipId": 1 }], "matchGroup": group, "playersPerTeam": per_team });
             let typed = parse_arena_bytes(json.to_string().as_bytes()).unwrap().recorded();
             assert_eq!(typed, recorded_json(&json), "{group} {per_team:?}");
             typed
         };
-        assert!(kept("pvp", Some(12)) && kept("pvp", None) && kept("ranked", Some(7)));
+        assert!(kept("pvp", Some(12)) && kept("pvp", None) && kept("ranked", Some(7)) && kept("clan", Some(7)));
+        // but a clan battle has no row in the stats
+        let of = |group: &str| serde_json::json!({ "vehicles": [], "matchGroup": group, "playersPerTeam": 7 });
+        assert!(counted_json(&of("ranked")) && !counted_json(&of("clan")));
         assert!(!kept("pvp", Some(1)) && !kept("pvp", Some(9)));
         assert!(["cooperative", "pve", "event", "brawl"].iter().all(|g| !kept(g, Some(12))));
         assert!(!random(Some("ranked"), Some(7)));

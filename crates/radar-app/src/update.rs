@@ -53,6 +53,7 @@ pub const STUCK: &str = "新版已换好，重开程序即可";
 
 /// What the zip's own signature covers first; then version, zip name, size and hash, a line each.
 const PACKED: &str = "potato-radar-update-zip-1";
+const EXPECTED: &str = "expected.json";
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Release {
@@ -372,6 +373,49 @@ pub fn count() -> bool {
     .unwrap_or(false)
 }
 
+const PLACED: &str = "potato-radar-relay-place-1";
+
+/// The address JSON of a signed address file, and when it was issued, if the release key signed it and it names
+/// https addresses only.
+fn placed(text: &str, key: &[u8]) -> Option<(String, u64)> {
+    #[derive(Deserialize)]
+    struct Signed {
+        place: String,
+        sig: String,
+    }
+    let s: Signed = serde_json::from_str(text).ok()?;
+    signed_by(key, &[PLACED, &s.place], &s.sig)?;
+    let p: serde_json::Value = serde_json::from_str(&s.place).ok()?;
+    let urls = p["urls"].as_array()?;
+    (!urls.is_empty() && urls.iter().all(|u| u.as_str().is_some_and(|u| u.starts_with("https://"))) && p["ca"].is_string()).then_some(())?;
+    Some((s.place, p["issued"].as_u64()?))
+}
+
+/// that hands over one the release key signed, written into `data` for the server's next start when it is newer
+/// than the one there. Without one the server keeps the address it was built with. Blocks: for a thread of its own.
+pub fn place(data: &Path) -> bool {
+    let (Ok(client), Some(key)) = (client(), unhex::<32>(KEY)) else { return false };
+    let lines = lines();
+    let found = block(async {
+        for line in &lines {
+            let url = format!("{line}/releases/download/relay/relay.json");
+            let Ok(Ok(resp)) = timeout(wait(PACE.answer), client.get(&url).send()).await else { continue };
+            let Ok(Ok(text)) = timeout(wait(PACE.answer), resp.text()).await else { continue };
+            if let Some(got) = placed(&text, &key) {
+                return Some(got);
+            }
+        }
+        None
+    })
+    .flatten();
+    let file = data.join(radar_core::relay::PLACE_FILE);
+    let had = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["issued"].as_u64()).unwrap_or(0);
+    match found {
+        Some((text, issued)) if issued > had => radar_core::cache::replace(&file, text).is_ok(),
+        _ => false,
+    }
+}
+
 /// Fetches `r` beside the running exe, checks it, unpacks it and puts the exe in the running one's place; what is
 /// left is to start it (`restart`). On an error the running exe is as it was and nothing is left beside it. Blocks:
 /// for a thread of its own.
@@ -399,6 +443,11 @@ fn unpack(zip: &Path, to: &Path, r: &Release) -> Result<(), &'static str> {
     let exe = (zip.size(&r.exe) == Some(r.size)).then(|| zip.read(&r.exe).ok()).flatten().ok_or(BROKEN)?;
     if hex(digest::digest(&digest::SHA256, &exe).as_ref()) != r.sha256 {
         return Err(BROKEN);
+    }
+    // the expected values the zip carries (under its signed hash), for the new program to take in at its start
+    // (serve.rs); without them it downloads its own
+    if let Ok(table) = zip.read(EXPECTED) {
+        let _ = std::fs::write(to.with_file_name(EXPECTED), table);
     }
     std::fs::write(to, exe).map_err(|_| SHUT)
 }
@@ -472,6 +521,21 @@ mod tests {
         v["zip"] = serde_json::json!({"name": name, "size": zip.len(), "sha256": sha, "sig": sig});
         v.to_string()
     }
+    #[test]
+    fn the_address_file_counts_only_as_signed() {
+        let key = pair(7);
+        let signed = |place: &str, by: &Ed25519KeyPair| serde_json::json!({"place": place, "sig": hex(by.sign(format!("{PLACED}\n{place}").as_bytes()).as_ref())}).to_string();
+        let place = r#"{"urls":["https://10.0.0.1"],"ca":"-----BEGIN CERTIFICATE-----","issued":5}"#;
+        let public = key.public_key().as_ref();
+        assert_eq!(placed(&signed(place, &key), public), Some((place.to_string(), 5)));
+        assert_eq!(placed(&signed(place, &pair(8)), public), None);
+        let mut v: serde_json::Value = serde_json::from_str(&signed(place, &key)).unwrap();
+        v["place"] = place.replace("10.0.0.1", "10.0.0.2").into();
+        assert_eq!(placed(&v.to_string(), public), None);
+        let plain_http = place.replace("https", "http");
+        assert_eq!(placed(&signed(&plain_http, &key), public), None);
+    }
+
     fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut w = radar_core::zip::Writer::new(Vec::new(), [2026, 12, 14, 0, 0, 0]);
         for (name, data) in files {
@@ -773,6 +837,11 @@ mod tests {
         std::fs::write(&at, &zip).unwrap();
         assert_eq!(unpack(&at, &new, &r), Ok(()));
         assert_eq!(std::fs::read(&new).unwrap(), exe);
+        // a zip without the expected values leaves none beside; one with them leaves them for the new program
+        assert!(!dir.join(EXPECTED).exists());
+        std::fs::write(&at, zipped(&[("radar-app.exe", &exe), (EXPECTED, b"{\"time\":1}")])).unwrap();
+        assert_eq!(unpack(&at, &new, &r), Ok(()));
+        assert_eq!(std::fs::read(dir.join(EXPECTED)).unwrap(), b"{\"time\":1}");
         // a zip of another build, without the exe, or not a zip at all: refused
         let mut bent = exe.clone();
         bent[10] ^= 1;

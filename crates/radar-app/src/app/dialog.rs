@@ -59,7 +59,7 @@ fn show(open: bool, owner: isize, what: Kind) -> Option<PathBuf> {
                 if matches!(what, Kind::Folder(_)) {
                     dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
                 } else {
-                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.wowsreplay") }]).ok()?;
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.wowsreplay;*.korablireplay") }]).ok()?;
                 }
                 // a folder that cannot be opened leaves the dialog where it would have been
                 if let Some(item) = folder.as_ref().and_then(|f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_os_str()), None).ok()) {

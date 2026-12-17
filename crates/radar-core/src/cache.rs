@@ -122,7 +122,8 @@ impl PlayerCache {
     /// A cached player was fetched again and `RawPlayer::refresh` took the answer: the entry gets it too, and with new
     /// `stats` a new age. A failed lookup never comes here, so it leaves the entry as it was.
     pub fn refreshed(&mut self, region: Region, p: &RawPlayer, opts: Options, stats: bool) {
-        let Some(e) = self.entries.get_mut(&key(region, &p.name)) else { return };
+        let new = stats && matches!(p.status, Status::Ready | Status::Hidden);
+        let e = if new { self.entries.entry(key(region, &p.name)).or_insert_with(|| Entry { at: now(), karma: false, yuyuko: false, full: false, player: p.clone() }) } else if let Some(e) = self.entries.get_mut(&key(region, &p.name)) { e } else { return };
         if stats {
             e.at = now();
             e.karma |= karma_known(p, opts);
@@ -130,6 +131,14 @@ impl PlayerCache {
         e.full |= full_known(p, opts);
         e.player = p.clone();
         self.dirty = true;
+    }
+
+    /// The entry counts as fetched `secs` ago: a record from the shared cache lives no longer here than there.
+    pub fn backdate(&mut self, region: Region, name: &str, secs: u64) {
+        if let Some(e) = self.entries.get_mut(&key(region, name)) {
+            e.at = e.at.min(now().saturating_sub(secs));
+            self.dirty = true;
+        }
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -171,7 +180,12 @@ impl ClanCache {
     }
 
     pub fn insert(&mut self, region: Region, info: ClanInfo) {
-        self.entries.insert(clan_key(region, info.clan_id), ClanEntry { at: now(), info });
+        self.insert_aged(region, info, 0);
+    }
+
+    /// As fetched `secs` ago (the shared cache's age).
+    pub fn insert_aged(&mut self, region: Region, info: ClanInfo, secs: u64) {
+        self.entries.insert(clan_key(region, info.clan_id), ClanEntry { at: now().saturating_sub(secs), info });
     }
 
     pub fn save(&mut self) -> Result<()> {

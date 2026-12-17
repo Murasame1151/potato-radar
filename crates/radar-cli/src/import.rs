@@ -117,7 +117,9 @@ fn marker(data: &Path) -> PathBuf {
 }
 
 /// Runs for as long as `serve` does: an import the marker says was cut short at once, then one per click (`kicked`).
-pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Served>>, status: Arc<Status>, mut kicked: UnboundedReceiver<()>, read: Arc<Read>, fill: Arc<Fill>) {
+/// After each import `learner` looks again: the battles it filled now have logs the personal correction learns from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Served>>, status: Arc<Status>, mut kicked: UnboundedReceiver<()>, read: Arc<Read>, fill: Arc<Fill>, learner: Option<crate::learn::Learner>) {
     let marker = marker(&cfg.data);
     let mut resume = marker.exists();
     loop {
@@ -142,6 +144,9 @@ pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Ser
             Ok(0) => drop(std::fs::remove_file(&marker)),
             Ok(left) => eprintln!("导入录像：{left} 局的战绩没查到，下次启动或再点一次接着补"),
             Err(e) => eprintln!("导入录像中断: {e:#}"),
+        }
+        if let Some(l) = &learner {
+            l.kick();
         }
         status.phase.store(0, Ordering::Relaxed);
         while kicked.try_recv().is_ok() {} // clicks during the run asked for what it was doing
@@ -260,36 +265,44 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
 /// the last 7 days comes from there. Ok(None) when a lookup failed for a reason that may pass: the battle is left for
 /// later. An error when the battle cannot be filled at all (no definitions for its client version): nobody is asked.
 async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, read: &Arc<Read>, only_random: bool) -> Result<Option<Job>> {
+    // one battle at a time, whoever asks (an import, the lookups for the personal correction, 录像回放): each reads
+    // the player cache, adds to it and writes it back, and together they stay at the slow clients' pace
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let began = Instant::now();
     let (read, path) = (read.clone(), file.to_path_buf());
     let (arena, stream) = tokio::task::spawn_blocking(move || read(&path)).await??;
+    if ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))).plays_test_ship(&arena) {
+        anyhow::bail!("本人开的是测试船，不读");
+    }
     let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
     if only_random && !arena.recorded() {
         anyhow::bail!("不是纯真人随机战或排位");
     }
     let defs = live::Defs::load(&cfg.models.join("defs"), arena.client_version_from_xml.as_deref().context("录像里没有客户端版本")?)?;
+    let opts = cfg.opts.of(&arena);
     let region = replay_region(file, cfg.region, id);
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     // read again for every battle: a battle played meanwhile has written to it
     let file_of = cfg.data.join("players.json");
     let mut cache = tokio::task::spawn_blocking(move || cache::PlayerCache::load(Some(file_of))).await?;
-    let mut plan = cache.plan(region, &names, cfg.opts, cache::KEEP_SECS);
+    let mut plan = cache.plan(region, &names, opts, cache::KEEP_SECS);
     // everyone by the id in the replay's roster: no name search (none at all on the China server)
     plan.know(&live::replay::accounts(defs, &stream));
     let asked = plan.need_stats.iter().filter(|n| **n).count();
     let mut players = plan.players.clone();
     let before = clients.vortex.started();
-    fetch::fetch_progressive(clients, region, &plan, cfg.opts, |i, update| players[i].apply(update)).await;
+    fetch::fetch_progressive(clients, region, &plan, opts, |i, update| players[i].apply(update)).await;
     let mut full = None;
-    if cfg.opts.mode == Mode::Full {
-        if let Some(got) = full_inputs(clients, region, &players, cfg.opts, cfg.data.join("clans.json"), &FULL_TRIES).await {
+    if opts.mode == Mode::Full {
+        if let Some(got) = full_inputs(clients, region, &players, opts, cfg.data.join("clans.json"), &FULL_TRIES, None).await {
             for (i, update) in got.filled {
                 players[i].apply(update);
             }
             full = Some((got.inputs, got.missing));
         }
     }
-    cache.store(region, &plan, &players, cfg.opts, true);
+    cache.store(region, &plan, &players, opts, true);
     if let Err(e) = cache.save() {
         eprintln!("玩家缓存保存失败: {e:#}");
     }
@@ -303,6 +316,99 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
         return Ok(None);
     }
     Ok(Some(Job { id: id.into(), file: file.into(), region, players, full }))
+}
+
+/// The battle `id` made again from its replay, as a pack, for the server's check (`upload::send_again`; user, 2026-12-17:
+/// "改成再让客户端生成一次pack来复验"): run through as an import would, in `again-tmp` beside the data, which is emptied
+/// after. None when the replay is gone or will not run.
+pub(crate) async fn again(cfg: &Arc<Cfg>, id: &str) -> Option<Vec<u8>> {
+    let made = async {
+        let file = radar_core::upload::find_replay(&cfg.replays, id).context("录像已经不在了")?;
+        let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let job = prepare(cfg, &fetch::Clients::slow()?, id, &file, &read, false).await?.context("有人的战绩没查到")?;
+        let (cfg, stage) = (cfg.clone(), cfg.data.join("again-tmp"));
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let (staged, _) = run_through(&cfg, &stage, job)?;
+            let packed = radar_core::log_pack::pack(&std::fs::read(&staged)?);
+            let _ = std::fs::remove_dir_all(&stage);
+            packed
+        })
+        .await?
+    };
+    made.await.map_err(|e: anyhow::Error| eprintln!("{id}: 复验没能重新生成: {e:#}")).ok()
+}
+
+/// For the personal correction (the user, 2026-12-17: "没有数据就主动去拉，有缓存就用缓存"): the random battles of the
+/// last `DAYS` days that have a replay in `cfg.replays` and no seats (played without this program, or logged before
+/// 2026-12-17) get their players looked up as an import's are, who is in the player cache from there and the rest
+/// slowly, and the seats kept (`seat::keep`); `learner` then takes them. No log is written: the history stays as it
+/// is. Once per start of `serve`; a battle somebody could not be looked up for is left for the next start.
+pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Served>>, status: Arc<Status>, learner: crate::learn::Learner) {
+    let logs = cfg.data.join("live-log");
+    {
+        let (recent, replays, logs) = (recent.clone(), cfg.replays.clone(), logs.clone());
+        if tokio::task::spawn_blocking(move || recent.sync_now(&replays, &logs)).await.is_err() {
+            return;
+        }
+    }
+    let since = history::parse_battle_time(&local_now().replace(['-', ':'], "").replace('T', "_")).unwrap_or_default() - DAYS * 86_400;
+    let mut files = Vec::new();
+    for dir in &cfg.replays {
+        store::replays(dir, &mut files);
+    }
+    let files: HashMap<String, PathBuf> = files.into_iter().filter_map(|f| Some((store::replay_id(f.file_name()?.to_str()?)?.to_string(), f))).collect();
+    let mut todo: Vec<(String, PathBuf)> = recent
+        .rows()
+        .iter()
+        .filter(|r| r.mode == "pvp" && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && seat::logged(&cfg.data, &r.id).is_none())
+        .filter_map(|r| Some((r.id.clone(), files.get(&r.id)?.clone())))
+        .collect();
+    // oldest first, as they are learned
+    todo.sort();
+    todo.dedup();
+    if todo.is_empty() {
+        return;
+    }
+    eprintln!("个人修正：最近 {DAYS} 天有 {} 局随机战没有开局战绩，后台慢速去查（缓存里有的人不重查）", todo.len());
+    let Ok(clients) = fetch::Clients::slow() else { return };
+    let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+    let catalog = ships::Catalog::load(Some(cfg.data.join("ships-extra.json")));
+    let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
+    let (started, mut done, mut left, mut failed) = (Instant::now(), 0, 0, 0);
+    for (id, file) in todo {
+        // a battle being played and an import go first
+        while state.lock().unwrap().fetching || status.phase.load(Ordering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if seat::logged(&cfg.data, &id).is_some() {
+            continue; // an import gave it a log meanwhile
+        }
+        let seats = async {
+            let Some(job) = prepare(&cfg, &clients, &id, &file, &read, true).await? else { return Ok(false) };
+            let (arena, _) = replay::read(&job.file)?;
+            let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
+            let view = battle::build(&arena, job.region, job.players, &catalog, &expected);
+            let session = seat::Session::from_history(&logs, &cfg.data.join("history-results.json"), &expected, &view.date_time);
+            seat::keep(&cfg.data, &id, &seat::plan_view(&view, &session))?;
+            anyhow::Ok(true)
+        };
+        match seats.await {
+            Ok(true) => {
+                done += 1;
+                // a long round teaches as it goes
+                if done % 20 == 0 {
+                    learner.kick();
+                }
+            }
+            Ok(false) => left += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("{id}: 个人修正查不了这一局的开局战绩，{e:#}");
+            }
+        }
+    }
+    eprintln!("个人修正：查到 {done} 局的开局战绩，{left} 局有人没查到（下次启动再查），{failed} 局查不了，{:.0}s", started.elapsed().as_secs_f64());
+    learner.kick();
 }
 
 /// One battle's log (`run_through`), written in `stage` and moved into live-log whole, so nothing ever reads half of it.
@@ -320,7 +426,7 @@ pub(crate) fn fill(cfg: &Cfg, stage: &Path, job: Job) -> Result<Log> {
 pub(crate) fn view(cfg: Option<&Arc<Cfg>>, file: &Path) -> String {
     let answer = || -> Result<Value> {
         let cfg = cfg.context("后台还没准备好，稍等再试")?;
-        let name = file.file_name().and_then(|n| n.to_str()).filter(|_| file.extension().is_some_and(|e| e == "wowsreplay")).context("不是对局录像")?;
+        let name = file.file_name().and_then(|n| n.to_str()).filter(|_| replay::is_replay(file)).context("不是对局录像")?;
         let (arena, stream) = replay::read(file)?;
         // a renamed replay: the id is the battle's own time, and the settler finds it by that prefix, so it gets a copy named so
         let (id, file) = match store::replay_id(name) {
@@ -369,6 +475,7 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job) -> Result<(PathBuf, i64)> {
     view.win = forecast(cfg.plans.map(|p| p.mode), &view, crate::map_id(&arena), &session, personal);
     let mut battle = serde_json::to_value(&view)?;
     battle["imported"] = json!(true);
+    let seats = serde_json::to_string(&seat::plan_view(&view, &session))?;
     let plan = cfg.plans.clone().map(|p| (p, session, personal.map(Path::to_path_buf)));
     let mut feed = LiveFeed::open(&arena, &view, &cfg.models, None, &expected_file, plan)?;
     if let Some((inputs, missing)) = job.full {
@@ -379,9 +486,9 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job) -> Result<(PathBuf, i64)> {
     let _ = std::fs::remove_dir_all(stage);
     std::fs::create_dir_all(stage)?;
     let staged = stage.join(format!("{}.jsonl", job.id));
-    drop(write_log(&staged, &battle.to_string(), &lines)?);
+    drop(write_log(&staged, &battle.to_string(), &seats, &lines)?);
     let replays = job.file.parent().context("录像没有文件夹")?.to_path_buf();
-    if Settler::new(stage.into(), replays, cfg.blame.clone()).with_due(expected_file).poll().is_none() {
+    if Settler::new(stage.into(), replays, cfg.blame.clone()).with_due(expected_file).with_defs(cfg.models.join("defs")).poll().is_none() {
         eprintln!("{}: 导入的这一局没有结算帧", job.id);
     }
     Ok((staged, account))
@@ -393,17 +500,15 @@ fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> Vec<String> {
     let mut out = Vec::new();
     for piece in pieces(stream) {
         match feed.push(piece) {
-            Ok(Poll::Line(mut line)) => {
-                crate::one_battle::sanitize_live(&mut line);
-                out.push(line.to_string());
-            }
+            Ok(Poll::Line(line)) => out.push(line.to_string()),
             Ok(_) => {}
             Err(e) => {
                 eprintln!("{id}: 实况中断: {e:#}");
-                break;
+                return out;
             }
         }
     }
+    out.extend(feed.close());
     out
 }
 
@@ -532,7 +637,7 @@ mod tests {
         let start = |free: usize| {
             let (seen, status) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Status::default()));
             let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
-            let task = tokio::spawn(run(cfg.clone(), recent.clone(), state.clone(), status.clone(), kicked, read(ids[1].clone()), filler(free, seen.clone())));
+            let task = tokio::spawn(run(cfg.clone(), recent.clone(), state.clone(), status.clone(), kicked, read(ids[1].clone()), filler(free, seen.clone()), None));
             (kick, task, seen, status)
         };
         let margins = || recent.rows().iter().filter(|r| r.log.margin == Some(0.6)).map(|r| r.id.clone()).collect::<Vec<_>>();
@@ -586,7 +691,7 @@ mod tests {
                 Vec::new(),
             ))
         });
-        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone()), None));
         kick.send(()).unwrap();
         until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
         task.abort();
@@ -621,7 +726,7 @@ mod tests {
             let (group, per_team) = if file.to_string_lossy().contains(&ranked_id) { ("ranked", 7) } else { ("pvp", 12) };
             Ok((json!({ "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }], "matchGroup": group, "playersPerTeam": per_team, "mapName": "spaces/46_Estuary", "clientVersionFromXml": "15,11,0,1" }), Vec::new()))
         });
-        let task = tokio::spawn(run(cfg.clone(), recent, state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        let task = tokio::spawn(run(cfg.clone(), recent, state, status.clone(), kicked, read, filler(usize::MAX, seen.clone()), None));
         kick.send(()).unwrap();
         until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
         until(|| status.last_json() == json!({ "filled": 3, "skipped": 0, "left": 0 })).await;
@@ -656,7 +761,7 @@ mod tests {
                 Vec::new(),
             ))
         });
-        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone())));
+        let task = tokio::spawn(run(cfg.clone(), recent.clone(), state, status.clone(), kicked, read, filler(usize::MAX, seen.clone()), None));
         kick.send(()).unwrap();
         until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
         task.abort();
@@ -745,7 +850,14 @@ mod tests {
         let got = lines(&mut feed, &stream, "test");
         eprintln!("{}: {} 行，{} 字节", file.display(), got.len(), got.iter().map(String::len).sum::<usize>());
         assert!(got.len() > 300, "only {} lines", got.len());
-        assert!(got == want, "the import's lines differ from the live path's");
+        // the seal's stakes differ by design (an import is marked as one) and the import closes its chain with one more
+        let unstaked = |lines: &[String]| -> Vec<serde_json::Value> {
+            lines.iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter_map(|mut v| {
+                v.as_object_mut().unwrap().remove("stake");
+                (!v.as_object().unwrap().is_empty()).then_some(v)
+            }).collect()
+        };
+        assert!(unstaked(&got) == unstaked(&want), "the import's lines differ from the live path's");
     }
 
     /// The logs `run_through` writes for the replays listed in RADAR_COMPARE_REPLAYS (one path a line), each into
@@ -770,5 +882,81 @@ mod tests {
                 Err(e) => eprintln!("{id}: skipped, {e:#}"),
             }
         }
+    }
+
+    /// for the replays in RADAR_PLACES_REPLAYS (files or folders, a path list), the share of ships with a place and in
+    /// sight while the battle runs, ours and theirs, and what the places add to the packed log. Nobody is looked up;
+    /// nothing is written.
+    #[test]
+    #[ignore = "reads replays, the models and the player cache of this machine"]
+    fn places_in_clan_and_ranked_lines() {
+        let Some(list) = std::env::var_os("RADAR_PLACES_REPLAYS") else { return };
+        let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("potato-radar");
+        let (models, expected_file) = (crate::models_dir(&local), local.join("expected.json"));
+        let cache = cache::PlayerCache::load(Some(local.join("players.json")));
+        let mut files = Vec::new();
+        for p in std::env::split_paths(&list) {
+            if p.is_dir() {
+                store::replays(&p, &mut files);
+            } else {
+                files.push(p);
+            }
+        }
+        let (mut shares, mut sizes) = ([[0usize; 3]; 2], [0usize; 2]);
+        for file in files {
+            let Ok((arena, stream)) = replay::read(&file) else { continue };
+            let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
+            let mode = arena.match_group.clone().unwrap_or_default();
+            let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+            let players = cache.plan(game::Region::Asia, &names, fetch::Options::default(), u64::MAX).players;
+            let view = battle::build(&arena, game::Region::Asia, players, &ships::Catalog::load(None), &expected::cached(&expected_file).unwrap_or_default());
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            let Ok(mut feed) = LiveFeed::open(&arena, &view, &models, None, &expected_file, None) else {
+                eprintln!("{name}: no definitions for this client");
+                continue;
+            };
+            let lines = lines(&mut feed, &stream, &name);
+            let frames: Vec<Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let with = frames.iter().filter(|f| f["live"].get("places").is_some()).count();
+            if mode != "clan" && mode != "ranked" {
+                assert_eq!(with, 0, "{name}: places in a {mode} battle");
+                eprintln!("{name}: {mode}, {} lines, none with places", lines.len());
+                continue;
+            }
+            assert!(with * 2 > frames.len(), "{name}: places in {with} of {} lines", frames.len());
+            // [ships, placed, in sight] while running, [ours, theirs]
+            let mut share = [[0usize; 3]; 2];
+            for f in frames.iter().filter(|f| f["live"]["stage"] == 0) {
+                let ally: HashMap<i64, bool> = f["live"]["ship_weights"].as_array().unwrap().iter().filter_map(|w| Some((w["account"].as_i64()?, w["ally"].as_bool()?))).collect();
+                for (account, ours) in &ally {
+                    let place = f["live"]["places"].as_array().and_then(|ps| ps.iter().find(|p| p["account"].as_i64() == Some(*account)));
+                    let s = &mut share[usize::from(!ours)];
+                    s[0] += 1;
+                    s[1] += usize::from(place.is_some());
+                    s[2] += usize::from(place.is_some_and(|p| p["seen"] == true));
+                }
+            }
+            let head = serde_json::to_string(&view).unwrap();
+            let packed = |lines: &[String]| radar_core::log_pack::pack(format!("{head}\n{}\n", lines.join("\n")).as_bytes()).unwrap().len();
+            let without: Vec<String> = frames
+                .iter()
+                .map(|f| {
+                    let mut f = f.clone();
+                    f["live"].as_object_mut().map(|l| l.remove("places"));
+                    f.to_string()
+                })
+                .collect();
+            let (a, b) = (packed(&without), packed(&lines));
+            let pct = |s: [usize; 3], i: usize| s[i] as f64 * 100.0 / s[0].max(1) as f64;
+            eprintln!("{name}: {mode}, {} lines; ours placed {:.0}% seen {:.0}%, theirs placed {:.0}% seen {:.0}%; pack {a} -> {b} bytes", lines.len(), pct(share[0], 1), pct(share[0], 2), pct(share[1], 1), pct(share[1], 2));
+            for (t, s) in shares.iter_mut().zip(share) {
+                for (x, y) in t.iter_mut().zip(s) {
+                    *x += y;
+                }
+            }
+            sizes = [sizes[0] + a, sizes[1] + b];
+        }
+        let pct = |s: [usize; 3], i: usize| s[i] as f64 * 100.0 / s[0].max(1) as f64;
+        eprintln!("all: ours placed {:.1}% seen {:.1}%, theirs placed {:.1}% seen {:.1}%; packs {} -> {} bytes", pct(shares[0], 1), pct(shares[0], 2), pct(shares[1], 1), pct(shares[1], 2), sizes[0], sizes[1]);
     }
 }

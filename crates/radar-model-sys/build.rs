@@ -12,6 +12,9 @@ fn main() {
         panic!("{} is missing: only x86_64-pc-windows-msvc has the win module", lib.display());
     }
     println!("cargo:rerun-if-changed={}", lib.display());
+    // which build of the module this is (`LIB_ID`): FNV-1a over its bytes, new with every rebuild of it
+    let id = std::fs::read(&lib).unwrap().iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    println!("cargo:rustc-env=RADAR_MODEL_LIB_ID={id:016x}");
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=radar_model");
 }

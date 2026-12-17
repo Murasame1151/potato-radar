@@ -16,7 +16,9 @@ pub enum Value {
     Dict(usize, Vec<Value>),
     /// ARRAY / TUPLE: the element type index and the elements.
     List(usize, Vec<Value>),
-    /// Vectors and mailboxes: decoded only to get past them.
+    /// VECTOR3: x, y (height), z.
+    Vec3(f64, f64, f64),
+    /// The other vectors and mailboxes: decoded only to get past them.
     Other,
 }
 
@@ -109,7 +111,11 @@ pub fn decode(types: &[Type], ty: usize, c: &mut Cur, header: usize) -> Result<V
         Type::Float32 => Value::Float(f32::from_le_bytes(c.take(4)?.try_into().unwrap()) as f64),
         Type::Float64 => Value::Float(f64::from_le_bytes(c.take(8)?.try_into().unwrap())),
         Type::Vector2 => c.take(8).map(|_| Value::Other)?,
-        Type::Vector3 => c.take(12).map(|_| Value::Other)?,
+        Type::Vector3 => {
+            let b = c.take(12)?;
+            let at = |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as f64;
+            Value::Vec3(at(0), at(4), at(8))
+        }
         Type::Vector4 => c.take(16).map(|_| Value::Other)?,
         Type::Mailbox => c.take(6).map(|_| Value::Other)?,
         Type::Blob => {

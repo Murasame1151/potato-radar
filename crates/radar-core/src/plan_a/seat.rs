@@ -110,17 +110,56 @@ fn seat_player(p: &PlayerView, ally: bool, shiptool: &Table, specs: &ShipSpecs) 
         frags_ratio: i.frags_ratio,
         clan: i.clan.clone(),
         deep: i.deep.clone(),
-        shiptool: shiptool.ships.get(&p.ship.id).copied(),
-        spec: specs.get(&p.ship.id).cloned(),
+        // a test ship is read as its stand-in (`battle::stand_ins`)
+        shiptool: shiptool.ships.get(p.ship.stand_in.as_ref().unwrap_or(&p.ship.id)).copied(),
+        spec: specs.get(p.ship.stand_in.as_ref().unwrap_or(&p.ship.id)).cloned(),
     }
 }
 
-pub fn plan_view(view: &BattleView, session: &Session) -> PlanView {
+/// The bundled ShipTool table.
+fn shiptool() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    let shiptool = TABLE.get_or_init(|| crate::shiptool::load(None));
+    TABLE.get_or_init(|| crate::shiptool::load(None))
+}
+
+/// Where the seats of battle `id` are kept when its log has none: looked up afterwards (`keep`).
+fn kept(data: &Path, id: &str) -> std::path::PathBuf {
+    data.join("seats").join(format!("{id}.json.gz"))
+}
+
+/// Keeps the seats of a battle whose log has none (played without this program, or logged before 2026-12-17), as
+/// they were looked up afterwards for the personal correction. Written beside and swapped in.
+pub fn keep(data: &Path, id: &str, view: &PlanView) -> anyhow::Result<()> {
+    let file = kept(data, id);
+    std::fs::create_dir_all(file.parent().unwrap_or(data))?;
+    let tmp = file.with_extension("tmp");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&tmp)?, flate2::Compression::default());
+    serde_json::to_writer(&mut gz, view)?;
+    gz.finish()?;
+    std::fs::rename(&tmp, &file)?;
+    Ok(())
+}
+
+/// The seats of battle `id` in the data folder `data`, with the ship tables put back: what the models were given of
+/// its players while it was played (`history::seats`, from the battle's log), else what was looked up of them
+/// afterwards (`keep`). None when neither is there: the battle teaches the personal correction nothing until then.
+pub fn logged(data: &Path, id: &str) -> Option<PlanView> {
+    let looked_up = || serde_json::from_reader(flate2::read::GzDecoder::new(std::fs::File::open(kept(data, id)).ok()?)).ok();
+    let mut view = crate::history::seats(&data.join("live-log"), id).or_else(looked_up)?;
+    let specs = ShipSpecs::bundled();
+    for p in &mut view.players {
+        (p.shiptool, p.spec) = (shiptool().ships.get(&p.ship_id).copied(), specs.get(&p.ship_id).cloned());
+    }
+    Some(view)
+}
+
+pub fn plan_view(view: &BattleView, session: &Session) -> PlanView {
+    let shiptool = shiptool();
     let specs = ShipSpecs::bundled();
     let players: Vec<SeatPlayer> = [(&view.allies.players, true), (&view.enemies.players, false)].into_iter().flat_map(|(ps, ally)| ps.iter().map(move |p| seat_player(p, ally, shiptool, specs))).collect();
-    PlanView { session: session.0.iter().map(|(a, s)| (*a, *s)).collect(), players }
+    let mut session: Vec<_> = session.0.iter().map(|(a, s)| (*a, *s)).collect();
+    session.sort_by_key(|(account, _)| *account); // the log keeps this: the same battle, the same line
+    PlanView { session, players }
 }
 
 #[cfg(test)]

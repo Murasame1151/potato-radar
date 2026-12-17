@@ -2,7 +2,8 @@
 //! Without a file, uses the newest tempArenaInfo.json of the detected game.
 //! Players looked up in the last 6 hours come from the cache; `--force` ignores it.
 //!
-//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal]
+//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal] [--relay] [--beat VERSION] [--upload pvp,ranked,clan,pve]
+//! `--beat VERSION`: tell the cache this install, of the app's VERSION, is running, at start and hourly; with `--relay` also the region
 //! Stays running for the UI: whenever the game starts a battle it builds the battle view (with the
 //!   GET /battle -> the current (or last) battle view, 204 before the first battle
 //!   GET /live   -> the latest live line (same shape as `watch`), 204 until the battle has started
@@ -62,6 +63,9 @@ pub async fn run() -> Result<()> {
     let mode = args.next_if(|a| matches!(a.as_str(), "watch" | "simulate" | "serve" | "unpack" | "prune-bots")).unwrap_or_default();
     let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, 5174u16);
     let mut personal = false;
+    let mut use_relay = false;
+    let mut beat: Option<String> = None;
+    let mut uploads: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut opts = fetch::Options::default();
     while let Some(a) = args.next() {
@@ -72,6 +76,10 @@ pub async fn run() -> Result<()> {
             "--yuyuko" => opts.yuyuko = true,
             "--model" => opts.mode = args.next().as_deref().and_then(plan_a::Mode::parse).context("--model 只能是 noapi 或 full")?,
             "--personal" => personal = true,
+            "--relay" => use_relay = true,
+            "--beat" => beat = Some(args.next().context("--beat 要带程序的版本号")?),
+            // the modes whose battles go up (`upload::MODES`), comma-separated; none without it
+            "--upload" => uploads = args.next().map(|m| m.split(',').filter(|m| radar_core::upload::MODES.contains(m)).map(str::to_owned).collect()).unwrap_or_default(),
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--pretty" => pretty = true,
@@ -98,7 +106,7 @@ pub async fn run() -> Result<()> {
     }
     if mode == "serve" {
         let game_dir = game_dir.context("找不到游戏目录，请用 --game 指定")?;
-        return serve::serve(&game_dir, region, &data, opts, port, personal).await;
+        return serve::serve(&game_dir, region, &data, opts, port, personal, use_relay, beat, uploads).await;
     }
     let file = match files.into_iter().next() {
         Some(f) => f,

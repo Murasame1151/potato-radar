@@ -34,6 +34,9 @@ pub struct Frame {
     pub ship_weights: Vec<ShipWeight>,
     #[serde(default)]
     pub zone_weights: Vec<ZoneWeight>,
+    /// Arms Race pick-ups so far by team 0 and team 1; None in other battles and in logs from before 2026-12-17.
+    #[serde(default)]
+    pub picks: Option<[i64; 2]>,
 }
 
 /// (account, ally, ship type): bots have no account.
@@ -48,6 +51,8 @@ pub enum Kind {
     /// The switch from the pre-battle number to the live one, two minutes in.
     Start,
     M5,
+    /// 「军备竞赛拾取差」); `ally` = ours (user, 2026-12-17: "军备竞赛抢占buff也会显示原因未知").
+    Pick,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -93,6 +98,8 @@ struct Step {
     /// Ship -> what the health it lost was worth.
     hp: Vec<(Ship, f64)>,
     score: [i64; 2],
+    /// Our pick-ups less theirs in the step: above 0 we took more.
+    picked: i64,
 }
 
 fn key(s: &ShipWeight) -> Ship {
@@ -121,7 +128,14 @@ fn steps(fr: &[&Frame]) -> Vec<Step> {
             }
         }
         let score = [0, 1].map(|i| b.score[i].unwrap_or(0) - a.score[i].unwrap_or(0));
-        Step { t0: a.sec.unwrap_or(0), t1: b.sec.unwrap_or(0), dp: b.p.unwrap_or(0.0) - a.p.unwrap_or(0.0), p1: b.p.unwrap_or(0.0), sinks, zones, hp, score }
+        let picked = match (a.picks, b.picks, b.my_team) {
+            (Some(x), Some(y), Some(t @ (0 | 1))) => {
+                let d = [y[0] - x[0], y[1] - x[1]];
+                d[t as usize] - d[1 - t as usize]
+            }
+            _ => 0,
+        };
+        Step { t0: a.sec.unwrap_or(0), t1: b.sec.unwrap_or(0), dp: b.p.unwrap_or(0.0) - a.p.unwrap_or(0.0), p1: b.p.unwrap_or(0.0), sinks, zones, hp, score, picked }
     }).collect()
 }
 
@@ -156,6 +170,8 @@ enum Part {
     Zone(usize),
     Start,
     M5,
+    /// true: ours.
+    Pick(bool),
 }
 
 fn book(parts: &mut Vec<(Part, f64)>, part: Part, v: f64) {
@@ -179,8 +195,7 @@ fn causes(st: &[Step], a: i64, b: i64) -> (Vec<(Part, f64)>, f64) {
         }
         let events: Vec<(Part, f64)> = t.sinks.iter().map(|(k, w)| (Part::Sink(*k), w.abs() + 1e-6)).chain(t.zones.iter().map(|(i, w)| (Part::Zone(*i), w.unwrap_or(0.0).abs() + 1e-6))).collect();
         let lost: f64 = t.hp.iter().map(|h| h.1).sum();
-        let scored = t.score.iter().any(|d| *d >= 15) || t.score.iter().any(|d| *d <= -10);
-        if !events.is_empty() {
+        let scored = t.score.iter().any(|d| *d >= 15) || t.score.iter().any(|d| *d <= -10);        if !events.is_empty() {
             let whole: f64 = events.iter().map(|e| e.1).sum();
             for (part, w) in events {
                 add(part, t.dp * w / whole);
@@ -189,6 +204,8 @@ fn causes(st: &[Step], a: i64, b: i64) -> (Vec<(Part, f64)>, f64) {
             for k in ships {
                 add(Part::Sink(*k), t.dp / ships.len() as f64);
             }
+        } else if t.picked != 0 {
+            add(Part::Pick(t.picked > 0), t.dp);
         } else if t.t0 < QUIET_S && QUIET_S <= t.t1 {
             add(Part::Start, t.dp);
         } else if t.t0 < M5_S && M5_S <= t.t1 {
@@ -249,6 +266,7 @@ pub fn swings(frames: &[Frame]) -> Vec<Swing> {
                 }
                 Part::Start => blank,
                 Part::M5 => Cause { kind: Kind::M5, ..blank },
+                Part::Pick(ours) => Cause { kind: Kind::Pick, ally: Some(ours), ..blank },
             }
         }).collect();
         Swing { from: a, to: b, p0, p1, causes, rest, score: [end.score[mine], end.score[1 - mine]] }
@@ -265,7 +283,24 @@ mod tests {
 
     fn frame(sec: i64, p: f64, score: [i64; 2], owner: i64, ships: Vec<ShipWeight>) -> Frame {
         let zone = ZoneWeight { zone: 0, owner: "neutral".into(), points: 100.0, if_ours: Some(0.1), if_theirs: Some(-0.1) };
-        Frame { sec: Some(sec), p: Some(p), stage: Some(0), my_team: Some(0), score: score.map(Some), zones: vec![Zone(Some(owner), Some(-1), Some(0.0))], ship_weights: ships, zone_weights: vec![zone] }
+        Frame { sec: Some(sec), p: Some(p), stage: Some(0), my_team: Some(0), score: score.map(Some), zones: vec![Zone(Some(owner), Some(-1), Some(0.0))], ship_weights: ships, zone_weights: vec![zone], picks: None }
+    }
+
+    /// An Arms Race pick-up is named, whose it was; a log without picks books none.
+    #[test]
+    fn a_pick_up_is_named() {
+        let ships = || vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2)];
+        let mut frames = vec![
+            frame(200, 0.62, [300, 300], -1, ships()),
+            frame(201, 0.50, [300, 300], -1, ships()),
+            frame(240, 0.50, [300, 300], -1, ships()),
+        ];
+        let picks = [Some([0, 0]), Some([0, 1]), Some([0, 1])];
+        frames.iter_mut().zip(picks).for_each(|(f, p)| f.picks = p);
+        let found = swings(&frames);
+        assert_eq!((found.len(), found[0].causes[0].kind, found[0].causes[0].ally), (1, Kind::Pick, Some(false)), "{found:?}");
+        frames.iter_mut().for_each(|f| f.picks = None);
+        assert!(swings(&frames)[0].causes.is_empty());
     }
 
     /// An enemy loses half its health, then sinks; the score for it lands a second later; later a zone is taken.

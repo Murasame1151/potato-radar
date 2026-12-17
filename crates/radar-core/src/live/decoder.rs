@@ -13,6 +13,45 @@ pub use radar_model_sys::{Record, RichShip, RosterRow, Snap, Zone};
 /// Avatar methods the reference subscribes to: only their arguments are decoded.
 const AVATAR_HOOKS: [&str; 8] = ["onBattleEnd", "onArenaStateReceived", "onGameRoomStateChanged", "receiveVehicleDeath", "onAchievementEarned", "receiveDamageStat", "receive_planeDeath", "onNewPlayerSpawnedInBattle"];
 
+/// them, so arguments that do not decode are passed over, not refused.
+const SHOT_HOOKS: [&str; 3] = ["receiveArtilleryShots", "receiveTorpedoes", "receiveShotKills"];
+const GUN_HOOKS: [&str; 2] = ["shootOnClient", "shootATBAGuns"];
+const TORPEDO_HIT: i64 = 99;
+const SHELL_HITS: std::ops::RangeInclusive<i64> = 96..=100;
+
+/// each with the replay clock of its packet. Ships are Vehicle entities.
+#[derive(Debug, Clone, Default)]
+pub struct Deeds {
+    /// (clock, victim, attacker, damage): every damage record, one by one.
+    pub damage: Vec<(f64, i64, i64, f64)>,
+    /// (clock, the ship sunk, by whom).
+    pub deaths: Vec<(f64, i64, i64)>,
+    /// (clock, owner, ammunition, shells) of every salvo, the secondaries' too.
+    pub salvos: Vec<(f64, i64, i64, usize)>,
+    /// (clock, owner, torpedoes) of every launch this client was told of.
+    pub torpedoes: Vec<(f64, i64, usize)>,
+    /// When a ship near this client fired its main guns, and its secondaries: what tells the two kinds of salvo apart.
+    pub main: HashMap<i64, Vec<f64>>,
+    pub secondary: HashMap<i64, Vec<f64>>,
+    /// (clock, owner, ammunition) of every shell that hit a ship.
+    pub shell_hits: Vec<(f64, i64, i64)>,
+    /// (clock, owner, every ship by its distance from where the torpedo ended, nearest first) of every torpedo that hit a
+    /// ship: the record does not say which.
+    pub torpedo_hits: Vec<(f64, i64, Vec<(f64, i64)>)>,
+    /// (owner, shot) -> its ammunition; None = a torpedo.
+    shots: HashMap<(i64, i64), Option<i64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sight {
+    pub clock: f64,
+    pub snap: RawSnap,
+    /// Vehicle -> (where, in this client's sight). A ship out of sight keeps its last health and place.
+    pub ships: HashMap<i64, (Option<(f64, f64)>, bool)>,
+    /// (where, radius) of the capture points, in the order of `RawSnap::zones`.
+    pub zones: Vec<(Option<(f64, f64)>, Option<f64>)>,
+}
+
 /// One roster entry; fields the pickles did not carry stay None.
 #[derive(Debug, Clone, Default)]
 pub struct Player {
@@ -29,6 +68,10 @@ pub struct Player {
     /// avatarId: the player's Avatar entity.
     pub avatar: Option<i64>,
     pub name: Option<String>,
+    /// clanID, 0 or None without one.
+    pub clan: Option<i64>,
+    /// Which list of `onArenaStateReceived` the entry came in: 0 the players, 1 the bots, 2 the observers.
+    pub list: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +133,8 @@ impl Entity {
 }
 
 pub struct Decoder {
+    /// 主播模式: how the streamer mod in the user's game renames the players (`streamer`); its defaults until set.
+    pub streamer_rule: crate::streamer::Rule,
     defs: Defs,
     entities: HashMap<i64, Entity>,
     /// Entity ids in creation order (the reference's dict order).
@@ -104,8 +149,9 @@ pub struct Decoder {
     fires: Fires,
     /// (entity definition, property) of a ship's burning flags, where the client version has them.
     burning: Option<(usize, usize)>,
-    /// What the server tells this client of its own damage to the enemy: weapon -> total so far.
-    own_dealt: HashMap<i64, f64>,
+    /// What the server tells this client of its own damage: (weapon, kind) -> total so far; kind 0 = to the enemy,
+    /// 2 = spotting, 3 = potential (`OWN_SPOT`, `OWN_AGRO`).
+    own_dealt: HashMap<(i64, i64), f64>,
     /// (sunk vehicle, the vehicle that sank it) -> the health the victim was last seen with. The blow that sinks a
     credit: HashMap<(i64, i64), f64>,
     /// Vehicle -> health it is known to have lost: drops seen, a lower health on coming back into view, and what
@@ -115,12 +161,20 @@ pub struct Decoder {
     me: Option<i64>,
     /// Last Position (0x0a) (x, z) per entity id; persists across entity re-creation.
     epos: HashMap<i64, (f64, f64)>,
+    /// Replay clock of the packet being played: whoever feeds the packets sets it (`Follower`).
+    pub clock: f64,
+    pub deeds: Deeds,
+    /// Where every entity was last: `epos`, where it was created (the capture points never move) and the user's own ship,
+    place: HashMap<i64, (f64, f64)>,
+    /// Entities that left this client's sight (EntityLeave) and have not come back.
+    away: std::collections::HashSet<i64>,
 }
 
 impl Decoder {
     pub fn new(defs: Defs) -> Self {
         let burning = defs.entities.iter().enumerate().find(|(_, e)| e.name == "Vehicle").and_then(|(def, e)| Some((def, e.client.iter().position(|(n, _)| n == "burningFlags")?)));
         Self {
+            streamer_rule: Default::default(),
             defs,
             entities: HashMap::new(),
             order: Vec::new(),
@@ -135,6 +189,10 @@ impl Decoder {
             lost: HashMap::new(),
             me: None,
             epos: HashMap::new(),
+            clock: 0.0,
+            deeds: Deeds::default(),
+            place: HashMap::new(),
+            away: Default::default(),
         }
     }
 
@@ -168,6 +226,19 @@ impl Decoder {
         self.players.iter().find(|p| p.avatar.is_some() && p.avatar == self.me)
     }
 
+    /// 主播模式 as TTaro's StreamerMode (阿斯兰's 「主播福音-屏蔽全场id」) renames the players by `streamer_rule`: every
+    /// player by his place in the players list of the roster from 0, as `Player_000`, but for those the rule leaves
+    /// empty until the roster and the user are in. Its contacts it also leaves alone: this cannot know them.
+    pub fn streamer(&self) -> Vec<(i64, String)> {
+        let Some(me) = self.me() else { return Vec::new() };
+        let r = &self.streamer_rule;
+        let same = |a: Option<i64>, b: Option<i64>| a.is_some_and(|a| a != 0 && Some(a) == b);
+        let friend = |p: &Player| r.friend && p.account.is_some_and(|a| r.friends.contains(&a));
+        let kept = |p: &Player| r.own && p.id == me.id || r.divmate && same(me.division, p.division) || r.clanmate && same(me.clan, p.clan) || friend(p);
+        let players = self.players.iter().filter(|p| p.list == 0).enumerate().filter(|(_, p)| !kept(p));
+        players.filter_map(|(i, p)| Some((p.account?, format!("{}{i:03}", r.prefix)))).collect()
+    }
+
     /// Accounts of the user and his division mates; empty until the roster is in.
     pub fn group(&self) -> Vec<i64> {
         let Some(me) = self.me() else { return Vec::new() };
@@ -183,7 +254,21 @@ impl Decoder {
 
     /// The user's own damage to the enemy so far, hits on ships out of sight included; None before the first report.
     pub fn own_damage(&self) -> Option<i64> {
-        (!self.own_dealt.is_empty()).then(|| self.own_dealt.values().sum::<f64>().round() as i64)
+        self.own_stat(0)
+    }
+
+}
+
+/// Kinds of `receiveDamageStat` beside the damage (0): spotting and potential damage. Both match the results screen
+/// (20 replays of 2026-12-16: 18 to the point, two off by 2 and by 0.3%; `replay::tests::own_spotting_and_potential_damage_match_the_results`).
+pub const OWN_SPOT: i64 = 2;
+pub const OWN_AGRO: i64 = 3;
+
+impl Decoder {
+    /// The user's own total of one kind of `receiveDamageStat` (`OWN_SPOT`, `OWN_AGRO`); None before its first report.
+    pub fn own_stat(&self, kind: i64) -> Option<i64> {
+        let of = self.own_dealt.iter().filter(|((_, k), _)| *k == kind).map(|(_, v)| v).collect::<Vec<_>>();
+        (!of.is_empty()).then(|| of.into_iter().sum::<f64>().round() as i64)
     }
 
     /// Damage to the enemy `p` gets for the ships he sank, on top of the damage records (`Snap`'s last column).
@@ -276,16 +361,23 @@ impl Decoder {
             0x3 => {
                 let id = c.i32()? as i64;
                 c.take(8)?;
-                self.known(id)
+                self.known(id)?;
+                self.away.remove(&id);
+                Ok(())
             }
             0x4 => {
                 let id = c.i32()? as i64;
-                self.known(id)
+                self.known(id)?;
+                self.away.insert(id);
+                Ok(())
             }
             0x5 => {
                 let id = c.i32()? as i64;
                 let ty = c.i16()? as usize;
-                c.take(32)?;
+                // vehicle id, space id, position, direction
+                let at = c.take(32)?;
+                let f = |i: usize| f32::from_le_bytes(at[i..i + 4].try_into().unwrap()) as f64;
+                self.place.insert(id, (f(8), f(16)));
                 let mut state = Cur { b: c.blob32()? };
                 if ty == 0 || ty > self.defs.entities.len() {
                     bail!("实体类型 {ty} 不存在");
@@ -303,6 +395,7 @@ impl Decoder {
                 // a ship that comes back into view is created anew, with the health it has now
                 let before = self.health(id);
                 self.insert(id, ent);
+                self.away.remove(&id);
                 self.dropped(id, before);
                 self.burn(id, flags);
                 Ok(())
@@ -333,6 +426,16 @@ impl Decoder {
                 c.take(25)?; // positionError (12) + yaw/pitch/roll (12) + is_error (1)
                 self.known(id)?;
                 self.epos.insert(id, (x, z));
+                self.place.insert(id, (x, z));
+                Ok(())
+            }
+            // the user's own ship, or the one he watches once sunk (two entity ids, the second 0, then the position);
+            // 0x2b before the packet types after 0x22 moved up one. The reference still waits for it there.
+            0x2c => {
+                let word = |i: usize| data.get(i..i + 4).map(|b| <[u8; 4]>::try_from(b).unwrap());
+                if let (Some(id), Some([0, 0, 0, 0]), Some(x), Some(z)) = (word(0), word(4), word(8), word(16)) {
+                    self.place.insert(i32::from_le_bytes(id) as i64, (f32::from_le_bytes(x) as f64, f32::from_le_bytes(z) as f64));
+                }
                 Ok(())
             }
             0x16 => {
@@ -365,6 +468,19 @@ impl Decoder {
             }
             // shortcut: the reference can also fail here when the linked entity has no position yet; never seen
             0x2b => c.take(32).map(drop),
+            // Lesta's roster (`lesta::adapt`): u32, u32, u8, then blocks of u32 length: something else, the players, the
+            // bots, the observers
+            super::lesta::ROSTER => {
+                c.take(9)?;
+                let n = c.u32()? as usize;
+                c.take(n)?;
+                let keys = &self.defs.players;
+                for (list, keys) in [&keys.player, &keys.bot, &keys.observer].into_iter().enumerate() {
+                    let n = c.u32()? as usize;
+                    Self::read_roster(&mut self.players, c.take(n)?, keys, list)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -418,10 +534,18 @@ impl Decoder {
             "Vehicle" => m.name == "receiveDamagesOnShip",
             _ => false,
         };
+        let mut c = Cur { b: data };
         if !subscribed {
+            let wanted = match def.name.as_str() {
+                "Avatar" => SHOT_HOOKS.contains(&m.name.as_str()),
+                "Vehicle" => GUN_HOOKS.contains(&m.name.as_str()),
+                _ => false,
+            };
+            if let Some(args) = wanted.then(|| m.args.iter().map(|(_, ty)| decode(&self.defs.types, *ty, &mut c, m.header)).collect::<Result<Vec<_>>>().ok()).flatten() {
+                self.deed(id, index, &args);
+            }
             return Ok(());
         }
-        let mut c = Cur { b: data };
         let args = m.args.iter().map(|(_, ty)| decode(&self.defs.types, *ty, &mut c, m.header)).collect::<Result<Vec<_>>>()?;
         if def.name == "Vehicle" {
             let (types, sec) = (&self.defs.types, self.second());
@@ -429,9 +553,15 @@ impl Decoder {
             let seat = |vehicle: i64| players.iter().find(|p| p.vehicle == Some(vehicle));
             // (team, health) of the ship that was hit: a fire's ticks are a share of its health
             let victim = seat(id).and_then(|p| Some((p.team, p.max_hp.filter(|h| *h != 0)? as f64)));
+            // Lesta splits a record's damage into instantDamage and periodicDamage (fires, floods)
+            let damage = |hit: &Value| {
+                let part = |name: &str| hit.field(types, name).and_then(Value::float);
+                part("damage").or_else(|| Some(part("instantDamage")? + part("periodicDamage")?))
+            };
             for hit in args[0].list().unwrap_or_default() {
-                if let (Some(by), Some(damage)) = (hit.field(types, "vehicleID").and_then(Value::int), hit.field(types, "damage").and_then(Value::float)) {
+                if let (Some(by), Some(damage)) = (hit.field(types, "vehicleID").and_then(Value::int), damage(hit)) {
                     *self.dealt.entry((id, by)).or_default() += damage;
+                    self.deeds.damage.push((self.clock, id, by, damage));
                     if let (Some(sec), Some((team, health)), Some(attacker)) = (sec, victim, seat(by)) {
                         if attacker.team != team {
                             self.fires.damage(sec, id, by, damage, health);
@@ -443,17 +573,17 @@ impl Decoder {
         }
         if m.name == "receiveDamageStat" {
             let Some(Value::Bytes(blob) | Value::Str(blob)) = args.first() else { bail!("伤害统计不是字节串") };
-            let Obj::Dict(stats) = pickle::loads(blob)? else { bail!("伤害统计不是字典") };
-            // (weapon, whom: 0 = the enemy) -> [hits, damage], both since the battle began; only weapons with news are sent
+            let Obj::Dict(stats) = pickle::blob(blob)? else { bail!("伤害统计不是字典") };
+            // (weapon, kind: 0 = the enemy) -> [hits, damage], both since the battle began; only weapons with news are sent
             for (key, value) in &stats {
                 let (Obj::Seq(key), Obj::Seq(value)) = (key, value) else { continue };
-                let ([Obj::Int(weapon), Obj::Int(0)], [_, damage]) = (key.as_slice(), value.as_slice()) else { continue };
+                let ([Obj::Int(weapon), Obj::Int(kind)], [_, damage]) = (key.as_slice(), value.as_slice()) else { continue };
                 let damage = match damage {
                     Obj::Float(v) => *v,
                     Obj::Int(v) => *v as f64,
                     _ => continue,
                 };
-                self.own_dealt.insert(*weapon, damage);
+                self.own_dealt.insert((*weapon, *kind), damage);
             }
             return Ok(());
         }
@@ -470,23 +600,101 @@ impl Decoder {
             }
             self.deaths.push((killed, self.second()));
             self.killers.push(by);
+            if let Some(pair) = killed.zip(by) {
+                self.deeds.deaths.push((self.clock, pair.0, pair.1));
+            }
             return Ok(());
         }
         let keys = &self.defs.players;
-        for (i, keys) in at.iter().zip([&keys.player, &keys.bot, &keys.observer]) {
+        for (list, (i, keys)) in at.iter().zip([&keys.player, &keys.bot, &keys.observer]).enumerate() {
             let blob = match &args[*i] {
                 Value::Bytes(b) => b,
                 // a STRING that is valid UTF-8 reaches the reference's pickle.loads as text, which it rejects
                 Value::Str(b) if std::str::from_utf8(b).is_err() => b,
                 _ => bail!("名单参数不是字节串"),
             };
-            Self::read_roster(&mut self.players, blob, keys)?;
+            Self::read_roster(&mut self.players, blob, keys, list)?;
         }
         Ok(())
     }
 
-    fn read_roster(players: &mut Vec<Player>, blob: &[u8], keys: &HashMap<String, String>) -> Result<()> {
-        let Obj::Seq(list) = pickle::loads(blob)? else { bail!("名单不是列表") };
+    /// One call of `SHOT_HOOKS` (on the Avatar) or `GUN_HOOKS` (on the ship `id`), into `deeds`.
+    fn deed(&mut self, id: i64, method: usize, args: &[Value]) {
+        let (types, t) = (&self.defs.types, self.clock);
+        let int = |v: &Value, name: &str| v.field(types, name).and_then(Value::int);
+        let list = |v: &'_ Value, name: &str| v.field(types, name).and_then(Value::list).map(<[Value]>::to_vec);
+        let packs = || args.first().and_then(Value::list).unwrap_or_default();
+        match self.defs.entities[self.entities[&id].def].methods[method].name.as_str() {
+            // its first argument tells the weapon: 0 = the main guns
+            "shootOnClient" if args.first().is_none_or(|a| a.int() == Some(0)) => self.deeds.main.entry(id).or_default().push(t),
+            "shootATBAGuns" => self.deeds.secondary.entry(id).or_default().push(t),
+            "receiveArtilleryShots" => {
+                for k in packs() {
+                    let (Some(owner), Some(ammo), Some(shots)) = (int(k, "ownerID"), int(k, "paramsID"), list(k, "shots")) else { continue };
+                    self.deeds.salvos.push((t, owner, ammo, shots.len()));
+                    self.deeds.shots.extend(shots.iter().filter_map(|x| Some(((owner, int(x, "shotID")?), Some(ammo)))));
+                }
+            }
+            "receiveTorpedoes" => {
+                for k in packs() {
+                    let (Some(owner), Some(shots)) = (int(k, "ownerID"), list(k, "torpedoes")) else { continue };
+                    self.deeds.torpedoes.push((t, owner, shots.len()));
+                    self.deeds.shots.extend(shots.iter().filter_map(|x| Some(((owner, int(x, "shotID")?), None))));
+                }
+            }
+            "receiveShotKills" => {
+                for k in packs() {
+                    let (Some(owner), Some(hit), Some(ends)) = (int(k, "ownerID"), int(k, "hitType"), list(k, "kills")) else { continue };
+                    for x in &ends {
+                        match int(x, "shotID").and_then(|shot| self.deeds.shots.get(&(owner, shot))) {
+                            Some(None) if hit == TORPEDO_HIT => {
+                                let Some(Value::Vec3(x, _, z)) = x.field(types, "pos") else { continue };
+                                let ship = |id: &&i64| self.defs.entities[self.entities[*id].def].name == "Vehicle";
+                                let mut near: Vec<(f64, i64)> = self.order.iter().filter(ship).filter_map(|id| self.place.get(id).map(|p| ((p.0 - x).hypot(p.1 - z), *id))).collect();
+                                near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                                self.deeds.torpedo_hits.push((t, owner, near));
+                            }
+                            Some(Some(ammo)) if SHELL_HITS.contains(&hit) => self.deeds.shell_hits.push((t, owner, *ammo)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where each roster ship is, or was last seen, in roster order; ships never placed yet are left out.
+    pub fn places(&self) -> Vec<super::model::ShipPlace> {
+        let tenth = |v: f64| (v * 10.0).round() / 10.0;
+        self.players
+            .iter()
+            .filter_map(|p| {
+                let v = p.vehicle?;
+                let (x, z) = *self.place.get(&v)?;
+                Some(super::model::ShipPlace { account: p.account, x: tenth(x), z: tenth(z), seen: !self.away.contains(&v) })
+            })
+            .collect()
+    }
+
+    pub fn sight(&self) -> Option<Sight> {
+        let snap = self.snapshot().filter(|s| s.stage == Some(0) && s.left.is_some())?;
+        let (defs, types) = (&self.defs, &self.defs.types);
+        let logic = self.order.iter().map(|id| &self.entities[id]).find(|e| defs.entities[e.def].name == "BattleLogic")?;
+        let points = logic.get(defs, "state")?.field(types, "controlPoints").and_then(Value::list).unwrap_or_default();
+        let radius = |z: &Entity| match z.get(defs, "radius") {
+            Some(Value::Float(v)) => Some(*v),
+            Some(Value::Int(v)) => Some(*v as f64),
+            _ => None,
+        };
+        // the same ones, in the same order, as `snapshot` has in `zones`
+        let zones = points.iter().filter_map(|id| id.int().and_then(|id| Some((self.place.get(&id).copied(), radius(self.entities.get(&id)?))))).collect();
+        let ships = snap.rich_ships.keys().map(|id| (*id, (self.place.get(id).copied(), !self.away.contains(id)))).collect();
+        Some(Sight { clock: self.clock, snap, ships, zones })
+    }
+
+    fn read_roster(players: &mut Vec<Player>, blob: &[u8], keys: &HashMap<String, String>, from: usize) -> Result<()> {
+        let Obj::Seq(list) = pickle::blob(blob)? else { bail!("名单不是列表") };
         for info in list {
             let Obj::Seq(pairs) = info else { bail!("名单条目不是列表") };
             let mut fields = Vec::with_capacity(pairs.len());
@@ -498,7 +706,7 @@ impl Decoder {
             let id = fields.iter().rev().find(|(n, _)| *n == "id").context("名单条目没有 id")?.1;
             let Obj::Int(id) = id else { bail!("名单条目的 id 不是整数") };
             let at = players.iter().position(|p| p.id == *id).unwrap_or_else(|| {
-                players.push(Player { id: *id, ..Default::default() });
+                players.push(Player { id: *id, list: from, ..Default::default() });
                 players.len() - 1
             });
             let p = &mut players[at];
@@ -508,6 +716,7 @@ impl Decoder {
                     "accountDBID" => p.account = int(v),
                     "teamId" => p.team = int(v),
                     "preBattleIdOnStart" => p.division = int(v),
+                    "clanID" => p.clan = int(v),
                     "shipParamsId" => p.ship = int(v),
                     "maxHealth" => p.max_hp = int(v),
                     "shipId" => p.vehicle = int(v),

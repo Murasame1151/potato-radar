@@ -50,8 +50,10 @@ pub struct Flags {
     pub reroll: bool,
     /// Sailing tier 8+ on numbers made at tier 5 and below.
     pub low_tier_monster: bool,
-    /// Solo win rate below 50 % and the overall one >5 points above it (≥100 solo games).
+    /// 车队组件: strong in divisions, weak alone (`DIV_PART_*`); the roster shows it only when he sails alone.
     pub division_carried: bool,
+    /// 超级大佬: on the bundled whitelist (`super_boss`) and not a 车队组件.
+    pub super_boss: bool,
     /// Likely AFK farming bot: by this ship's own record or by the whole account (see `player_view`).
     pub afk_bot: bool,
     #[serde(skip)]
@@ -159,6 +161,34 @@ const MONSTER_WR: f64 = 60.0;
 const MONSTER_WR_MIN: f64 = 50.0;
 /// and fewer than this at tier 8+: past it the ship score has caught up by itself.
 const MONSTER_HIGH: u64 = 50;
+// 车队组件 (2026-12-17, user: "顺带筛选一下经常组队强但是单人表现不佳的，在单野出现时标记为车队组件"): at least this many
+// solo battles, this many in divisions and this share of them, the division win rate this many points above the solo
+// one, and the solo one below this. 31 of 9,927 local accounts (3.1‰), 35 of the Ofune sheet's 2,000.
+const DIV_PART_SOLO: u64 = 100;
+const DIV_PART_DIV: u64 = 300;
+const DIV_PART_SHARE: f64 = 0.3;
+const DIV_PART_GAP: f64 = 8.0;
+const DIV_PART_SOLO_WR: f64 = 50.0;
+
+/// shortcut: a bundled list that ages; to be joined by the relay's monthly solo top once its data has settled.
+pub fn super_boss(id: u64) -> bool {
+    #[derive(serde::Deserialize)]
+    struct List {
+        ids: std::collections::HashSet<u64>,
+    }
+    static LIST: std::sync::OnceLock<List> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| serde_json::from_str(include_str!("../resources/super-boss.json")).expect("super-boss.json")).ids.contains(&id)
+}
+
+/// Strong in divisions, weak alone: `DIV_PART_*`.
+fn division_part(overall: Combat, solo: Combat) -> bool {
+    let div = Combat { battles: overall.battles.saturating_sub(solo.battles), wins: overall.wins.saturating_sub(solo.wins), ..Default::default() };
+    solo.battles >= DIV_PART_SOLO
+        && div.battles >= DIV_PART_DIV
+        && div.battles as f64 >= DIV_PART_SHARE * overall.battles as f64
+        && pct(solo.wins, solo.battles) < DIV_PART_SOLO_WR
+        && pct(div.wins, div.battles) - pct(solo.wins, solo.battles) >= DIV_PART_GAP
+}
 
 /// (battles, wins, PR) of the account's ships with expected values whose tier passes `keep` (unknown tier = 0).
 fn part(ships: &HashMap<String, Combat>, expected: &ExpectedMap, catalog: &Catalog, keep: impl Fn(u8) -> bool) -> (u64, u64, Option<f64>) {
@@ -193,6 +223,8 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     // Mode::Full clan & deep stats (including created_at on hidden profiles) are retained regardless of Ready status
     view.inputs.deep = raw.deep;
     view.inputs.clan = raw.clan;
+    // the whitelist needs only the id, so a hidden profile on it is marked too
+    view.flags.super_boss = view.account_id.as_deref().and_then(|a| a.parse().ok()).is_some_and(super_boss);
     if raw.status != Status::Ready {
         return view;
     }
@@ -254,11 +286,13 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         && (w5 + 25) as f64 / (n5 + 50) as f64 * 100.0 >= REROLL_WR
         && !(raw.solo.battles >= REROLL_SOLO && solo_wr.is_some_and(|s| s < 50.0));
     let monster = view.ship.tier >= 8 && nlo >= MONSTER_MIN && (prlo.is_some_and(|p| p >= MONSTER_PR) || pct(wlo, nlo) >= MONSTER_WR) && pct(wlo, nlo) >= MONSTER_WR_MIN && n8 < MONSTER_HIGH;
+    let part = division_part(o, raw.solo);
     view.flags = Flags {
         low_tier_monster: !afk_bot && monster,
         reroll: !afk_bot && !monster && reroll,
         novice: !afk_bot && !monster && !reroll && o.battles < NOVICE_BATTLES,
-        division_carried: raw.solo.battles >= 100 && solo_wr.is_some_and(|s| s < 50.0 && overall_wr - s > 5.0),
+        division_carried: part,
+        super_boss: !part && view.flags.super_boss,
         afk_bot,
         afk_account,
     };
@@ -314,12 +348,48 @@ fn team(mut players: Vec<PlayerView>) -> TeamView {
     }
 }
 
+/// The ships of a battle (ally or not), with every one no table has (a test ship: ST, CC, NDA) given a stand-in: the
+/// other team's ship of a tier and class this team has no other of (matchmaking mirrors the teams), else the battle's
+/// commonest tier and class. Nothing of the ship itself is read, only the stand-in's tier, class, nation and specs (user,
+/// 2026-12-17: "实况检测到这类船时，提醒「当前为未识别舰船，已用相似船数据进行替换」").
+fn stand_ins(ships: Vec<(bool, Ship)>) -> Vec<Ship> {
+    let known = |ally: bool| ships.iter().filter(|(a, s)| *a == ally && s.tier > 0).map(|(_, s)| s).collect::<Vec<_>>();
+    let mut counts: HashMap<(u8, &str), usize> = HashMap::new();
+    for (_, s) in ships.iter().filter(|(_, s)| s.tier > 0) {
+        *counts.entry((s.tier, s.kind.as_str())).or_default() += 1;
+    }
+    let commonest = counts.iter().max_by_key(|(k, n)| (**n, std::cmp::Reverse(**k))).and_then(|((t, k), _)| ships.iter().map(|(_, s)| s).find(|s| s.tier == *t && s.kind == *k)).cloned();
+    // the other team's ships with no counterpart here, for each team
+    let unmatched = |ally: bool| {
+        let mut left: Vec<Ship> = known(!ally).into_iter().cloned().collect();
+        for s in known(ally) {
+            if let Some(i) = left.iter().position(|t| t.tier == s.tier && t.kind == s.kind) {
+                left.remove(i);
+            }
+        }
+        left
+    };
+    let mut left = [unmatched(false), unmatched(true)];
+    ships
+        .iter()
+        .map(|(ally, s)| {
+            let pool = &mut left[usize::from(*ally)];
+            let by = if s.tier > 0 { None } else if pool.is_empty() { commonest.clone() } else { Some(pool.remove(0)) };
+            match by {
+                Some(by) => Ship { tier: by.tier, kind: by.kind, nation: by.nation, stand_in: Some(by.id), ..s.clone() },
+                None => s.clone(),
+            }
+        })
+        .collect()
+}
+
 /// `raws` must be in arena vehicle order (as `cache::PlayerCache::plan` and `cache::fetch_cached` return them).
 pub fn build(arena: &Arena, region: Region, raws: Vec<RawPlayer>, catalog: &Catalog, expected: &ExpectedMap) -> BattleView {
     let (mut allies, mut enemies) = (Vec::new(), Vec::new());
     let pending = ["stats", "extras"].iter().filter(|what| raws.iter().any(|r| r.pending.iter().any(|p| p == *what))).map(|what| what.to_string()).collect();
-    for (v, raw) in arena.vehicles.iter().zip(raws) {
-        let view = player_view(raw, catalog.get(&v.ship_id), v.relation == 0, catalog, expected);
+    let ships = stand_ins(arena.vehicles.iter().map(|v| (v.is_ally(), catalog.get(&v.ship_id))).collect());
+    for ((v, raw), ship) in arena.vehicles.iter().zip(raws).zip(ships) {
+        let view = player_view(raw, ship, v.relation == 0, catalog, expected);
         if v.is_ally() { allies.push(view) } else { enemies.push(view) }
     }
     BattleView {
@@ -339,6 +409,19 @@ mod tests {
     use super::*;
     use crate::expected::Expected;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_test_ship_sails_as_the_ship_it_was_matched_against() {
+        let ship = |id: &str, tier: u8, kind: &str| Ship { id: id.into(), name: "x".into(), tier, kind: kind.into(), nation: "usa".into(), stand_in: None };
+        let unknown = |id: &str| ship(id, 0, "Unknown");
+        // our side has a test ship where theirs has a tier-10 cruiser no ship of ours matches
+        let got = stand_ins(vec![(true, ship("1", 10, "Battleship")), (true, unknown("99")), (false, ship("2", 10, "Battleship")), (false, ship("3", 10, "Cruiser"))]);
+        assert_eq!((got[1].id.as_str(), got[1].tier, got[1].kind.as_str(), got[1].stand_in.as_deref()), ("99", 10, "Cruiser", Some("3")));
+        assert!(got.iter().filter(|s| s.id != "99").all(|s| s.stand_in.is_none()));
+        // nothing left unmatched: the battle's commonest tier and class
+        let got = stand_ins(vec![(true, ship("1", 8, "Destroyer")), (true, unknown("99")), (false, ship("2", 8, "Destroyer")), (false, ship("4", 9, "Cruiser")), (true, ship("5", 9, "Cruiser"))]);
+        assert_eq!((got[1].tier, got[1].kind.as_str()), (8, "Destroyer"));
+    }
 
     #[test]
     fn ready_player_gets_scores_and_flags() {
@@ -362,7 +445,7 @@ mod tests {
         let s = v.ship_stats.as_ref().unwrap();
         assert_eq!(s.battles, 40);
         assert!(s.damage_ratio_adj.unwrap() > 1.0 && v.score.is_some());
-        assert!(v.flags.division_carried); // 60% overall vs 48% solo
+        assert!(v.flags.division_carried && !v.flags.super_boss); // 48% solo, 71% in 540 division battles
         assert!(!v.flags.novice && !v.flags.reroll && !v.flags.low_tier_monster && !v.flags.afk_bot); // 1040 battles
     }
 
@@ -411,6 +494,24 @@ mod tests {
         let reroll = vec![(t2, c(30, 15, 1.0)), (t5, c(60, 36, 1.6)), (t8, c(60, 36, 1.6))];
         assert_eq!(flags(reroll.clone(), Combat::default(), t9), (false, true, false));
         assert_eq!(flags(reroll, Combat { battles: 40, wins: 18, ..Default::default() }, t9), (false, false, false));
+    }
+
+    #[test]
+    fn division_parts_and_the_whitelist() {
+        let c = |battles: u64, wins: u64| Combat { battles, wins, ..Default::default() };
+        // 1,000 battles, 400 solo at 45 %, 600 in divisions at 60 %
+        assert!(division_part(c(1000, 540), c(400, 180)));
+        // the same solo, divisions only 7 points better; too few division battles; too small a share; solo at 50 %
+        assert!(!division_part(c(1000, 492), c(400, 180)));
+        assert!(!division_part(c(650, 330), c(400, 180)));
+        assert!(!division_part(c(4000, 1950), c(3000, 1350)));
+        assert!(!division_part(c(1000, 560), c(400, 200)));
+        // the sheet's first, TGLA; an id not on it
+        assert!(super_boss(2033246478) && !super_boss(2000000001));
+        // on the list with a hidden profile: still marked
+        let catalog = Catalog::load(None);
+        let raw = RawPlayer { account_id: Some("2033246478".into()), status: Status::Hidden, ..RawPlayer::new("TGLA") };
+        assert!(player_view(raw, catalog.get("3248404240"), false, &catalog, &ExpectedMap::new()).flags.super_boss);
     }
 
     #[test]

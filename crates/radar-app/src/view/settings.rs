@@ -1,5 +1,6 @@
 //! 设置: the everyday switches, the game installs, then 高级 for what most players leave alone.
 use super::*;
+use radar_core::streamer::Link;
 
 pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let top = pen.heading(y, "设置", "");
@@ -9,7 +10,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let lang = crate::lang::now();
     let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
     let map_names = matches!(lang, Lang::Zh | Lang::Ja);
-    let height = pitch * (9 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
+    let height = pitch * (12 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
     pen.fill(left, top, right - left, height, 8.0, WHITE);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
@@ -25,10 +26,14 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         (Toggle::Zh, "中文船名", v.prefs.zh, "set_zh", ship_names),
         (Toggle::Karma, "显示人品", v.prefs.karma, "set_karma", true),
         (Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent", true),
+        (Toggle::Streamer, "主播模式", v.prefs.streamer, "set_streamer", true),
     ];
     for (which, text, on, tip, _) in rows.into_iter().filter(|r| r.4) {
         let row = next(pen);
         toggle(pen, row, which, text, on, tip);
+        if let (Toggle::Streamer, Some(link)) = (which, d.friends) {
+            friends(pen, row, link);
+        }
     }
     // 地图名: one of three, the one in use dark and underlined as the tab on show is; Japanese or English in a
     // Japanese window, where Asia and China both stand for the Japanese name
@@ -76,6 +81,12 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     toggle(pen, row, Toggle::Update, "自动更新", v.prefs.update, "set_update");
     let row = next(pen);
     toggle(pen, row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
+    let row = next(pen);
+    toggle(pen, row, Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay, "set_relay");
+    // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
+    let row = next(pen);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "set_upload");
+    modes(pen, left + 48.0, row + 4.0, 16.0, right - left - 64.0, v);
     // 检查更新: the running version and what the last look found; a click looks again, or opens the window
     let row = next(pen);
     pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
@@ -120,7 +131,10 @@ fn advanced(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     } else {
         pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Import);
         let done = d.recent.and_then(|g| g.answer.import_last.as_ref()).map(recent::import_done);
-        pen.text(done.as_deref().unwrap_or("补近 30 天的历史 ›"), right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::Import)));
+        // a new install has not read the older replays: said in bold until they are asked for
+        let unread = done.is_none() && d.recent.is_some_and(|g| g.answer.unread_before.is_some());
+        let say = done.as_deref().unwrap_or(if unread { UNREAD } else { "补近 30 天的历史 ›" });
+        pen.text(say, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, unread, v.hover == Some(Hit::Import)));
     }
     // 录像回放 (实验): one replay, second by second
     let row = slot(pen, top, 3);
@@ -162,6 +176,44 @@ fn label(pen: &mut Pen, text: &str, row: f32) {
     pen.text(text, pen.pane.0 + 16.0, row + 10.5 + base(27.0, 18.0), Align::Left, (18.0, 400, INK));
 }
 
+/// The 导入录像 row of a new install, whose older replays wait for it.
+pub(super) const UNREAD: &str = "旧录像默认不读，点这里补近 30 天 ›";
+
+/// The modes whose battles go up, in 设置 and in the window about the author's server.
+const MODE_NAMES: [&str; 4] = ["随机", "排位", "军团战", "行动"];
+
+/// Where each mode goes within `room`: (from the left, which strip), on to a new strip when the next does not fit.
+fn mode_places(pen: &Pen, size: f32, room: f32) -> [(f32, usize); 4] {
+    let (mut x, mut strip) = (0.0, 0);
+    MODE_NAMES.map(|name| {
+        let w = 28.0 + pen.width(name, (size, 400, INK));
+        if x > 0.0 && x + w > room {
+            (x, strip) = (0.0, strip + 1);
+        }
+        let at = (x, strip);
+        x += w + 20.0;
+        at
+    })
+}
+
+/// How many strips of 40 `modes` takes within `room`.
+pub(super) fn mode_strips(pen: &Pen, size: f32, room: f32) -> usize {
+    mode_places(pen, size, room).iter().map(|p| p.1).max().unwrap_or(0) + 1
+}
+
+/// A box and the name of each mode, from `x`, in strips 40 high from `top`; each a click (`Toggle::Upload`).
+pub(super) fn modes(pen: &mut Pen, x: f32, top: f32, size: f32, room: f32, v: &View) {
+    for (i, (name, (dx, strip))) in MODE_NAMES.iter().zip(mode_places(pen, size, room)).enumerate() {
+        let which = Hit::Toggle(Toggle::Upload(i));
+        let ink = choice(size, false, v.hover == Some(which));
+        let (x, top) = (x + dx, top + 40.0 * strip as f32);
+        let w = 28.0 + pen.width(name, ink);
+        pen.hit(Rect::new(x - 4.0, top, w + 8.0, 40.0), which);
+        pen.check(Rect::new(x, top + 10.0, 20.0, 20.0), 2.0, v.prefs.uploads[i]);
+        pen.text(name, x + 28.0, top + 8.0 + base(24.0, size), Align::Left, ink);
+    }
+}
+
 /// A switch: the whole row a click, the box on the right.
 fn toggle(pen: &mut Pen, row: f32, which: Toggle, text: &str, on: bool, tip: &'static str) {
     let (left, right) = pen.pane;
@@ -169,6 +221,17 @@ fn toggle(pen: &mut Pen, row: f32, which: Toggle, text: &str, on: bool, tip: &'s
     pen.tip(Rect::new(left, row, right - left, 48.0), tip);
     label(pen, text, row);
     pen.check(Rect::new(right - 36.0, row + 14.0, 20.0, 20.0), 2.0, on);
+}
+
+fn friends(pen: &mut Pen, row: f32, link: Link) {
+    let (text, color) = match link {
+        Link::Friends(n) => (format!("好友 mod 已连接 · {n} 位好友"), US),
+        Link::Waiting => ("好友 mod 已装，重启游戏后连上".into(), MUTE),
+        Link::Unread => ("好友 mod 读不到好友".into(), THEM),
+        Link::Missing => ("好友 mod 没装上".into(), THEM),
+    };
+    let (left, right) = pen.pane;
+    pen.ell(&text, right - 52.0, row + 12.0 + base(24.0, 14.0), right - left - 200.0, Align::Right, (14.0, 400, color));
 }
 
 /// 游戏目录: the installs found; with more than one, a click picks the one to follow. Under them a row that picks a

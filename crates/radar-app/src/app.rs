@@ -1,13 +1,16 @@
 //! The window's state: what the server has said, and what the user has done to the page. Drawing is in view.rs.
 mod client;
 mod dialog;
+mod input;
 #[cfg(test)]
 mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
-use crate::view::{self, Bar, Day, Fx, GameRow, Got, Hit, Id, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
+use crate::view::{self, Ask, Bar, Day, Fx, GameRow, Got, Hit, Id, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
 use radar_core::game::{self, Found, Source};
+use radar_core::contacts;
+use radar_core::notes::{self, Notes, Place};
 use kit::scene::{Rect, Scene, TextMeasure};
 use kit::scroll::Scroll;
 use kit::window::{App, Op, Pointer, Start, Waker};
@@ -47,17 +50,24 @@ struct Saved {
     /// 匿名统计: the accounts this install has counted, never to be counted again.
     #[serde(default)]
     counted: Vec<String>,
+    /// 个人修正 has been ticked once for a file from before it was on by default (user, 2026-12-16: "一次性都勾上").
+    #[serde(default)]
+    personal_on: bool,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new() }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new(), personal_on: true }
     }
 }
 impl Saved {
     /// A window kept narrower than the roster's centre line needs gets its width once; narrowed again, it stays.
-    fn widened(mut self) -> Self {
+    /// 个人修正 likewise is ticked once; unticked again, it stays.
+    fn upgraded(mut self) -> Self {
         if !self.wide {
             (self.width, self.wide) = (self.width.max(SIZE.0), true);
+        }
+        if !self.personal_on {
+            (self.prefs.personal, self.personal_on) = (true, true);
         }
         self
     }
@@ -143,14 +153,25 @@ pub struct Radar {
     saved: Saved,
     /// The window started the server itself, and restarts it on another install.
     own: bool,
+    /// When `layout.json` was last changed as this window knows, and when it was last looked at (`kit::motion`'s clock).
+    layout_at: Option<std::time::SystemTime>,
+    layout_looked: f64,
     /// The installs found, the one played last first, and their rows in 设置.
     games: Vec<Found>,
     game_rows: Vec<GameRow>,
     /// Why the folder picked by hand was not taken; empty before any, and once one is.
     game_pick: String,
+    /// 主播模式's friends mod as last looked at, and when (`tick` looks again every few seconds while 设置 is on show).
+    friends: (Option<radar_core::streamer::Link>, f64),
     /// What 导出数据 and 导入数据 say on their right, and whether one of them is at work (its dialog included).
     backup: [String; 2],
     backing: Arc<AtomicBool>,
+    notes: Notes,
+    noting: Arc<AtomicBool>,
+    contacts: String,
+    /// 导入好友分组: the groups read and not yet put on; the folder the mod would go into.
+    found: Vec<radar_core::notes::Group>,
+    mod_at: String,
     marks: Marks,
     pending: Option<Go>,
     kept: Option<Kept>,
@@ -187,19 +208,34 @@ impl Radar {
             })
         });
         // a first start speaks the system's language; a ui.json from before the setting stays in Chinese
-        let saved: Saved = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok())
+        let read: Option<Saved> = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok());
+        // a ui.json from before 个人修正 was on by default: ticked now, and said so once
+        let told = read.as_ref().is_some_and(|s| !s.personal_on);
+        let saved = read
             .unwrap_or_else(|| {
                 let mut fresh = Saved::default();
                 fresh.prefs.lang = crate::lang::Lang::system();
                 fresh
             })
-            .widened();
+            .upgraded();
         crate::lang::set(saved.prefs.lang);
         let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
         radar.want_recent = want;
         radar.chosen_account = chosen_account;
         radar.own = own;
+        radar.notes = Notes::read(&radar_core::data::dir()).unwrap_or_default();
+        // the layout from layout.json; the first start with it writes one from what ui.json had
+        if Layout::read().is_none() {
+            radar.write_layout();
+        }
+        radar.reread_layout();
+        if told {
+            radar.view.told = true;
+            radar.save();
+        }
+        radar.view.share_ask = !radar.view.prefs.share_asked;
         radar.relist();
+        radar.friends_mod();
         if own {
             crate::serve(port, radar.chosen().map(|i| radar.games[i].path.as_path()), radar.view.prefs);
         }
@@ -241,6 +277,7 @@ impl Radar {
         self.saved.game = Some(dir);
         self.save();
         self.relist();
+        self.friends_mod();
         if let (Some(i), true) = (self.chosen(), self.own) {
             crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
             self.live = Model::default();
@@ -261,6 +298,19 @@ impl Radar {
     /// The install the server follows.
     fn in_use(&self) -> Option<usize> {
         self.chosen().or((!self.games.is_empty()).then_some(0))
+    }
+
+    fn friends_mod(&mut self) {
+        if let Some(i) = self.in_use() {
+            crate::friends_mod(&self.games[i].path, self.view.prefs.streamer);
+        }
+        self.look_at_friends();
+    }
+
+    fn look_at_friends(&mut self) {
+        let game = self.in_use().map(|i| self.games[i].path.as_path());
+        let link = game.map_or(radar_core::streamer::Link::Missing, radar_core::streamer::link);
+        self.friends = (self.view.prefs.streamer.then_some(link), self.now);
     }
 
     fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, saved: Saved) -> Self {
@@ -287,11 +337,19 @@ impl Radar {
             asking: Default::default(),
             view: View { prefs: saved.prefs, locked: saved.locked, size: SIZE, scale: 1.0, ..Default::default() },
             own: false,
+            layout_at: None,
+            layout_looked: f64::NEG_INFINITY,
             games: Vec::new(),
             game_rows: Vec::new(),
             game_pick: String::new(),
+            friends: (None, 0.0),
             backup: Default::default(),
             backing: Arc::default(),
+            notes: Notes::default(),
+            noting: Arc::default(),
+            contacts: String::new(),
+            found: Vec::new(),
+            mod_at: String::new(),
             marks: Marks::default(),
             pending: None,
             kept: None,
@@ -300,7 +358,7 @@ impl Radar {
             pressed: None,
             held: None,
             rest: None,
-            ops: if saved.mini { vec![Op::Panel(MINI.0, MINI.1), Op::Through(saved.locked)] } else { vec![Op::Framed(saved.width.max(MIN.0), SIZE.1)] },
+            ops: if saved.mini { vec![Op::Panel(MINI.0, view::mini_size(&saved.prefs.mini).1), Op::Through(saved.locked)] } else { vec![Op::Framed(saved.width.max(MIN.0), SIZE.1)] },
             asked: SIZE.1,
             hits: RefCell::default(),
             tips: RefCell::default(),
@@ -361,7 +419,7 @@ impl Radar {
     /// to the stats release's downloads; it is kept as counted once a line took it.
     fn count(&mut self) {
         let me = self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)?.account_id.clone());
-        let Some(id) = me.filter(|id| self.view.prefs.stats && !self.saved.counted.contains(id) && !self.counting.contains(id)) else { return };
+        let Some(id) = me.filter(|id| self.view.prefs.stats && self.view.prefs.share_asked && !self.saved.counted.contains(id) && !self.counting.contains(id)) else { return };
         self.counting.push(id.clone());
         self.fetch(move |_| Some(News::Counted(id, update::count())));
     }
@@ -454,7 +512,7 @@ impl Radar {
     }
 
     fn go(&mut self, tab: Tab) {
-        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
+        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings | Tab::Notebook) {
             (self.opened, self.playback) = (None, None);
         }
         if tab == Tab::Settings && self.post.is_some() {
@@ -471,7 +529,7 @@ impl Radar {
         }
         self.want_recent.store(matches!(tab, Tab::Stats | Tab::History | Tab::Settings), Ordering::Relaxed);
         let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
-        self.view = View { tab, open: None, pane: Scroll::default(), list: Scroll::default(), stats, ..self.view };
+        self.view = View { tab, open: None, book: None, note_all: false, pane: Scroll::default(), list: Scroll::default(), stats, ..self.view };
     }
 
     /// A change of page: the old one leaves first, then `go` happens.
@@ -609,7 +667,8 @@ impl Radar {
     fn mini(&mut self, on: bool) {
         if on {
             self.saved.width = self.view.size.0;
-            self.ops.push(Op::Panel(MINI.0, MINI.1));
+            let (w, h) = view::mini_size(&self.view.prefs.mini);
+            self.ops.push(Op::Panel(w, h));
         } else {
             self.ops.push(Op::Framed(self.saved.width.max(MIN.0), self.asked));
         }
@@ -618,13 +677,43 @@ impl Radar {
         self.save();
     }
 
+    /// The roster's layout as `layout.json` has it now, when it changed since it was last read or written here: the
+    fn reread_layout(&mut self) {
+        let at = std::fs::metadata(radar_core::data::dir().join(format!("{}.json", Layout::FILE))).and_then(|m| m.modified()).ok();
+        if at != self.layout_at {
+            self.layout_at = at;
+            if let Some(l) = Layout::read() {
+                let taller = l.mini != self.view.prefs.mini;
+                let p = &mut self.view.prefs;
+                (p.ape, p.figs, p.figs_live, p.mini, p.group) = (l.ape, l.figs, l.figs_live, l.mini, l.group);
+                // the mini panel on show takes its new height
+                if taller && self.saved.mini {
+                    let (w, h) = view::mini_size(&l.mini);
+                    self.ops.push(Op::Panel(w, h));
+                }
+            }
+        }
+    }
+    fn write_layout(&mut self) {
+        // as `save`: a window under test writes nothing
+        if self.post.is_none() {
+            return;
+        }
+        let p = self.view.prefs;
+        Layout { ape: p.ape, figs: p.figs, figs_live: p.figs_live, mini: p.mini, group: p.group }.write();
+        self.layout_at = std::fs::metadata(radar_core::data::dir().join(format!("{}.json", Layout::FILE))).and_then(|m| m.modified()).ok();
+    }
+
     fn click(&mut self, hit: Hit) {
         match hit {
+            // explorer hands a URL to the default browser (as 打开 GitHub)
+            Hit::Figs => drop(std::process::Command::new("explorer").arg(format!("http://127.0.0.1:{}/layout", self.port)).spawn()),
             Hit::Tab(tab @ (Tab::Stats | Tab::History)) if tab != self.view.tab || self.opened.is_some() => self.leave(Go::Tab(tab), if self.opened.is_some() { -1.0 } else { 1.0 }),
             Hit::Tab(tab) => self.go(tab),
             Hit::Player(enemy, row) => {
                 let this = Some((enemy, row));
                 self.view.open = if self.view.open == this { None } else { this };
+                self.view.note_all = false;
                 if self.view.open.is_some() && self.opened.is_none() {
                     self.ask_seven(enemy, row);
                 }
@@ -672,15 +761,26 @@ impl Radar {
                     Toggle::Zh => p.zh = !p.zh,
                     Toggle::Karma => p.karma = !p.karma,
                     Toggle::Yuyuko => p.yuyuko = !p.yuyuko,
+                    // ticked: on only once the user says yes in the window that asks (`Hit::ModYes`)
+                    Toggle::Streamer if !p.streamer => {
+                        self.ask_mod(Ask::Streamer);
+                        return;
+                    }
+                    Toggle::Streamer => p.streamer = false,
                     Toggle::Personal => p.personal = !p.personal,
                     Toggle::Update => p.update = !p.update,
                     Toggle::Stats => p.stats = !p.stats,
-                    Toggle::Compact => p.compact = !p.compact,
+                    Toggle::Relay => p.relay = !p.relay,
+                    Toggle::Upload(i) => p.uploads[i] = !p.uploads[i],
                     Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
                 }
                 self.save();
-                // the server runs one model; the battle on show is followed again from its start by the new one
-                if matches!(which, Toggle::Full | Toggle::Personal) && self.own {
+                if which == Toggle::Streamer {
+                    self.friends_mod();
+                }
+                // the server runs one model (and sends the online count or not); the battle on show is followed again
+                // from its start by the new one
+                if matches!(which, Toggle::Full | Toggle::Personal | Toggle::Relay | Toggle::Stats | Toggle::Upload(_)) && self.own {
                     crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
                     self.live = Model::default();
                 }
@@ -712,10 +812,23 @@ impl Radar {
             Hit::UpdateNow => self.take(),
             // asked again at the next start; until then 设置 still has it
             Hit::UpdateLater => self.view.update = Update::Found,
+            Hit::Told => self.view.told = false,
+            // the server held back what goes to the author's server till now: started again with what was chosen
+            Hit::Shared => {
+                (self.view.share_ask, self.view.prefs.share_asked) = (false, true);
+                self.save();
+                // the first start: to 设置, where the switches and the unread replays are (user, 2026-12-17: "冷启动时自动跳转到设置提示一下")
+                self.go(Tab::Settings);
+                if self.own && (self.view.prefs.relay || self.view.prefs.stats) {
+                    crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
+                    self.live = Model::default();
+                }
+            }
             Hit::Game(i) if i < self.games.len() && self.chosen() != Some(i) => {
                 let moved = self.in_use() != Some(i);
                 self.saved.game = Some(self.games[i].path.clone());
                 self.save();
+                self.friends_mod();
                 if moved && self.own {
                     crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
                     self.live = Model::default();
@@ -738,8 +851,166 @@ impl Radar {
                     self.seek(to);
                 }
             }
+            Hit::NoteTag(i) => {
+                if let Some((account, name, _)) = self.noted() {
+                    let tag = self.notes.choices(&account).get(i).map(|t| t.to_string());
+                    self.note(&account, &name, |n, now| tag.into_iter().for_each(|t| n.toggle(&account, &name, &t, now)));
+                }
+            }
+            Hit::NoteDel(i) => {
+                if let Some((account, name, _)) = self.noted() {
+                    self.note(&account, &name, |n, now| n.edit(&account, &name, i, "", now));
+                }
+            }
+            Hit::NoteMake | Hit::NoteAdd | Hit::NoteEdit(_) => self.type_note(hit),
+            Hit::NoteAll => self.view.note_all = !self.view.note_all,
+            Hit::Book(account) => {
+                self.view.book = if self.view.book == Some(account) { None } else { Some(account) };
+                self.view.note_all = false;
+            }
+            Hit::Contacts => self.contacts(),
+            Hit::Group(i) => self.view.pick ^= 1 << i,
+            Hit::Take if self.view.pick != 0 => {
+                let pick = self.view.pick;
+                let chosen = std::mem::take(&mut self.found).into_iter().enumerate().filter(|(i, _)| pick & (1 << i) != 0).map(|(_, g)| g).collect();
+                self.view.pick = 0;
+                self.took(chosen);
+            }
+            Hit::Take => {}
+            Hit::ModYes if self.view.mod_ask == Some(Ask::Streamer) => {
+                self.view.mod_ask = None;
+                self.view.prefs.streamer = true;
+                self.save();
+                self.friends_mod();
+            }
+            Hit::ModYes => {
+                self.view.mod_ask = None;
+                let Some(game) = self.in_use().map(|i| self.games[i].path.clone()) else { return };
+                let said = match contacts::install(&game) {
+                    Ok(_) => "mod 已装好：重启游戏、进港后再点一次导入",
+                    Err(e) => {
+                        eprintln!("friends mod not installed in {}: {e}", game.display());
+                        "mod 没装上，游戏目录写不进去"
+                    }
+                };
+                self.contacts = crate::lang::t(said).into_owned();
+            }
+            // 主播模式 stays off: on, it would put the mod in at every start
+            Hit::ModNo if self.view.mod_ask.take() == Some(Ask::Streamer) => {}
+            Hit::ModNo => self.contacts = crate::lang::t("没装 mod，没导入").into_owned(),
             Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar => {}
         }
+    }
+
+    /// Whom 小本本 is about, by account and name: the player opened in 小本本's page, or in the battle on show; and the
+    /// battle a line written now is written in (his map and ship, when he is in the one on show).
+    fn noted(&self) -> Option<(String, String, Place)> {
+        let b = self.model().battle.as_ref();
+        let place = |p: &crate::battle::Player| Place { map: b.map_or_else(String::new, |b| b.map.clone()), ship: p.ship.id.clone(), ship_name: p.ship.name.clone() };
+        if self.view.tab == Tab::Notebook {
+            let account = self.view.book?;
+            let name = self.notes.get(&account.to_string()).map(|n| n.name.clone()).unwrap_or_default();
+            let here = b.and_then(|b| b.player(account as i64)).map(place).unwrap_or_default();
+            return Some((account.to_string(), name, here));
+        }
+        let (enemy, row) = self.view.open?;
+        let b = b?;
+        let p = if enemy { &b.enemies } else { &b.allies }.players.get(row)?;
+        Some((p.account_id.clone()?, p.name.clone(), place(p)))
+    }
+
+    /// from. Without this version of the mod in the build the game runs, the window asking whether to put it in opens
+    /// (user, 2026-12-17: "要确认安装mod"; "弹窗要标红显示重启游戏，否则mod不会加载，mod只读一次").
+    fn contacts(&mut self) {
+        let Some(game) = self.in_use().map(|i| self.games[i].path.clone()) else {
+            self.contacts = crate::lang::t("没找到游戏目录").into_owned();
+            return;
+        };
+        if !contacts::installed(&game) {
+            self.ask_mod(Ask::Notes);
+            return;
+        }
+        let t = |s: &str| crate::lang::t(s).into_owned();
+        match contacts::read(&game) {
+            Some(c) if c.how == "hub" => self.found(c.groups(&t("好友"), &t("黑名单"))),
+            _ => self.contacts = t("mod 已装好，还没读到名单：重启游戏、进港后再点一次"),
+        }
+    }
+
+    /// The window asking whether the friends mod may go into the game, saying where it would go.
+    fn ask_mod(&mut self, ask: Ask) {
+        let game = self.in_use().map(|i| self.games[i].path.clone());
+        self.mod_at = game.map_or_else(String::new, |g| contacts::dir(&g).map_or_else(|| g.display().to_string(), |d| d.display().to_string()));
+        self.view.mod_ask = Some(ask);
+    }
+
+    /// The groups read from the game, to pick from before any goes on.
+    fn found(&mut self, groups: Vec<radar_core::notes::Group>) {
+        self.view.pick = 0;
+        self.contacts = crate::lang::t(if groups.is_empty() { "游戏里没读到好友和分组" } else { "读到了，选要导入的分组" }).into_owned();
+        self.found = groups;
+    }
+
+    /// The groups the mod wrote, put on: how many people that changed, and how many each group has.
+    fn took(&mut self, groups: Vec<radar_core::notes::Group>) {
+        if groups.is_empty() {
+            self.contacts = crate::lang::t("游戏里没读到好友和分组").into_owned();
+            return;
+        }
+        let mut changed = 0;
+        self.note("", "", |n, now| changed = n.import(&groups, now));
+        let each: Vec<String> = groups.iter().map(|g| format!("{} {}", g.tag, g.people.len())).collect();
+        self.contacts = format!("{} · {}", crate::lang::t(&format!("新贴了 {} 人", changed)), each.join(" · "));
+    }
+
+    /// 玩家备注: `f` on the notes as the file has them now (an import may have changed it since), then written back.
+    /// Notes that cannot be read stay as they are, unchanged. The tests write nothing.
+    fn note(&mut self, account: &str, name: &str, f: impl FnOnce(&mut Notes, u64)) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if self.post.is_none() {
+            return f(&mut self.notes, now);
+        }
+        let dir = radar_core::data::dir();
+        match Notes::read(&dir) {
+            Ok(mut notes) => {
+                f(&mut notes, now);
+                if let Err(e) = notes.write(&dir) {
+                    eprintln!("player notes not written ({account} {name}): {e}");
+                }
+                self.notes = notes;
+            }
+            Err(e) => eprintln!("player notes unreadable, left unchanged ({account} {name}): {e}"),
+        }
+    }
+
+    /// The system's one-line box over the chip or the text line just clicked (`input::ask`), on a thread of its own;
+    /// what is typed comes back as `News::Noted`. One at a time.
+    fn type_note(&mut self, hit: Hit) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let (Some((account, name, place)), Some(mut at)) = (self.noted(), self.hits.borrow().iter().find(|h| h.1 == hit).map(|h| h.0)) else { return };
+        let line = |i: usize| self.notes.get(&account).and_then(|n| n.lines.get(i)).map(|l| l.text.clone());
+        let (what, text, max) = match hit {
+            Hit::NoteMake => (Typed::Tag, String::new(), notes::TAG_MAX),
+            Hit::NoteEdit(i) => match line(i) {
+                Some(text) => (Typed::Edit(i), text, notes::TEXT_MAX),
+                None => return,
+            },
+            _ => (Typed::Add(place), String::new(), notes::TEXT_MAX),
+        };
+        if self.noting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if hit == Hit::NoteMake {
+            (at.y, at.w, at.h) = (at.y - 2.0, at.w.max(140.0), at.h + 4.0);
+        }
+        let (owner, scale, noting) = (dialog::owner(), self.view.scale.max(1.0), self.noting.clone());
+        std::thread::spawn(move || {
+            if let Some(typed) = input::ask(owner, at, scale, &text, max).filter(|t| *t != text) {
+                let _ = post.send(News::Noted(account, name, what, typed));
+                waker.wake();
+            }
+            noting.store(false, Ordering::Release);
+        });
     }
 
     /// What a scroll bar moves.
@@ -814,7 +1085,7 @@ impl Radar {
             None
         }
         .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|_| self.view.prefs.streamer) }
     }
 
     fn cycle_account(&mut self) {
@@ -877,6 +1148,15 @@ impl App for Radar {
             self.arrive(go);
         }
         self.swap_day(now);
+        // saved from the layout page: on show within a second
+        if self.post.is_some() && now - self.layout_looked >= 1.0 {
+            self.layout_looked = now;
+            self.reread_layout();
+        }
+        // the game writes friends.json some seconds after it starts: 设置 follows it
+        if self.view.tab == Tab::Settings && self.view.prefs.streamer && now - self.friends.1 >= 3.0 {
+            self.look_at_friends();
+        }
         if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
             (self.owed, self.view.update) = (false, Update::Asking);
         }
@@ -993,6 +1273,9 @@ impl App for Radar {
                 News::Swings(None, swings) => self.live.swings = swings,
                 News::Backup(import, note, settings) => {
                     self.backup[usize::from(import)] = note;
+                    if let (true, Ok(notes)) = (import, Notes::read(&radar_core::data::dir())) {
+                        self.notes = notes;
+                    }
                     if settings {
                         self.adopt_settings();
                     }
@@ -1022,6 +1305,11 @@ impl App for Radar {
                 }
                 News::Replay(Err(why)) => self.replay = why,
                 News::GameDir(dir) => self.take_game(dir),
+                News::Noted(account, name, what, typed) => self.note(&account, &name, |n, now| match what {
+                    Typed::Tag => n.make(&account, &name, &typed, now),
+                    Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
+                    Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
+                }),
                 News::Swings(Some(id), swings) => {
                     if let Some(m) = self.opened_as(&id) {
                         m.swings = swings;

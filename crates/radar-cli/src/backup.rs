@@ -2,7 +2,8 @@
 use crate::learn::Learner;
 use crate::serve::Recent;
 use anyhow::{bail, Context, Result};
-use radar_core::plan_a::personal::Personal;
+use radar_core::notes::Notes;
+use radar_core::plan_a::personal;
 use radar_core::recent::store::replay_id;
 use radar_core::zip::{Archive, Writer};
 use serde_json::{json, Map, Value};
@@ -16,6 +17,10 @@ const RESULTS: &str = "history-results.json";
 /// The table of everyone met (radar_core::seen, another package's): one line per battle, by its `id`.
 const SEEN: &str = "seen.jsonl";
 const UI: &str = "ui.json";
+/// 玩家备注 (radar_core::notes; user, 2026-12-17: "备份的时候也能一起备份").
+const NOTES: &str = radar_core::notes::FILE;
+/// The roster's layout (the layout page writes it): 设置 as ui.json is.
+const LAYOUT: &str = "layout.json";
 /// Every file below it goes along, in whatever format the logs are kept.
 const LOGS: &str = "live-log";
 
@@ -55,7 +60,7 @@ impl Backup {
         if !zip.is_absolute() || !zip.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
             bail!("备份要存成 .zip");
         }
-        let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI].map(String::from).into();
+        let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES].map(String::from).into();
         names.extend(std::fs::read_dir(&self.data).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| account(n).is_some()));
         let mut logs = Vec::new();
         walk(&self.data.join(LOGS), LOGS, &mut logs);
@@ -84,14 +89,14 @@ impl Backup {
     }
 
     /// it is, so taking the same zip in twice changes nothing the second time. `{battles, logs, rows, results, seen,
-    /// personal, ui, other}`: how much came in, `battles` being the battles new to 历史 or 战绩.
+    /// notes, personal, ui, other}`: how much came in, `battles` being the battles new to 历史 or 战绩.
     fn import(&self, zip: &Path) -> Result<Value> {
         let mut zip = std::fs::File::open(zip).context("打不开这个文件").and_then(|f| Archive::open(f).context("不是 zip 文件"))?;
         let names = zip.names();
-        let known = |n: &str| [RECENT, RESULTS, SEEN, UI].contains(&n) || account(n).is_some() || is_log(n);
+        let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES].contains(&n) || account(n).is_some() || is_log(n);
         if !names.iter().any(|n| known(n)) {
             // a zip of the game's replays, taken for a backup (seen 2026-12-16)
-            if names.iter().any(|n| n.ends_with(".wowsreplay")) {
+            if names.iter().any(|n| radar_core::live::replay::is_replay(std::path::Path::new(n))) {
                 bail!("这是录像压缩包，不是备份；解压到游戏的 replays 目录，再点「导入录像」");
             }
             bail!("不是海猴通鉴的备份");
@@ -122,6 +127,7 @@ impl Backup {
         }
 
         let seen = if names.iter().any(|n| n == SEEN) { self.merge_seen(&read(SEEN)?)? } else { 0 };
+        let notes = if names.iter().any(|n| n == NOTES) { self.merge_notes(&read(NOTES)?)? } else { 0 };
 
         let adapters: Vec<(&String, Vec<u8>)> = names.iter().filter(|n| account(n).is_some()).map(|n| Ok((n, read(n)?))).collect::<Result<_>>()?;
         let swap = || adapters.iter().map(|(name, theirs)| self.merge_personal(name, theirs)).sum::<Result<usize>>();
@@ -131,12 +137,27 @@ impl Backup {
         }?;
 
         // 设置 is this machine's (the game folder, the window): only a machine without any takes the backup's
-        let ui = names.iter().any(|n| n == UI) && !self.data.join(UI).exists();
-        if ui {
-            self.write_new(UI, &read(UI)?)?;
+        let mut ui = false;
+        for file in [UI, LAYOUT] {
+            if names.iter().any(|n| n == file) && !self.data.join(file).exists() {
+                self.write_new(file, &read(file)?)?;
+                ui = true;
+            }
         }
-        let other = results + seen + personal > 0 || ui;
-        Ok(json!({ "battles": battles.len(), "logs": logs, "rows": rows, "results": results, "seen": seen, "personal": personal, "ui": ui, "other": other }))
+        let other = results + seen + notes + personal > 0 || ui;
+        Ok(json!({ "battles": battles.len(), "logs": logs, "rows": rows, "results": results, "seen": seen, "notes": notes, "personal": personal, "ui": ui, "other": other }))
+    }
+
+    /// The backup's 玩家备注 merged into the ones here (`Notes::merge`). Returns how many people changed. Notes here
+    /// that cannot be read are not written over. The window reads the file again once told of the import.
+    fn merge_notes(&self, theirs: &[u8]) -> Result<usize> {
+        let Ok(theirs) = Notes::parse(theirs) else { return Ok(0) };
+        let mut mine = Notes::read(&self.data).context("本机的玩家备注读不了")?;
+        let changed = mine.merge(theirs);
+        if changed > 0 {
+            mine.write(&self.data).context("玩家备注没存上")?;
+        }
+        Ok(changed)
     }
 
     /// A file that is not here yet, written whole elsewhere in the data folder and moved in: nothing reads half of it.
@@ -197,14 +218,15 @@ impl Backup {
     }
 
     /// The backup's personal correction for one account takes the place of the one here when it has learned from more
-    /// battles (or there is none here). Returns 1 when it did.
+    /// battles (or there is none here). Returns 1 when it did. One learned under older rules is left out: the
+    /// program would start it afresh anyway.
     fn merge_personal(&self, name: &str, theirs: &[u8]) -> Result<usize> {
-        let learned = |bytes: &[u8]| serde_json::from_slice::<Personal>(bytes).ok().map(|p| (p.pre.n_battles, p.m5.n_battles));
+        let learned = |bytes: &[u8]| personal::parse(bytes).ok().map(|p| (p.pre.n_battles, p.m5.n_battles));
         let Some(their) = learned(theirs) else { return Ok(0) };
         let path = self.data.join(name);
         let mine = match std::fs::read(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            // one that does not parse counts as having learned nothing, as `Personal::read` takes it
+            // one that does not parse, or is from older rules, counts as having learned nothing, as `personal::read` takes it
             read => learned(&read.context("本机的个人修正读不了")?),
         };
         if mine.is_some_and(|mine| mine >= their) {
@@ -303,7 +325,7 @@ mod tests {
     }
 
     fn personal(pre: u64, m5: u64) -> String {
-        json!({ "pre": { "n_battles": pre, "seen": ["x"] }, "m5": { "n_battles": m5 }, "kept": "as it was" }).to_string()
+        json!({ "learned": personal::stamp(), "pre": { "n_battles": pre, "seen": ["x"] }, "m5": { "n_battles": m5 }, "kept": "as it was" }).to_string()
     }
 
     fn run(backup: &Backup, import: bool, zip: &Path) -> Value {
@@ -316,6 +338,7 @@ mod tests {
             (RECENT, &rows(&["20261212_025530", "20261101_000000"], 2.0)),
             (RESULTS, r#"{"20261212_025530":{"result":"win","duration":900}}"#),
             (UI, r#"{"width":900}"#),
+            (NOTES, r#"{"people":{"1":{"tags":["大佬"]}}}"#),
             ("personal-2900000001.json", &personal(3, 2)),
             ("live-log/20261212_025530.jsonl", "{\"battle\":{}}\n"),
             ("live-log/20261213_010203.pack", ""),
@@ -331,10 +354,10 @@ mod tests {
         let zip = data.join("海猴通鉴-备份-20261213.zip");
         let said = run(&backup, false, &zip);
         // three battles: two rows, one of them logged, and one log without a row
-        assert_eq!((said["battles"].as_u64(), said["files"].as_u64(), said["bytes"].as_u64()), (Some(3), Some(6), Some(std::fs::metadata(&zip).unwrap().len())));
+        assert_eq!((said["battles"].as_u64(), said["files"].as_u64(), said["bytes"].as_u64()), (Some(3), Some(7), Some(std::fs::metadata(&zip).unwrap().len())));
         let mut names = Archive::open(std::fs::File::open(&zip).unwrap()).unwrap().names();
         names.sort();
-        assert_eq!(names, [RESULTS, "live-log/20261212_025530.jsonl", "live-log/20261213_010203.pack", "personal-2900000001.json", RECENT, UI]);
+        assert_eq!(names, [RESULTS, "live-log/20261212_025530.jsonl", "live-log/20261213_010203.pack", NOTES, "personal-2900000001.json", RECENT, UI]);
         assert!(!suffixed(&zip, ".part").exists());
         // only a .zip is written, and a failure leaves nothing behind
         assert_eq!(run(&backup, false, &data.join(UI))["error"], "备份要存成 .zip");
@@ -349,9 +372,12 @@ mod tests {
             (RESULTS, r#"{"20261201_000000":{"result":"win","duration":1},"20261202_000000":{"result":"loss","duration":2}}"#),
             (SEEN, "{\"id\":\"20261201_000000\",\"p\":[]}\n{\"id\":\"20261202_000000\",\"p\":[]}\n"),
             (UI, r#"{"width":900}"#),
+            (NOTES, r#"{"people":{"1":{"tags":["海猴"],"text":"他的话"},"2":{"tags":["坑"]}},"custom":["打野王"]}"#),
             ("personal-2900000001.json", &personal(9, 4)),
             ("personal-2900000002.json", &personal(1, 1)),
             ("personal-2900000003.json", &personal(5, 5)),
+            // learned before 2026-12-16, without the owner's own stats: not brought in
+            ("personal-2900000004.json", r#"{"pre":{"n_battles":99},"m5":{"n_battles":99}}"#),
             ("live-log/20261201_000000.jsonl", "theirs 1\n"),
             ("live-log/20261202_000000.jsonl", "theirs 2\n"),
             ("live-log/20261203_000000.jsonl", "theirs 3\n"),
@@ -364,6 +390,7 @@ mod tests {
             (RESULTS, r#"{"20261201_000000":{"result":"draw","duration":7}}"#),
             (SEEN, "{\"id\":\"20261201_000000\",\"p\":[\"mine\"]}"), // cut off: no newline at its end
             (UI, r#"{"width":720}"#),
+            (NOTES, r#"{"people":{"1":{"tags":["大佬"],"text":"我的话"}}}"#),
             ("personal-2900000001.json", &personal(2, 2)),
             ("personal-2900000002.json", &personal(1, 1)),
             ("live-log/20261201_000000.jsonl", "mine 1\n"),
@@ -371,7 +398,7 @@ mod tests {
         ]);
         let said = run(&backup, true, &zip);
         // battle 2 is new to 战绩, battle 3 to 历史; battle 2's log is here in another format
-        assert_eq!(said, json!({ "battles": 2, "logs": 1, "rows": 1, "results": 1, "seen": 1, "personal": 2, "ui": false, "other": true }));
+        assert_eq!(said, json!({ "battles": 2, "logs": 1, "rows": 1, "results": 1, "seen": 1, "notes": 2, "personal": 2, "ui": false, "other": true }));
         let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
         assert_eq!((read("live-log/20261201_000000.jsonl"), read("live-log/20261203_000000.jsonl")), ("mine 1\n".into(), "theirs 3\n".into()));
         assert!(!data.join("live-log/20261202_000000.jsonl").exists());
@@ -379,8 +406,14 @@ mod tests {
         assert_eq!(results, json!({ "20261201_000000": { "result": "draw", "duration": 7 }, "20261202_000000": { "result": "loss", "duration": 2 } }));
         assert_eq!(read(SEEN), "{\"id\":\"20261201_000000\",\"p\":[\"mine\"]}\n{\"id\":\"20261202_000000\",\"p\":[]}\n");
         assert_eq!(read(UI), r#"{"width":720}"#);
+        // his tags gain theirs, their line comes in after his (both files before 小本本); someone new comes in whole
+        let notes = Notes::read(&data).unwrap();
+        let one = notes.get("1").unwrap();
+        assert_eq!((one.tags.clone(), one.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>()), (vec!["大佬".into(), "海猴".into()], vec!["我的话", "他的话"]));
+        assert_eq!((notes.get("2").unwrap().tags.clone(), notes.custom.clone()), (vec!["坑".to_string()], vec!["打野王".to_string()]));
         // the one that learned more, byte for byte; the same count keeps the one here; an account new here comes in
         assert_eq!([read("personal-2900000001.json"), read("personal-2900000002.json"), read("personal-2900000003.json")], [personal(9, 4), personal(1, 1), personal(5, 5)]);
+        assert!(!data.join("personal-2900000004.json").exists());
         // the row here stays as it was, and the server's own copies have the new one without a restart
         let rows_of = |recent: &Recent| recent.rows().iter().map(|r| (r.id.clone(), r.damage)).collect::<Vec<_>>();
         assert_eq!(rows_of(&backup.recent), [("20261201_000000".to_string(), 1.0), ("20261202_000000".to_string(), 2.0)]);
@@ -388,7 +421,7 @@ mod tests {
 
         // the same zip again: nothing comes in, no file changes
         let before = files(&data);
-        assert_eq!(run(&backup, true, &zip), json!({ "battles": 0, "logs": 0, "rows": 0, "results": 0, "seen": 0, "personal": 0, "ui": false, "other": false }));
+        assert_eq!(run(&backup, true, &zip), json!({ "battles": 0, "logs": 0, "rows": 0, "results": 0, "seen": 0, "notes": 0, "personal": 0, "ui": false, "other": false }));
         assert_eq!(files(&data), before);
         assert!(!data.join("backup-import.tmp").exists());
         std::fs::remove_dir_all(&from).unwrap();
@@ -402,6 +435,12 @@ mod tests {
             (RESULTS, r#"{"20261201_000000":{"result":"win","duration":1}}"#),
             (SEEN, "{\"id\":\"20261201_000000\",\"p\":[]}\n"),
             (UI, r#"{"width":900}"#),
+            // as the window writes it, so the merged file is the same byte for byte
+            (NOTES, &{
+                let mut n = Notes::default();
+                n.toggle("1", "a", "大佬", 0);
+                serde_json::to_string_pretty(&n).unwrap()
+            }),
             ("personal-2900000001.json", &personal(9, 4)),
             ("live-log/20261201_000000.jsonl", "theirs 1\n"),
             ("live-log/15.11/20261202_000000.jsonl", ""),
@@ -409,7 +448,7 @@ mod tests {
         let zip = from.join("a.zip");
         run(&theirs, false, &zip);
         let (data, backup) = folder("empty", &[]);
-        assert_eq!(run(&backup, true, &zip), json!({ "battles": 2, "logs": 2, "rows": 2, "results": 1, "seen": 1, "personal": 1, "ui": true, "other": true }));
+        assert_eq!(run(&backup, true, &zip), json!({ "battles": 2, "logs": 2, "rows": 2, "results": 1, "seen": 1, "notes": 1, "personal": 1, "ui": true, "other": true }));
         std::fs::remove_file(&zip).unwrap();
         assert_eq!(files(&data), files(&from));
         assert_eq!(backup.recent.rows(), theirs.recent.rows());
