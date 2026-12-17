@@ -307,6 +307,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamecenter-locate"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "650b53c91425ac181aceaa9375094b9f5574f095dc3b829ee4f3d63a6dc28b02"
+dependencies = [
+ "quick-xml",
+ "serde",
+ "thiserror",
+ "winreg",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -691,6 +703,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,13 +818,13 @@ dependencies = [
  "blowfish",
  "flate2",
  "futures",
+ "gamecenter-locate",
  "radar-model-sys",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "winreg",
 ]
 
 [[package]]
