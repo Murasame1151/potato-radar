@@ -145,7 +145,7 @@ pub fn discover_games() -> Vec<PathBuf> {
 
 fn ranked(listed: Vec<(PathBuf, Source)>) -> Vec<Found> {
     let mut found: Vec<Found> = listed.into_iter().map(|(path, source)| Found { played: last_played(&path), path, source }).collect();
-    found.sort_by(|a, b| b.played.cmp(&a.played)); // stable: equal times keep the listing order
+    found.sort_by_key(|f| std::cmp::Reverse(f.played)); // stable: equal times keep the listing order
     found
 }
 
@@ -189,9 +189,10 @@ fn listed() -> Vec<(PathBuf, Source)> {
             }
         }
     }
+    let install_re = Regex::new(r#"(?i)"installdir"\s+"([^"]+)""#).unwrap();
     for library in steam_libraries() {
         if let Ok(text) = read_text(&library.join("appmanifest_552990.acf"), 256 << 10, false) {
-            if let Some(c) = Regex::new(r#"(?i)"installdir"\s+"([^"]+)""#).unwrap().captures(&text) {
+            if let Some(c) = install_re.captures(&text) {
                 add(library.join("common").join(&c[1]), Source::Steam);
             }
         }
@@ -224,15 +225,17 @@ pub fn latest_arena(game: &Path) -> Option<(PathBuf, SystemTime)> {
     newest(&game.join("replays"), "tempArenaInfo.json").into_iter().chain(in_profile).max_by_key(|(_, time)| *time)
 }
 
-/// The replay the game is writing for the battle of `arena`, its tempArenaInfo.json: temp.wowsreplay beside it, or,
-/// for an arena file in `profile`, the newest one under the game's `replays`.
+const TEMP_REPLAYS: [&str; 2] = ["temp.wowsreplay", "temp.korablireplay"];
+
+/// The replay the game is writing for the battle of `arena`, its tempArenaInfo.json: temp.wowsreplay (Lesta's
+/// temp.korablireplay) beside it, or, for an arena file in `profile`, the newest one under the game's `replays`.
 pub fn live_replay(arena: &Path) -> PathBuf {
-    let beside = arena.with_file_name("temp.wowsreplay");
-    if beside.exists() {
+    if let Some(beside) = TEMP_REPLAYS.iter().map(|n| arena.with_file_name(n)).find(|f| f.exists()) {
         return beside;
     }
     let replays = arena.parent().and_then(Path::parent).map(|game| game.join("replays"));
-    replays.and_then(|dir| newest(&dir, "temp.wowsreplay")).map_or(beside, |(file, _)| file)
+    let newest = replays.and_then(|dir| TEMP_REPLAYS.iter().filter_map(|n| newest(&dir, n)).max_by_key(|(_, time)| *time));
+    newest.map_or_else(|| arena.with_file_name(TEMP_REPLAYS[0]), |(file, _)| file)
 }
 
 /// The newest file called `name` in `dir` and below.
@@ -251,7 +254,7 @@ fn newest(dir: &Path, name: &str) -> Option<(PathBuf, SystemTime)> {
                 scan(&entry.path(), name, depth + 1, visited, best);
             } else if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
                 if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
-                    if best.as_ref().map_or(true, |(_, t)| time > *t) {
+                    if best.as_ref().is_none_or(|(_, t)| time > *t) {
                         *best = Some((entry.path(), time));
                     }
                 }
@@ -353,6 +356,17 @@ mod tests {
         assert_eq!(found, Some(profile.join("tempArenaInfo.json")));
         assert_eq!(live, replays.join("temp.wowsreplay"));
         assert_eq!(usual, game.join("replays").join("temp.wowsreplay"));
+    }
+
+    /// Lesta's client writes temp.korablireplay (a player's replays folder, 2026-12-18).
+    #[test]
+    fn lesta_writes_its_own_temp_replay() {
+        let replays = std::env::temp_dir().join(format!("potato-radar-lesta-temp-{}", std::process::id())).join("replays");
+        fs::create_dir_all(&replays).unwrap();
+        fs::File::create(replays.join("temp.korablireplay")).unwrap();
+        let live = live_replay(&replays.join("tempArenaInfo.json"));
+        fs::remove_dir_all(replays.parent().unwrap()).unwrap();
+        assert_eq!(live, replays.join("temp.korablireplay"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Where the live win probability of a battle swung, and what caused each swing (user, 2026-12-12: "能不能及时复盘
 //!
-//! A swing = the probability moved by `THRESHOLD` or more within `WINDOW` seconds; swings that touch and go the same
-//! way are one. Its move is booked frame by frame: to the ship that vanished in the frame (and to the score for the
+//! A swing = the probability moved by `THRESHOLD` or more within `WINDOW` seconds, from the last second before it moved
+//! to the furthest it got; swings that touch and go the same way are one, none ends in the first two minutes. Its move is booked frame by frame: to the ship that vanished in the frame (and to the score for the
 //! sinking, which lands a second later), to the zone that changed hands, to the ships that lost health (by the
 //! model's own `per_bar`, capped at the frame's move), the rest to nobody.
 use super::decoder::Zone;
@@ -100,6 +100,8 @@ struct Step {
     score: [i64; 2],
     /// Our pick-ups less theirs in the step: above 0 we took more.
     picked: i64,
+    /// The same, all of the battle's up to the step's end: those of the first two minutes move the number only at 2:00.
+    held: i64,
 }
 
 fn key(s: &ShipWeight) -> Ship {
@@ -128,14 +130,14 @@ fn steps(fr: &[&Frame]) -> Vec<Step> {
             }
         }
         let score = [0, 1].map(|i| b.score[i].unwrap_or(0) - a.score[i].unwrap_or(0));
-        let picked = match (a.picks, b.picks, b.my_team) {
+        let (picked, held) = match (a.picks, b.picks, b.my_team) {
             (Some(x), Some(y), Some(t @ (0 | 1))) => {
                 let d = [y[0] - x[0], y[1] - x[1]];
-                d[t as usize] - d[1 - t as usize]
+                (d[t as usize] - d[1 - t as usize], y[t as usize] - y[1 - t as usize])
             }
-            _ => 0,
+            _ => (0, 0),
         };
-        Step { t0: a.sec.unwrap_or(0), t1: b.sec.unwrap_or(0), dp: b.p.unwrap_or(0.0) - a.p.unwrap_or(0.0), p1: b.p.unwrap_or(0.0), sinks, zones, hp, score, picked }
+        Step { t0: a.sec.unwrap_or(0), t1: b.sec.unwrap_or(0), dp: b.p.unwrap_or(0.0) - a.p.unwrap_or(0.0), p1: b.p.unwrap_or(0.0), sinks, zones, hp, score, picked, held }
     }).collect()
 }
 
@@ -151,16 +153,33 @@ fn spans(first_p: f64, st: &[Step]) -> Vec<(i64, i64, f64, f64)> {
         }
         grid.push(cur);
     }
-    let mut out: Vec<(i64, i64, bool)> = Vec::new();
+    // x lies beyond y going up (or down)
+    let further = |x: f64, y: f64, up: bool| if up { x > y } else { x < y };
+    let mut out: Vec<(usize, usize, bool)> = Vec::new(); // by index into the grid
     for i in 0..grid.len() {
         let Some(w) = (1..=WINDOW as usize).find(|w| i + w < grid.len() && (grid[i + w] - grid[i]).abs() >= THRESHOLD) else { continue };
-        let (a, b, up) = (first + i as i64, first + (i + w) as i64, grid[i + w] > grid[i]);
-        match out.last_mut() {
-            Some(last) if last.2 == up && a <= last.1 => last.1 = last.1.max(b),
+        let (c, up) = (i + w, grid[i + w] > grid[i]);
+        // from the last second before it moves (not up to `WINDOW` earlier: the health before a sinking read 10 s
+        // early made a sinking 被秒) to the furthest it gets within the window (not where it first passed `THRESHOLD`)
+        let a = (i..=c).fold(i, |a, k| if further(grid[k], grid[a], up) { a } else { k });
+        let b = (c..=(i + WINDOW as usize).min(grid.len() - 1)).fold(c, |b, k| if further(grid[k], grid[b], up) { k } else { b });
+        // one with the last swing its way it touches, even across a turn the other way inside it: merged with the
+        // previous one only, a fall with a rebound in it came out as two, the sinking in both (user, 2026-12-18:
+        // "同一个船出现了两次")
+        match out.iter_mut().rev().find(|s| s.2 == up) {
+            Some(s) if a <= s.1 => {
+                if further(grid[b], grid[s.1], up) {
+                    s.1 = b;
+                }
+            }
             _ => out.push((a, b, up)),
         }
     }
-    out.into_iter().map(|(a, b, _)| (a, b, grid[(a - first) as usize], grid[(b - first) as usize])).collect()
+    // the first two minutes show the pre-battle number, which moves only as the players' stats come in
+    out.retain(|s| first + s.1 as i64 >= QUIET_S);
+    // in order of their end, which the replay's chips and 为什么跳 go by
+    out.sort_by_key(|s| s.1);
+    out.into_iter().map(|(a, b, _)| (first + a as i64, first + b as i64, grid[a], grid[b])).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -174,62 +193,81 @@ enum Part {
     Pick(bool),
 }
 
-fn book(parts: &mut Vec<(Part, f64)>, part: Part, v: f64) {
-    match parts.iter_mut().find(|(p, _)| *p == part) {
-        Some((_, sum)) => *sum += v,
-        None => parts.push((part, v)),
+/// A cause: its part of the move and the first step it was booked in.
+type Booked = (Part, f64, usize);
+
+fn book(parts: &mut Vec<Booked>, part: Part, v: f64, step: usize) {
+    match parts.iter_mut().find(|(p, _, _)| *p == part) {
+        Some((_, sum, first)) => (*sum, *first) = (*sum + v, (*first).min(step)),
+        None => parts.push((part, v, step)),
     }
 }
 
 /// (each cause's part of the move in the seconds a..b, in the order they first appear; the part booked to nobody).
-fn causes(st: &[Step], a: i64, b: i64) -> (Vec<(Part, f64)>, f64) {
-    let (mut parts, mut rest): (Vec<(Part, f64)>, f64) = (Vec::new(), 0.0);
-    let mut add = |part: Part, v: f64| book(&mut parts, part, v);
-    let mut sunk: Option<(i64, Vec<Ship>)> = None;
-    for t in st {
-        if !t.sinks.is_empty() {
-            sunk = Some((t.t1, t.sinks.iter().map(|s| s.0).collect()));
-        }
+fn causes(st: &[Step], a: i64, b: i64) -> (Vec<Booked>, f64) {
+    let (mut parts, mut rest): (Vec<Booked>, f64) = (Vec::new(), 0.0);
+    // ships sunk within the last `SCORE_S`, whose score may still land: (second, ship, what the sinking was worth)
+    let mut sunk: Vec<(i64, Ship, f64)> = Vec::new();
+    for (step, t) in st.iter().enumerate() {
+        sunk.retain(|s| t.t1 - s.0 <= SCORE_S);
+        sunk.extend(t.sinks.iter().map(|(k, w)| (t.t1, *k, *w)));
         if t.t1 <= a || t.t1 > b {
             continue;
         }
-        let events: Vec<(Part, f64)> = t.sinks.iter().map(|(k, w)| (Part::Sink(*k), w.abs() + 1e-6)).chain(t.zones.iter().map(|(i, w)| (Part::Zone(*i), w.unwrap_or(0.0).abs() + 1e-6))).collect();
+        let mut add = |part: Part, v: f64| book(&mut parts, part, v, step);
+        // a sinking or a zone goes the step's way, or its worth is unknown (a zone turned neutral); every one when none
+        // does: an ally and an enemy sunk in one step were both booked the step's fall, the enemy the larger part
+        let all: Vec<(Part, f64, Option<f64>)> = t.sinks.iter().map(|(k, w)| (Part::Sink(*k), w.abs() + 1e-6, Some(*w))).chain(t.zones.iter().map(|(i, w)| (Part::Zone(*i), w.unwrap_or(0.0).abs() + 1e-6, *w))).collect();
+        let with: Vec<_> = all.iter().filter(|e| e.2.is_none_or(|w| w * t.dp >= 0.0)).collect();
+        let events = if with.is_empty() { all.iter().collect() } else { with };
         let lost: f64 = t.hp.iter().map(|h| h.1).sum();
-        let scored = t.score.iter().any(|d| *d >= 15) || t.score.iter().any(|d| *d <= -10);        if !events.is_empty() {
+        let scored = t.score.iter().any(|d| *d >= 15) || t.score.iter().any(|d| *d <= -10);
+        // the score lands for the ships sunk just before that go its way, each once: only the last step's sinkings
+        // were kept, so two sunk a second apart had the first one's score booked to the second
+        let scorers: Vec<Ship> = if scored { sunk.iter().filter(|s| s.0 < t.t1 && s.2 * t.dp > 0.0).map(|s| s.1).collect() } else { Vec::new() };
+        let switch = if t.t0 < QUIET_S && QUIET_S <= t.t1 { Some(Part::Start) } else if t.t0 < M5_S && M5_S <= t.t1 { Some(Part::M5) } else { None };
+        if !events.is_empty() {
             let whole: f64 = events.iter().map(|e| e.1).sum();
-            for (part, w) in events {
-                add(part, t.dp * w / whole);
+            for (part, w, _) in events {
+                add(*part, t.dp * w / whole);
             }
-        } else if let Some((_, ships)) = sunk.as_ref().filter(|s| scored && t.t1 - s.0 <= SCORE_S) {
-            for k in ships {
-                add(Part::Sink(*k), t.dp / ships.len() as f64);
+        } else if !scorers.is_empty() {
+            for k in &scorers {
+                add(Part::Sink(*k), t.dp / scorers.len() as f64);
             }
-        } else if t.picked != 0 {
+            sunk.retain(|s| !scorers.contains(&s.1));
+        } else if t.picked != 0 && (t.picked > 0) == (t.dp > 0.0) {
             add(Part::Pick(t.picked > 0), t.dp);
-        } else if t.t0 < QUIET_S && QUIET_S <= t.t1 {
-            add(Part::Start, t.dp);
-        } else if t.t0 < M5_S && M5_S <= t.t1 {
-            add(Part::M5, t.dp);
+        } else if switch == Some(Part::Start) && t.held != 0 && (t.held > 0) == (t.dp > 0.0) {
+            // smooth since the pre-battle number fades out over a minute: they are what moved it
+            add(Part::Pick(t.held > 0), t.dp);
         } else if !t.hp.is_empty() && lost * t.dp > 0.0 {
             let with_it: f64 = t.hp.iter().filter(|h| h.1 * t.dp > 0.0).map(|h| h.1.abs()).sum();
             let share = (lost.abs() / t.dp.abs()).min(1.0);
             for (k, v) in t.hp.iter().filter(|h| h.1 * t.dp > 0.0) {
                 add(Part::Health(*k), t.dp * share * v.abs() / with_it);
             }
-            rest += t.dp * (1.0 - share);
+            // at 2:00 and 5:00 what the health does not cover is the model switching (logs from before the switches
+            // faded in, 2026-12-15); the switch came first and took a health loss of that second whole
+            match switch {
+                Some(part) => add(part, t.dp * (1.0 - share)),
+                None => rest += t.dp * (1.0 - share),
+            }
+        } else if let Some(part) = switch {
+            add(part, t.dp);
         } else {
             rest += t.dp;
         }
     }
     // a ship that lost health and then sank: one cause
-    let sinks: Vec<Ship> = parts.iter().filter_map(|(p, _)| if let Part::Sink(k) = p { Some(*k) } else { None }).collect();
-    let mut out: Vec<(Part, f64)> = Vec::new();
-    for (part, v) in parts {
+    let sinks: Vec<Ship> = parts.iter().filter_map(|(p, _, _)| if let Part::Sink(k) = p { Some(*k) } else { None }).collect();
+    let mut out: Vec<Booked> = Vec::new();
+    for (part, v, step) in parts {
         let part = match part {
             Part::Health(k) if sinks.contains(&k) => Part::Sink(k),
             other => other,
         };
-        book(&mut out, part, v);
+        book(&mut out, part, v, step);
     }
     (out, rest)
 }
@@ -249,15 +287,20 @@ pub fn swings(frames: &[Frame]) -> Vec<Swing> {
     spans(first.p.unwrap_or(0.0), &st).into_iter().map(|(a, b, p0, p1)| {
         let (parts, rest) = causes(&st, a, b);
         let total: f64 = parts.iter().map(|p| p.1).sum::<f64>() + rest;
-        let mut named: Vec<&(Part, f64)> = parts.iter().filter(|p| p.1 * total > 0.0 && p.1.abs() >= SHARE * total.abs()).collect();
+        let mut named: Vec<&Booked> = parts.iter().filter(|p| p.1 * total > 0.0 && p.1.abs() >= SHARE * total.abs()).collect();
         named.sort_by(|x, y| y.1.abs().total_cmp(&x.1.abs()));
-        let end = fr.iter().find(|f| f.sec >= Some(b)).unwrap_or(first);
+        // the last frame of the swing's last second, as `at`: the first one had a zone taken in it still neutral
+        let end = fr.iter().rev().find(|f| f.sec <= Some(b)).unwrap_or(first);
         let mine = end.my_team.unwrap_or(0).clamp(0, 1) as usize;
-        let causes = named.into_iter().take(CAUSES).map(|(part, points)| {
+        let causes = named.into_iter().take(CAUSES).map(|(part, points, step)| {
             let blank = Cause { kind: Kind::Start, account: None, ally: None, ship: None, zone: None, owner: None, hp: None, seen: None, points: *points };
             match *part {
                 Part::Sink(k) | Part::Health(k) => {
-                    let ((before, seen), after) = (at(k, a), at(k, b).0);
+                    // as it was before the first step booked to it: read at the swing's start it was up to `WINDOW`
+                    // seconds old when the number crept first, and a ship shot down to a quarter was 被秒 (fr[step]
+                    // is that step's first frame; a ship already gone there had its score land in the swing)
+                    let before = fr[*step].ship_weights.iter().find(|s| key(s) == k).map_or_else(|| at(k, a), |s| (s.hp, s.seen));
+                    let ((before, seen), after) = (before, at(k, b).0);
                     Cause { kind: if matches!(part, Part::Sink(_)) { Kind::Sink } else { Kind::Health }, account: k.0, ally: Some(k.1), ship: k.2, hp: Some((before, after)), seen: Some(seen), ..blank }
                 }
                 Part::Zone(i) => {
@@ -327,5 +370,119 @@ mod tests {
         let mut calm = vec![frame(0, 0.5, [300, 300], -1, both(1.0)), frame(60, 0.53, [300, 300], -1, both(1.0))];
         calm[0].stage = Some(1);
         assert!(swings(&calm).is_empty());
+    }
+
+    fn at(sec: i64, p: f64, ships: Vec<ShipWeight>) -> Frame {
+        frame(sec, p, [300, 300], -1, ships)
+    }
+
+    fn sinks_of(found: &[Swing], account: i64) -> usize {
+        found.iter().filter(|s| s.causes.iter().any(|c| c.kind == Kind::Sink && c.account == Some(account))).count()
+    }
+
+    /// A fall with a rebound inside it, the ally sunk at its end: one swing has the sinking, and the swings come in
+    /// the order of their end (user, 2026-12-18: "同一个船出现了两次", AL蒙彼利埃 at 10:35 in two rows).
+    #[test]
+    fn a_fall_with_a_rebound_in_it_names_the_sinking_once() {
+        let two = || vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2)];
+        let found = swings(&[at(600, 0.80, two()), at(601, 0.78, two()), at(602, 0.87, two()), at(603, 0.70, vec![ship(2, false, 1.0, 0.2)]), at(640, 0.70, vec![ship(2, false, 1.0, 0.2)])]);
+        assert_eq!(sinks_of(&found, 1), 1, "{found:?}");
+        assert!(found.windows(2).all(|w| w[0].to <= w[1].to), "{found:?}");
+    }
+
+    /// The score for a sinking lands a second after it and takes the number further: the swing runs on to it.
+    #[test]
+    fn a_swing_ends_where_it_got_furthest() {
+        let found = swings(&[
+            at(200, 0.50, vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2)]),
+            at(201, 0.59, vec![ship(1, true, 1.0, -0.2)]),
+            frame(202, 0.66, [345, 300], -1, vec![ship(1, true, 1.0, -0.2)]),
+            frame(240, 0.66, [345, 300], -1, vec![ship(1, true, 1.0, -0.2)]),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].from, found[0].to, found[0].p1), (200, 202, 0.66));
+    }
+
+    /// The number stands still for ten seconds while an enemy is lit and shot down to a quarter, then he is sunk: the
+    /// swing starts the second before, with his health then; and two sinkings ten calm seconds apart are two swings.
+    #[test]
+    fn a_swing_starts_when_the_number_moves() {
+        let foe = |hp: f64, seen: bool| ShipWeight { seen, ..ship(2, false, hp, 0.2) };
+        let mut frames = vec![at(200, 0.50, vec![foe(1.0, false)]), at(202, 0.50, vec![foe(0.95, true)]), at(206, 0.50, vec![foe(0.25, true)])];
+        frames.extend([at(210, 0.60, vec![]), at(240, 0.60, vec![])]);
+        // an empty list of ships is no list: the sinking needs another ship left
+        frames.iter_mut().for_each(|f| f.ship_weights.push(ship(1, true, 1.0, -0.2)));
+        let found = swings(&frames);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].from, found[0].causes[0].kind, found[0].causes[0].hp, found[0].causes[0].seen), (209, Kind::Sink, Some((0.25, 0.0)), Some(true)), "{found:?}");
+        let (a, b) = (|| ship(1, true, 1.0, -0.2), |id: i64| ship(id, false, 1.0, 0.1));
+        let found = swings(&[at(200, 0.50, vec![a(), b(2), b(3)]), at(205, 0.60, vec![a(), b(3)]), at(214, 0.60, vec![a(), b(3)]), at(215, 0.70, vec![a()]), at(250, 0.70, vec![a()])]);
+        assert_eq!((found.len(), sinks_of(&found, 2), sinks_of(&found, 3)), (2, 1, 1), "{found:?}");
+    }
+
+    /// A zone taken in a second with two frames: the zone and the score are those of its last frame.
+    #[test]
+    fn a_zone_taken_is_read_from_the_last_frame_of_the_second() {
+        let ships = || vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2)];
+        let found = swings(&[frame(390, 0.50, [880, 500], -1, ships()), frame(400, 0.50, [880, 500], -1, ships()), frame(400, 0.62, [920, 500], 0, ships()), frame(430, 0.62, [920, 500], 0, ships())]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].causes[0].kind, found[0].causes[0].owner, found[0].score), (Kind::Zone, Some("ally"), [Some(920), Some(500)]));
+    }
+
+    /// What happened in a step against its move takes none of it: an ally and an enemy sunk at once in a fall, the
+    /// score of an enemy sunk just before landing as an ally loses half his health, a pick-up of ours in a fall.
+    #[test]
+    fn a_cause_against_the_move_is_not_named() {
+        let found = swings(&[at(400, 0.60, vec![ship(1, true, 1.0, -0.10), ship(2, false, 1.0, 0.12), ship(3, false, 1.0, 0.1)]), at(401, 0.51, vec![ship(3, false, 1.0, 0.1)]), at(440, 0.51, vec![ship(3, false, 1.0, 0.1)])]);
+        assert_eq!((sinks_of(&found, 1), sinks_of(&found, 2)), (1, 0), "{found:?}");
+        let found = swings(&[
+            at(400, 0.60, vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.02)]),
+            at(401, 0.61, vec![ship(1, true, 1.0, -0.2)]),
+            frame(402, 0.51, [345, 300], -1, vec![ship(1, true, 0.5, -0.2)]),
+            frame(440, 0.51, [345, 300], -1, vec![ship(1, true, 0.5, -0.2)]),
+        ]);
+        assert_eq!((found.len(), found[0].causes[0].kind, found[0].causes[0].account), (1, Kind::Health, Some(1)), "{found:?}");
+        let mut frames = vec![at(400, 0.60, vec![ship(1, true, 1.0, -0.2)]), at(401, 0.50, vec![ship(1, true, 0.5, -0.2)]), at(440, 0.50, vec![ship(1, true, 0.5, -0.2)])];
+        frames.iter_mut().zip([[0, 0], [1, 0], [1, 0]]).for_each(|(f, p)| f.picks = Some(p));
+        let found = swings(&frames);
+        assert_eq!((found.len(), found[0].causes[0].kind), (1, Kind::Health), "{found:?}");
+    }
+
+    /// An ally sunk, then an enemy a second later, then the ally's score lands: the fall is the ally's.
+    #[test]
+    fn a_score_lands_for_the_ship_it_is_for() {
+        let (a, b, c) = (ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2), ship(3, false, 1.0, 0.1));
+        let found = swings(&[
+            at(398, 0.60, vec![a.clone(), b.clone(), c.clone()]),
+            at(400, 0.58, vec![b.clone(), c.clone()]),
+            at(401, 0.60, vec![c.clone()]),
+            frame(402, 0.48, [300, 345], -1, vec![c.clone()]),
+            frame(440, 0.48, [300, 345], -1, vec![c]),
+        ]);
+        let fall = found.iter().find(|s| s.p1 < s.p0).unwrap();
+        assert_eq!((fall.causes[0].kind, fall.causes[0].account), (Kind::Sink, Some(1)), "{found:?}");
+    }
+
+    /// The model switches fade in over a minute, so 2:00 and 5:00 are smooth: a health loss there is the health's, and
+    /// in Arms Race the first two minutes' pick-ups, which move the number at 2:00, are named; a jump with nothing on
+    /// the water at 2:00 is still the switch (logs from before the fades).
+    #[test]
+    fn the_model_switches_take_only_what_nothing_else_explains() {
+        let ally = |hp: f64| vec![ship(1, true, hp, -0.2), ship(2, false, 1.0, 0.2)];
+        let found = swings(&[at(290, 0.60, ally(1.0)), at(299, 0.60, ally(1.0)), at(300, 0.50, ally(0.5)), at(340, 0.50, ally(0.5))]);
+        assert_eq!((found.len(), found[0].causes[0].kind), (1, Kind::Health), "{found:?}");
+        let mut frames = vec![at(100, 0.50, ally(1.0)), at(119, 0.50, ally(1.0)), at(120, 0.60, ally(1.0)), at(160, 0.60, ally(1.0))];
+        frames.iter_mut().for_each(|f| f.picks = Some([2, 0]));
+        let found = swings(&frames);
+        assert_eq!((found.len(), found[0].causes[0].kind, found[0].causes[0].ally), (1, Kind::Pick, Some(true)), "{found:?}");
+        frames.iter_mut().for_each(|f| f.picks = None);
+        assert_eq!(swings(&frames)[0].causes[0].kind, Kind::Start);
+    }
+
+    /// The pre-battle number moving in the first two minutes, as the players' stats come in, is no swing.
+    #[test]
+    fn nothing_swings_in_the_first_two_minutes() {
+        let ships = || vec![ship(1, true, 1.0, -0.2), ship(2, false, 1.0, 0.2)];
+        assert!(swings(&[at(0, 0.50, ships()), at(8, 0.40, ships()), at(60, 0.40, ships()), at(130, 0.40, ships())]).is_empty());
     }
 }

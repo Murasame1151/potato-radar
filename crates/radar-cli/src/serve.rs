@@ -117,8 +117,10 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         let expected = expected.clone();
         // the first sync reads every replay (seconds): on its own thread, requests meanwhile get the rows already on disk
         {
-            let (store, replays, logs) = (store.clone(), replays.clone(), logs.clone());
+            let (store, replays, logs, table) = (store.clone(), replays.clone(), logs.clone(), table.clone());
             std::thread::spawn(move || {
+                // once: what an older version kept by the header alone, before the sync reads the stats from it
+                history::recheck_modes(&logs, &replays, &table);
                 store.sync(&mut store.store.lock().unwrap(), &replays, &logs);
                 store.ready.store(true, Ordering::Release);
             });
@@ -147,8 +149,8 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 "/backup/import" => true,
                 // 录像回放 (实验): the body is the replay's path
                 "/replay-view" => {
-                    let (cfg, file) = (viewing.clone(), PathBuf::from(body));
-                    return Some(Box::new(move || import::view(cfg.get(), &file)));
+                    let (cfg, file, relay) = (viewing.clone(), PathBuf::from(body), cached.clone());
+                    return Some(Box::new(move || import::view(cfg.get(), relay.as_deref(), &file)));
                 }
                 _ => return None,
             };
@@ -281,7 +283,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let plans = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型，用原来的赛前模型: {e:#}")).ok();
     let blame = live::model::Blame::load();
     {
-        let cfg = Arc::new(import::Cfg { data: data.into(), models: models.clone(), region, opts, personal, replays, plans: plans.clone(), blame: blame.clone() });
+        let cfg = Arc::new(import::Cfg { data: data.into(), models: models.clone(), region, opts, personal, replays, plans, blame });
         let _ = viewing.set(cfg.clone());
         // the personal correction's battles without seats get their players looked up: stats alone, whatever 设置 has on
         if let Some(l) = &learner {

@@ -259,7 +259,3 @@ pub fn long(t: Table, n: usize, win_h: Option<f64>) -> bool {
 pub fn more(t: Table, n: usize, open: bool) -> String {
     if open { "收起 ▴".into() } else { format!("展开全部 {n} {} ▾", if t == Table::Ships { "条" } else { "局" }) }
 }
-/// The history's own scroll region, never taller than what the window leaves under the heading.
-pub fn hist_height(win_h: Option<f64>, notice: bool) -> f64 {
-    win_h.map_or(489.0, |h| (h - 160.0 - if notice { 40.0 } else { 0.0 }).max(180.0))
-}

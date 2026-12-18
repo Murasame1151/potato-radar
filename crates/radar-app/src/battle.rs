@@ -58,9 +58,19 @@ pub struct ShipStats {
     pub battles: f64,
     pub win_rate: Option<f64>,
     pub avg_damage: Option<f64>,
+    /// `avg_damage` over the ship's expected damage, raw (missing in logs before 2026-12-18).
+    #[serde(default)]
+    pub damage_ratio: Option<f64>,
     /// The damage over the server's average for the ship, shrunk towards the account's.
     #[serde(default)]
     pub damage_ratio_adj: Option<f64>,
+}
+
+impl ShipStats {
+    /// What colours the shown average damage: the raw ratio, the shrunk one for logs that predate it.
+    pub fn raw_ratio(&self) -> Option<f64> {
+        self.damage_ratio.or(self.damage_ratio_adj)
+    }
 }
 
 /// What is missing is false: battles logged before 2026-12-12 have `seal_club` and none of the three new marks.
@@ -249,7 +259,13 @@ pub struct ShipWeight {
     pub ally: bool,
     pub hp: f64,
     pub seen: bool,
+    /// None in an operation, which has no model: worth nothing there.
+    #[serde(deserialize_with = "none_is_zero")]
     pub dp: f64,
+}
+
+fn none_is_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
 }
 
 #[derive(Deserialize, Clone)]
@@ -868,5 +884,16 @@ mod tests {
         assert!(is_ship_name("維托里奧·維內托"));
         assert_eq!(crate::lang::t("敌方 維托里奧·維內托 血量 80%→10%(刚点亮)"), "敵方 維托里奧·維內托 血量 80%→10%(剛點亮)");
         crate::lang::set(Lang::Zh);
+    }
+
+    /// An operation has no model: its frames carry no worth for the ships (`radar-cli watch` on an operation replay,
+    /// 2026-12-18), and a frame that did not read was no frame, the damage standing still all battle.
+    #[test]
+    fn a_frame_without_the_ships_worth_still_reads() {
+        let line = r#"{"clock":300.5,"live":{"sec":280,"my_team":0,"p":null,"risk":null,"score":[null,null],"own":null,"zone_weights":[],
+            "players":[{"account":-3155687842,"band":null,"blame":null,"credit":0,"damage":0,"due":null,"exact":false,"ratio":null,"sunk":null}],
+            "ship_weights":[{"account":2009716432,"ally":true,"dp":null,"hp":0.53,"per_bar":null,"seen":true,"ship":3434526416}]}}"#;
+        let f: Frame = serde_json::from_str(line).unwrap();
+        assert_eq!((f.live.ship_weights[0].dp, f.live.players[0].account), (0.0, -3155687842));
     }
 }

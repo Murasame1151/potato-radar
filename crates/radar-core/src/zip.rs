@@ -228,7 +228,7 @@ impl<R: Read + Seek> Archive<R> {
         }
         let skip = u64::from(u16_le(&lh[26..28])) + u64::from(u16_le(&lh[28..30]));
         let data_start = u64::from(e.local_offset) + 30 + skip;
-        if data_start.checked_add(u64::from(e.comp_size)).map_or(true, |end| end > self.file_len) {
+        if data_start.checked_add(u64::from(e.comp_size)).is_none_or(|end| end > self.file_len) {
             bail!("zip entry data exceeds file length: {name}");
         }
         self.file.seek(SeekFrom::Start(data_start))?;

@@ -139,6 +139,16 @@
 "WGブラックリスト確定、絶望超えて笑う",
 "WG把你列黑名單了，絕望到想笑"
 ],
+"读到了，但 mod 没删掉：先导入，再关游戏到 设置 → 主播模式 点「删除 mod」": [
+"Read, but the mod could not be removed: import first, then close the game and click “Remove mod” by Streamer Mode in Settings",
+"読み込みましたが mod を削除できませんでした：先に取り込んでから、ゲームを閉じて 設定 → 配信モード の「MOD を削除」を押してください",
+"讀到了，但 mod 沒刪掉：先匯入，再關遊戲到 設定 → 主播模式 點「刪除 mod」"
+],
+"读到名单后插件自动删掉(开着主播模式时留给主播模式用)，下次导入要重新装。": [
+"Once the list is read the plugin removes itself (kept for Streamer Mode while that is on); the next import installs it again.",
+"リストを読み込んだらプラグインは自動で削除されます(配信モードがオンの間は配信モード用に残します)。次に取り込むときはもう一度入れます。",
+"讀到名單後插件自動刪掉(開著主播模式時留給主播模式用)，下次匯入要重新裝。"
+],
 "mod 已装好，还没读到名单：重启游戏、进港后再点一次": [
 "Mod is in, no list read yet: restart the game, get to port, then click again",
 "mod は入っていますがまだリストを読めていません：ゲームを再起動して母港に入ってからもう一度",
@@ -373,6 +383,11 @@
 "{} stats unavailable",
 "{} 名の戦績取得失敗",
 "{} 人水表沒查到"
+],
+"{} 人没查到（{}）": [
+"{} players not found ({})",
+"{} 人が見つからない（{}）",
+"{} 人沒查到（{}）"
 ],
 "{} 周{}": [
 "{} {}",
@@ -1073,6 +1088,31 @@
 "Sat",
 "土",
 "六"
+],
+"修复了导入黑名单/主播模式导致的游戏卡顿bug": [
+"Fixed the game stutter caused by importing the blacklist / Streamer Mode",
+"ブラックリスト取り込み/配信モードによるゲームのカクつきを修正しました",
+"修復了匯入黑名單/主播模式導致的遊戲卡頓bug"
+],
+"「主播模式」已关闭，需要的请在 设置 里重新打开": [
+"Streamer Mode has been turned off; turn it back on in Settings if you need it",
+"「配信モード」をオフにしました。必要なら 設定 で再度オンにしてください",
+"「主播模式」已關閉，需要的請在 設定 裡重新打開"
+],
+"删除失败，游戏开着请先关游戏": [
+"Couldn't remove it; close the game first if it's running",
+"削除できませんでした。ゲーム起動中なら先に終了してください",
+"刪除失敗，遊戲開著請先關遊戲"
+],
+"删除 mod": [
+"Remove mod",
+"MOD を削除",
+"刪除 mod"
+],
+"把海猴通鉴装进游戏的只读好友 mod 全部删掉，主播模式和小本本装的都删，主播模式也随之关掉。正开着的游戏要重启后才不再加载它。": [
+"Removes the read-only friends mod this app put into the game, both the one Streamer Mode installed and the one the Notebook installed, and turns Streamer Mode off. A game that is running stops loading it only after a restart.",
+"このアプリがゲームに入れた読み取り専用のフレンド MOD を、配信モード用・メモ帳用ともすべて削除し、配信モードもオフにします。起動中のゲームは再起動するまで読み込んだままです。",
+"把海猴通鑑裝進遊戲的唯讀好友 mod 全部刪掉，主播模式和小本本裝的都刪，主播模式也隨之關掉。正開著的遊戲要重啟後才不再載入它。"
 ],
 "关掉后船名全部显示英文。": [
 "When off, ship names show in English.",
@@ -2049,6 +2089,16 @@
 "メモ帳",
 "小本本"
 ],
+"帮助": [
+"Help",
+"ヘルプ",
+"說明"
+],
+"点问题看答案": [
+"Click a question for its answer",
+"質問をクリックすると答えが出ます",
+"點問題看答案"
+],
 "小窗": [
 "Mini",
 "簡易",
@@ -2118,6 +2168,11 @@
 "Quota {}",
 "達成 {}",
 "已打夠 {}"
+],
+"已打开，{m}": [
+"Opened; {m}",
+"開きました：{m}",
+"已打開，{m}"
 ],
 "已是最新": [
 "Up to date",
@@ -3779,10 +3834,10 @@
 "記録済ランダム戦の通算集計。敗因帯は敗戦で勝率を最も落とした時間帯（序盤5分・終盤1/5・それ以外中盤）。逆風はマッチ運−10%以下で最多勝の艦。苦手マップは4戦以上で最低勝率。",
 "統計所有紀錄的隨機戰。常輸看敗局掉勝率最多的階段：前5分鐘開局，最後五分之一收官，中間中盤。逆風能翻是分房優劣−10%以下贏最多的船。苦手地圖是至少4場裡勝率最低的圖。"
 ],
-"综合分满2100，达到大佬平均档。硬实力很强，在敌方优先盯防集火，在我方值得配合。": [
-"PR 2100+ (Unicum tier). Strong player—prioritize tracking and focusing on the enemy team, or play with them as an ally.",
-"総合PR 2100以上のユニカム帯。実力が高く、敵なら優先して警戒・集中砲火、味方なら連携したい相手。",
-"綜合分滿2100，達到紫表水準。硬實力很強，在敵方優先盯防集火，在我方值得配合。"
+"综合分满2100且单排胜率满52%（无单排看总胜率）。硬实力很强，在敌方优先盯防集火，在我方值得配合。": [
+"PR 2100+ and 52%+ solo WR (overall WR if no solo games). Strong player—prioritize tracking and focusing on the enemy team, or play with them as an ally.",
+"総合PR 2100以上かつソロ勝率52%以上（ソロ未経験は通算勝率）。実力が高く、敵なら優先して警戒・集中砲火、味方なら連携したい相手。",
+"綜合分滿2100且單排勝率滿52%（無單排看總勝率）。硬實力很強，在敵方優先盯防集火，在我方值得配合。"
 ],
 "编号规则同步游戏里主播插件「主播福音-屏蔽全场id」的设置(名字前缀，本人、车队、军团改不改名)，每局开局读一次；没装它就按它的默认规则。": [
 "The numbering follows the settings of the game's streamer plugin (\"Streamer Mode\" by TTaro: the name prefix, and whether you, your division and your clan are renamed), read at the start of each battle; without it, its default rules apply.",
@@ -5078,5 +5133,10 @@
 ", right on track",
 "、ほぼ期待通り",
 "，跟預期差不多"
+],
+"服务器代查中": [
+"Server fetching",
+"サーバー代理取得中",
+"伺服器代查中"
 ]
 }

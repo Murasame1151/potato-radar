@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-# 海猴通鉴 (potato-radar): writes the user's friends, his contact groups and his 黑名单 to friends.json beside this file,
-# for the radar's 主播模式 (docs/streamer-mode.md) and 小本本's 导入好友分组 (docs/notes.md). Installed by the radar
-# (小本本 asks the user first), reads only; hooks nothing (StreamerMode refuses to install over a method another mod
-# has wrapped).
+# 海猴通鉴 (potato-radar): writes the user's friends, his contact groups and his 黑名单 to friends.json beside this
+# file, for the radar's 主播模式 (docs/streamer-mode.md) and 小本本's 导入好友分组 (docs/notes.md). Installed by the
+# radar (小本本 asks the user first), reads only; hooks nothing (StreamerMode refuses to install over a method another
+# mod has wrapped).
 #
 # Sandbox (a probe on 15.11, 2026-12-15): Python 2.7, few builtins, `os` and `json` not importable; `os` is reached
 # through xml.sax.saxutils, the real __import__ through os.sys.modules, as TTaroModUtils and the probe do.
@@ -12,17 +12,23 @@
 #
 # Read once in port, then never again (user, 2026-12-17: "不用实时好友，就进港后读一遍就行"; a game with the old
 # every-30-seconds read and its diagnostics hung): looked at every few seconds, with nothing walked, until the
-# friends group is there, then written when two looks agree (the list may still be filling in), and stopped.
+# friends group is there, then written when two looks agree (the list may still be filling in; an empty one waits
+# half a minute); a failed write is tried again on the next look. Read once more five minutes on, for groups that
+# come in late, written if changed, and stopped.
 
 API_VERSION = 'API_v1.0'
 MOD_NAME = 'PotatoRadarFriends'
 POLL = 5.0
+QUIET = 12  # looks the hub must throw in a row before its reason is written
+EMPTY = 5  # looks more an empty list must stay empty before it is written
+TRIES = 5  # writes to fail before giving up
+AGAIN = 60  # looks (five minutes) from the write to the one more read
 FRIENDS = 'group_IDS_CHAT_GROUP_FRIENDS'
 BLACK = ['group_IDS_GROUP_TITLE_IGNOR_LIST', 'group_IDS_CHAT_GROUP_IGNOR_LIST', 'group_IDS_CHAT_GROUP_IGNORED',
          'group_IDS_CHAT_GROUP_BLACKLIST', 'group_IDS_CHAT_GROUP_BLACK_LIST', 'group_IDS_CHAT_GROUP_IGNORE']
 
 try:
-    import events, utils, callbacks
+    import utils, callbacks
 except:
     pass
 
@@ -73,9 +79,9 @@ def _people(cc, group):
     for f in group:
         if cc.accountSimple not in f:
             continue
-        a = f.accountSimple
-        i = int(a.dbId)
-        if i in [p[0] for p in found]:
+        # one contact without a good id skipped, not the whole group lost
+        i = _try(lambda: int(f.accountSimple.dbId))
+        if i is None or i in [p[0] for p in found]:
             continue
         name = _try(lambda: f.accountName.name, '') or ''
         found.append((i, name if _is_text(name) else ''))
@@ -124,6 +130,9 @@ def contacts():
 def _text(s):
     if type(s).__name__ == 'unicode':
         s = s.encode('utf-8')
+    else:
+        # bytes that are not UTF-8 would make the whole file unreadable to the radar (Python 3's str has no decode)
+        s = _try(lambda: s.decode('utf-8', 'replace').encode('utf-8'), s)
     out = ''
     for ch in str(s):
         if ch in '\\"':
@@ -148,30 +157,79 @@ def _write(text):
     """friends.json beside this file, swapped in whole where `os` allows it."""
     base = utils.getModDir()
     path = base + '/friends.json'
-    if os is None:
-        f = open(path, 'w')
-        f.write(text)
-        f.close()
-        return
-    tmp = path + '.tmp'
+    tmp = path if os is None else path + '.tmp'
     f = open(tmp, 'w')
-    f.write(text)
-    f.close()
+    try:
+        f.write(text)
+    finally:
+        f.close()
+    if os is None:
+        return
     if os.path.exists(path):
         os.remove(path)
     os.rename(tmp, path)
 
 
+def _listed_before():
+    """Whether friends.json holds a list a run of the game read before."""
+    f = open(utils.getModDir() + '/friends.json')
+    try:
+        return '"how": "hub"' in f.read()
+    finally:
+        f.close()
+
+
 class Friends(object):
     def __init__(self):
         self.last = None
-        self.error = ''
-        _try(lambda: callbacks.callback(1.0, self.poll))
+        self.same = 0  # looks in a row that found `last` again
+        self.misses = 0  # looks in a row the hub threw
+        self.fails = 0  # writes that failed
+        self.wait = None  # once written: looks left before the one more read
+        self.done = False
+        # callbacks.callback REPEATS (TeamHP says so; re-arming it in poll piled up timers and a game wrote
+        # friends.json ~32 times a second, 2026-12-18): armed once here, cancelled once written
+        self.timer = _try(lambda: callbacks.callback(POLL, self.poll))
         _log('loaded')
 
     def poll(self):
-        if not self.look():
-            _try(lambda: callbacks.callback(POLL, self.poll))
+        if self.done:
+            return
+        try:
+            if not self.step():
+                return
+        except Exception as e:
+            # anything unforeseen stops it, rather than a traceback every few seconds for the rest of the game
+            _log('stopped: %r' % (e,))
+        self.done = True
+        timer, self.timer = self.timer, None
+        if timer is not None:
+            _try(lambda: callbacks.cancel(timer))
+
+    def step(self):
+        """True once there is nothing more to do in this run of the game."""
+        if self.wait is None:
+            if self.look():
+                self.wait, self.fails = AGAIN, 0
+            return False
+        self.wait -= 1
+        if self.wait > 0:
+            return False
+        # read once more for groups that come in late (one took 3.5 minutes, 2026-12-18; user: "隔 5 分钟再读一次"),
+        # written only if anything changed and somebody is in it
+        got = _try(contacts)
+        if got is None or got == self.last or not (got[0] or [g for g in got[1] if g[1]]):
+            return True
+        try:
+            _write(_json(got[0], got[1], 'hub', ''))
+        except Exception as e:
+            # tried again on the next look, up to TRIES
+            self.fails += 1
+            _log('write failed: %r' % (e,))
+            self.wait = 1
+            return self.fails >= TRIES
+        _log('%d friends, %d groups written again' % (len(got[0]), len(got[1])))
+        return True
 
     def look(self):
         """True once written: nothing more to do in this run of the game."""
@@ -182,20 +240,35 @@ class Friends(object):
         except Exception as e:
             error = 'hub: %r' % (e,)
         if got is None:
-            # before the contacts have loaded, or the hub out of reach: say so once
-            if error and error != self.error:
-                self.error = error
-                _try(lambda: _write(_json([], [], 'none', error)))
-                _log(error)
+            # before the contacts have loaded, or the hub out of reach; its reason logged once, after a minute of it, so
+            # a hiccup at login is not, and written only where no list read before is there to lose
+            self.last = None
+            if error:
+                self.misses += 1
+                if self.misses == QUIET:
+                    _log(error)
+                    if not _try(_listed_before, False):
+                        _try(lambda: _write(_json([], [], 'none', error)))
             return False
+        self.misses = 0
         if got != self.last:
-            self.last = got
+            self.last, self.same = got, 0
+            return False
+        self.same += 1
+        # nobody anywhere may be the list not in yet: half a minute of it before it is written
+        if not got[0] and not [g for g in got[1] if g[1]] and self.same < EMPTY:
             return False
         try:
             _write(_json(got[0], got[1], 'hub', ''))
-            _log('%d friends, %d groups written; done' % (len(got[0]), len(got[1])))
         except Exception as e:
+            # tried again on the next look (the radar reading the file can hold it a moment), up to TRIES
+            self.fails += 1
             _log('write failed: %r' % (e,))
+            if self.fails < TRIES:
+                return False
+            self.last = None  # nothing written: the read five minutes on writes it
+            return True
+        _log('%d friends, %d groups written; done' % (len(got[0]), len(got[1])))
         return True
 
 

@@ -10,3 +10,6 @@ serde_json.workspace = true
 # DeepStats, PlayerClan, ClanInfo; without `host` it links nothing
 radar-model-sys = { path = "../radar-model-sys", features = ["serde"] }
 ring = "0.17"
+
+[lints]
+workspace = true

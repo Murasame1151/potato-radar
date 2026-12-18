@@ -1,17 +1,28 @@
-//! 设置: the everyday switches, the game installs, then 高级 for what most players leave alone.
+//! 设置: seven titled cards (显示, 备份与录像, 游戏目录, 上传与统计, 胜率模型, 更新与反馈, 实验) that scroll in the fixed-height window.
 use super::*;
 use radar_core::streamer::Link;
 
 pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
-    let top = pen.heading(y, "设置", "");
     let (left, right, pitch) = (pen.pane.0, pen.pane.1, 48.0 + pen.hair);
+    let card = |pen: &mut Pen, y: f32, title: &str, rows: usize| -> f32 {
+        let top = pen.heading(y, title, "");
+        pen.fill(left, top, right - left, pitch * rows as f32 - pen.hair, 8.0, WHITE);
+        top
+    };
+    let toggle_row = |pen: &mut Pen, top: f32, i: usize, which: Toggle, text: &str, on: bool, tip: &'static str| {
+        let row = slot(pen, top, i);
+        toggle(pen, row, which, text, on, tip);
+        row
+    };
+
+    // 1. 显示
+    let lang = crate::lang::now();
     // an English window names ships and maps in English (neither row); Traditional Chinese keeps the ship-name switch
     // (zh_sg converted to Traditional vs zh_tw) while its maps stay English
-    let lang = crate::lang::now();
     let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
     let map_names = matches!(lang, Lang::Zh | Lang::Ja);
-    let height = pitch * (12 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
-    pen.fill(left, top, right - left, height, 8.0, WHITE);
+    let display_rows = 4 + usize::from(ship_names) + usize::from(map_names);
+    let top = card(pen, y, "显示", display_rows);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
         n += 1;
@@ -22,18 +33,9 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_lang");
     label(pen, "语言", row);
     choices(pen, row, Lang::ALL.map(|(which, text)| (Hit::Lang(which), text, v.prefs.lang == which)).into_iter(), v.hover);
-    let rows = [
-        (Toggle::Zh, "中文船名", v.prefs.zh, "set_zh", ship_names),
-        (Toggle::Karma, "显示人品", v.prefs.karma, "set_karma", true),
-        (Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent", true),
-        (Toggle::Streamer, "主播模式", v.prefs.streamer, "set_streamer", true),
-    ];
-    for (which, text, on, tip, _) in rows.into_iter().filter(|r| r.4) {
+    if ship_names {
         let row = next(pen);
-        toggle(pen, row, which, text, on, tip);
-        if let (Toggle::Streamer, Some(link)) = (which, d.friends) {
-            friends(pen, row, link);
-        }
+        toggle(pen, row, Toggle::Zh, "中文船名", v.prefs.zh, "set_zh");
     }
     // 地图名: one of three, the one in use dark and underlined as the tab on show is; Japanese or English in a
     // Japanese window, where Asia and China both stand for the Japanese name
@@ -46,8 +48,101 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         let on = |which: Maps| v.prefs.maps == which || lang == Lang::Ja && which == Maps::Asia && v.prefs.maps == Maps::China;
         choices(pen, row, shown.into_iter().map(|(which, text)| (Hit::Maps(which), text, on(which))), v.hover);
     }
-    // GitHub: the project's page, in the browser; after an update failed, the newest exe over a mirror beside it
     let row = next(pen);
+    toggle(pen, row, Toggle::Karma, "显示人品", v.prefs.karma, "set_karma");
+    let row = next(pen);
+    toggle(pen, row, Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent");
+    let row = next(pen);
+    // 删除 mod right of 主播模式's name, its hit before the row's (the first hit wins) and its tip after (the last wins)
+    // shown while a delete is said to have failed too: the red text sends the user here (Gemini's second review)
+    let drop = (d.mod_in || d.drop_failed).then(|| {
+        let ink = choice(16.0, false, v.hover == Some(Hit::DropMod));
+        let x = left + 32.0 + pen.width("主播模式", (18.0, 400, INK));
+        let r = Rect::new(x - 8.0, row, pen.width("删除 mod", ink) + 16.0, 48.0);
+        pen.hit(r, Hit::DropMod);
+        (r, x, ink)
+    });
+    toggle(pen, row, Toggle::Streamer, "主播模式", v.prefs.streamer, "set_streamer");
+    if let Some((r, x, ink)) = drop {
+        pen.tip(r, "set_drop_mod");
+        pen.text("删除 mod", x, row + 12.0 + base(24.0, 16.0), Align::Left, ink);
+    }
+    friends(pen, row, d.friends, d.drop_failed, drop.map_or(left + 148.0, |(r, ..)| r.right() + 16.0));
+    pen.next();
+
+    // 2. 备份与录像, right under 显示 so that 导入录像, its first row, is on show without scrolling when a first start
+    // jumps here (user, 2026-12-18: "3要加入clippy当bug来修"; checked by `a_first_start_sees_import_unscrolled`).
+    // Not called 数据, which is the 数据 tab's name and its translation.
+    let top = card(pen, top + pitch * display_rows as f32 - pen.hair, "备份与录像", 3);
+    let room = right - left - 32.0 - 110.0;
+    for (i, (text, hit, tip, idle)) in [("导出数据", Hit::Export, "set_export", "存成一个 zip ›"), ("导入数据", Hit::ImportData, "set_import_data", "从备份里合并 ›")].into_iter().enumerate() {
+        let row = slot(pen, top, i + 1);
+        pen.hit(Rect::new(left, row, right - left, 48.0), hit);
+        pen.tip(Rect::new(left, row, right - left, 48.0), tip);
+        label(pen, text, row);
+        let note = if d.backup[i].is_empty() { idle } else { d.backup[i] };
+        pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), room, Align::Right, choice(16.0, false, v.hover == Some(hit)));
+    }
+    // 导入录像: pull the last 30 days' replays into the history
+    let row = slot(pen, top, 0);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "set_import");
+    label(pen, "导入录像", row);
+    let import_room = (right - left - 48.0 - pen.width("导入录像", (18.0, 400, INK))).max(0.0);
+    if let Some(import) = d.recent.and_then(|g| g.answer.import.as_ref()) {
+        pen.ell(&recent::import_progress(import), right - 16.0, row + 12.0 + base(24.0, 16.0), import_room, Align::Right, (16.0, 400, MUTE));
+    } else {
+        pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Import);
+        let done = d.recent.and_then(|g| g.answer.import_last.as_ref()).map(recent::import_done);
+        // a new install has not read the older replays: said in bold until they are asked for
+        let unread = done.is_none() && d.recent.is_some_and(|g| g.answer.unread_before.is_some());
+        let say = done.as_deref().unwrap_or(if unread { UNREAD } else { "补近 30 天的历史 ›" });
+        pen.ell(say, right - 16.0, row + 12.0 + base(24.0, 16.0), import_room, Align::Right, choice(16.0, unread, v.hover == Some(Hit::Import)));
+    }
+
+    // 3. 游戏目录
+    let y = games(pen, d, v, top + pitch * 3.0 - pen.hair);
+
+    // 4. 上传与统计: the mode boxes wrap to more strips of 40 in narrow windows or longer languages
+    let modes_room = right - left - 64.0;
+    let modes_h = 40.0 * mode_strips(pen, 16.0, modes_room) as f32 + 8.0;
+    let upload_h = pitch * 2.0 + modes_h;
+    let top = pen.heading(y, "上传与统计", "");
+    pen.fill(left, top, right - left, upload_h, 8.0, WHITE);
+    toggle_row(pen, top, 0, Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay, "set_relay");
+    // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
+    let row = slot(pen, top, 1);
+    pen.tip(Rect::new(left, row, right - left, modes_h), "set_upload");
+    modes(pen, left + 48.0, row + 4.0, 16.0, modes_room, v);
+    let stats_row = row + modes_h + pen.hair;
+    pen.hairline(left, stats_row - pen.hair, right - left);
+    toggle(pen, stats_row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
+
+    // 5. 胜率模型
+    let top = card(pen, top + upload_h, "胜率模型", 2);
+    toggle_row(pen, top, 0, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
+    toggle_row(pen, top, 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
+
+    // 6. 更新与反馈
+    let top = card(pen, top + pitch * 2.0 - pen.hair, "更新与反馈", 3);
+    toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
+    // 检查更新: the running version and what the last look found; a click looks again, or opens the window
+    let row = slot(pen, top, 1);
+    pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "set_check");
+    label(pen, "检查更新", row);
+    let found = d.release.map(|r| format!("有新版 v{}", r.version));
+    let (stands, new) = match v.update {
+        Update::Idle => ("点一下检查", false),
+        Update::Checking => ("正在检查", false),
+        Update::Latest => ("已是最新", false),
+        Update::Failed(why) => (why, false),
+        Update::Loading(_) => ("正在更新", true),
+        Update::Found | Update::Asking | Update::Broken(_) => (found.as_deref().unwrap_or_default(), true),
+    };
+    let stands = format!("v{} · {stands} ›", crate::update::running());
+    pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, v.hover == Some(Hit::Check)));
+    // GitHub: the project's page, in the browser; after an update failed, the newest exe over a mirror beside it
+    let row = slot(pen, top, 2);
     let link = "Simohara/potato-radar ›";
     // the first hit and the last tip that hold the pointer win
     let manual = matches!(v.update, Update::Failed(_) | Update::Broken(_)).then(|| {
@@ -66,85 +161,16 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // the QQ group for feedback, to Chinese readers only (user, 2026-12-16: "英文和日语不写qq群只有github")
     label(pen, if matches!(lang, Lang::Zh | Lang::Tw) { "加群反馈 274187814" } else { "GitHub" }, row);
     pen.text(link, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::GitHub)));
-    // 导出数据 / 导入数据: the user's own battles, to a zip and back
-    let room = right - left - 32.0 - 110.0;
-    for (i, (text, hit, tip, idle)) in [("导出数据", Hit::Export, "set_export", "存成一个 zip ›"), ("导入数据", Hit::ImportData, "set_import_data", "从备份里合并 ›")].into_iter().enumerate() {
-        let row = next(pen);
-        pen.hit(Rect::new(left, row, right - left, 48.0), hit);
-        pen.tip(Rect::new(left, row, right - left, 48.0), tip);
-        label(pen, text, row);
-        let note = if d.backup[i].is_empty() { idle } else { d.backup[i] };
-        pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), room, Align::Right, choice(16.0, false, v.hover == Some(hit)));
-    }
-    // 自动更新: looks for a newer release at every start
-    let row = next(pen);
-    toggle(pen, row, Toggle::Update, "自动更新", v.prefs.update, "set_update");
-    let row = next(pen);
-    toggle(pen, row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
-    let row = next(pen);
-    toggle(pen, row, Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay, "set_relay");
-    // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
-    let row = next(pen);
-    pen.tip(Rect::new(left, row, right - left, 48.0), "set_upload");
-    modes(pen, left + 48.0, row + 4.0, 16.0, right - left - 64.0, v);
-    // 检查更新: the running version and what the last look found; a click looks again, or opens the window
-    let row = next(pen);
-    pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
-    pen.tip(Rect::new(left, row, right - left, 48.0), "set_check");
-    label(pen, "检查更新", row);
-    let found = d.release.map(|r| format!("有新版 v{}", r.version));
-    let (stands, new) = match v.update {
-        Update::Idle => ("点一下检查", false),
-        Update::Checking => ("正在检查", false),
-        Update::Latest => ("已是最新", false),
-        Update::Failed(why) => (why, false),
-        Update::Loading(_) => ("正在更新", true),
-        Update::Found | Update::Asking | Update::Broken(_) => (found.as_deref().unwrap_or_default(), true),
-    };
-    let stands = format!("v{} · {stands} ›", crate::update::running());
-    pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, v.hover == Some(Hit::Check)));
-    pen.next();
-    let y = games(pen, d, v, top + height);
-    advanced(pen, d, v, y)
-}
 
-/// 高级: the model's two switches, filling the history from replays, and the replay viewer; always open.
-fn advanced(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
-    let top = pen.heading(y, "高级", "");
-    let (left, right, pitch) = (pen.pane.0, pen.pane.1, 48.0 + pen.hair);
-    let height = pitch * 4.0 - pen.hair;
-    pen.fill(left, top, right - left, height, 8.0, WHITE);
-    let rows = [
-        (Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model"),
-        (Toggle::Personal, "个人修正", v.prefs.personal, "set_personal"),
-    ];
-    for (i, (which, text, on, tip)) in rows.into_iter().enumerate() {
-        let row = slot(pen,top, i);
-        toggle(pen, row, which, text, on, tip);
-    }
-    // 导入录像: pull the last 30 days' replays into the history
-    let row = slot(pen,top, 2);
-    pen.tip(Rect::new(left, row, right - left, 48.0), "set_import");
-    label(pen, "导入录像", row);
-    if let Some(import) = d.recent.and_then(|g| g.answer.import.as_ref()) {
-        pen.text(&recent::import_progress(import), right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, (16.0, 400, MUTE));
-    } else {
-        pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Import);
-        let done = d.recent.and_then(|g| g.answer.import_last.as_ref()).map(recent::import_done);
-        // a new install has not read the older replays: said in bold until they are asked for
-        let unread = done.is_none() && d.recent.is_some_and(|g| g.answer.unread_before.is_some());
-        let say = done.as_deref().unwrap_or(if unread { UNREAD } else { "补近 30 天的历史 ›" });
-        pen.text(say, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, unread, v.hover == Some(Hit::Import)));
-    }
-    // 录像回放 (实验): one replay, second by second
-    let row = slot(pen, top, 3);
+    // 7. 实验
+    let top = card(pen, top + pitch * 3.0 - pen.hair, "实验", 1);
+    let row = slot(pen, top, 0);
     pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Replay);
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_replay");
     label(pen, "录像回放（实验）", row);
-    let room = right - left - 32.0 - 110.0;
     let note = if d.replay.is_empty() { "选一份录像 ›" } else { d.replay };
     pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), room, Align::Right, choice(16.0, false, v.hover == Some(Hit::Replay)));
-    top + height
+    top + 48.0
 }
 
 /// Row `i` of the card that starts at `top`, with the hairline above all but the first.
@@ -223,15 +249,18 @@ fn toggle(pen: &mut Pen, row: f32, which: Toggle, text: &str, on: bool, tip: &'s
     pen.check(Rect::new(right - 36.0, row + 14.0, 20.0, 20.0), 2.0, on);
 }
 
-fn friends(pen: &mut Pen, row: f32, link: Link) {
+/// Left of 主播模式's box: 删除 mod having failed, else whether its friends mod is in the game and has read the friends
+fn friends(pen: &mut Pen, row: f32, link: Option<Link>, failed: bool, from: f32) {
     let (text, color) = match link {
-        Link::Friends(n) => (format!("好友 mod 已连接 · {n} 位好友"), US),
-        Link::Waiting => ("好友 mod 已装，重启游戏后连上".into(), MUTE),
-        Link::Unread => ("好友 mod 读不到好友".into(), THEM),
-        Link::Missing => ("好友 mod 没装上".into(), THEM),
+        _ if failed => ("删除失败，游戏开着请先关游戏".into(), THEM),
+        Some(Link::Friends(n)) => (format!("好友 mod 已连接 · {n} 位好友"), US),
+        Some(Link::Waiting) => ("好友 mod 已装，重启游戏后连上".into(), MUTE),
+        Some(Link::Unread) => ("好友 mod 读不到好友".into(), THEM),
+        Some(Link::Missing) => ("好友 mod 没装上".into(), THEM),
+        None => return,
     };
-    let (left, right) = pen.pane;
-    pen.ell(&text, right - 52.0, row + 12.0 + base(24.0, 14.0), right - left - 200.0, Align::Right, (14.0, 400, color));
+    let right = pen.pane.1;
+    pen.ell(&text, right - 52.0, row + 12.0 + base(24.0, 14.0), (right - 52.0 - from).max(0.0), Align::Right, (14.0, 400, color));
 }
 
 /// 游戏目录: the installs found; with more than one, a click picks the one to follow. Under them a row that picks a

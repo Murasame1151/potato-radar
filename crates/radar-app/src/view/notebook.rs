@@ -10,8 +10,11 @@ const BOX: f32 = 28.0;
 const LINE_H: f32 = 26.0;
 /// Lines shown before 展开全部.
 const SHOWN: usize = 5;
-/// A row of the page's list.
+/// A row of the page's list, a section header, and how many appear under 最近.
 const ROW: f32 = 56.0;
+const ROW_SHORT: f32 = 36.0;
+const HEADER: f32 = 44.0;
+pub(crate) const RECENT: usize = 10;
 
 /// A tag as drawn: the quick ones are the program's words and go into the window's language, the user's stay his.
 pub(super) fn tag_text(tag: &str) -> String {
@@ -50,7 +53,8 @@ fn shown(notes: &Notes, account: &str, all: bool) -> (usize, bool) {
 pub(super) fn panel_height(pen: &Pen, notes: &Notes, account: &str, width: f32, all: bool) -> f32 {
     let (_, high) = chips(pen, &notes.choices(account), width);
     let (lines, more) = shown(notes, account, all);
-    high + 6.0 + BOX + 4.0 + lines as f32 * LINE_H + if more { LINE_H } else { 0.0 }
+    let drop = usize::from(notes.get(account).is_some());
+    high + 6.0 + BOX + 4.0 + (lines + usize::from(more) + drop) as f32 * LINE_H
 }
 
 /// His tags to tick, ＋记一条, then his lines newest first: grey date · map · ship, what was written (a click opens the
@@ -109,6 +113,13 @@ pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f3
         pen.hit(Rect::new(x + 4.0, y, w + 8.0, LINE_H), Hit::NoteAll);
         y += LINE_H;
     }
+    if note.is_some() {
+        let ink = (13.0, 500, if v.hover == Some(Hit::BookDropPerson) { THEM } else { MUTE });
+        let w = pen.width("从小本本删除", ink);
+        pen.text("从小本本删除", x + 8.0, y + base(LINE_H, 13.0), Align::Left, ink);
+        pen.hit(Rect::new(x + 4.0, y, w + 8.0, LINE_H), Hit::BookDropPerson);
+        y += LINE_H;
+    }
     y
 }
 
@@ -151,29 +162,84 @@ fn picker(pen: &mut Pen, d: &Lists, v: &View, left: f32, y: f32, width: f32) -> 
     y + high
 }
 
-/// What the window that asks before the mod goes into the game says, for each that asks: its title, what the mod is
-/// for, and its two answers; then in red, for both, what the user must know (user, 2026-12-17: "弹窗要标红显示重启
-/// 游戏，否则mod不会加载，mod只读一次").
-fn mod_says(ask: Ask) -> (&'static str, &'static [&'static str], [&'static str; 2]) {
-    match ask {
-        Ask::Notes => ("装好友分组插件", &["导入好友分组要往游戏里装一个只读的小插件：它只读好友、分组和黑名单，写进它自己的文件夹，不改游戏别的东西。"], ["装", "不装"]),
-        Ask::Streamer => (
-            "打开主播模式",
-            &[
-                "别人的名字从下一局起显示成编号，不用重启游戏。",
-                "编号规则同步游戏里主播插件「主播福音-屏蔽全场id」的设置(名字前缀，本人、车队、军团改不改名)，每局开局读一次；没装它就按它的默认规则。",
-                "好友要照常显示真名，得往游戏里装一个只读的小插件：它只读好友，写进它自己的文件夹，不改游戏别的东西。取消勾选会删掉它，小本本要用的除外。",
-            ],
-            ["装并打开", "取消"],
-        ),
-    }
-}
 pub(super) const MOD_WARNS: [&str; 2] = ["装好后要重启游戏，否则插件不会加载。", "插件每次开游戏、进港后只读一次名单，之后不再读：游戏里改了好友或分组，重启游戏后才算。"];
 
-/// The window asking whether the mod may go into the game (`View::mod_ask`): yes or no. Over everything else.
+/// What the shared confirm window says (already in the window's language): title, body paragraphs, optional red
+/// warnings, two buttons, and whether to show `d.mod_at`.
+fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'static str; 2], bool) {
+    let t = |s: &str| crate::lang::t(s).into_owned();
+    match ask {
+        Ask::Notes => (
+            t("装好友分组插件"),
+            vec![
+                t("导入好友分组要往游戏里装一个只读的小插件：它只读好友、分组和黑名单，写进它自己的文件夹，不改游戏别的东西。"),
+                t("读到名单后插件自动删掉(开着主播模式时留给主播模式用)，下次导入要重新装。"),
+            ],
+            MOD_WARNS.into_iter().map(t).collect(),
+            ["装", "不装"],
+            true,
+        ),
+        Ask::Streamer => (
+            t("打开主播模式"),
+            vec![
+                t("别人的名字从下一局起显示成编号，不用重启游戏。"),
+                t("编号规则同步游戏里主播插件「主播福音-屏蔽全场id」的设置(名字前缀，本人、车队、军团改不改名)，每局开局读一次；没装它就按它的默认规则。"),
+                t("好友要照常显示真名，得往游戏里装一个只读的小插件：它只读好友，写进它自己的文件夹，不改游戏别的东西。取消勾选会删掉它，小本本要用的除外。"),
+            ],
+            MOD_WARNS.into_iter().map(t).collect(),
+            ["装并打开", "取消"],
+            true,
+        ),
+        Ask::DropTag => {
+            let raw = d.drop_tag.unwrap_or("");
+            let name = tag_text(raw);
+            let (mut lost, mut left) = (0usize, 0usize);
+            for n in d.notes.into_iter().flat_map(|ns| ns.people.values()) {
+                if n.tags.iter().any(|t| t == raw) {
+                    lost += 1;
+                    if n.tags.iter().all(|t| t == raw) && n.lines.is_empty() {
+                        left += 1;
+                    }
+                }
+            }
+            let lost_s = lost.to_string();
+            let first = if left > 0 {
+                let left_s = left.to_string();
+                crate::lang::fmt("{} 人会去掉「{}」标签，其中 {} 人没有别的标签和记录，会从小本本删除。", &[&lost_s, &name, &left_s])
+            } else {
+                crate::lang::fmt("{} 人会去掉「{}」标签，没人会从小本本删除。", &[&lost_s, &name])
+            };
+            (
+                crate::lang::fmt("删掉「{}」这组", &[&name]),
+                vec![first, t("删了没法撤销，只能从之前「导出数据」的备份里恢复。")],
+                Vec::new(),
+                ["删除", "取消"],
+                false,
+            )
+        }
+        Ask::DropPerson(id) => {
+            let note = d.notes.and_then(|ns| ns.get(&id.to_string()));
+            let name = note.filter(|n| !n.name.is_empty()).map_or_else(|| id.to_string(), |n| n.name.clone());
+            let (tags, lines) = note.map_or((0, 0), |n| (n.tags.len(), n.lines.len()));
+            let (tags_s, lines_s) = (tags.to_string(), lines.to_string());
+            (
+                crate::lang::fmt("从小本本删除 {}", &[&name]),
+                vec![
+                    crate::lang::fmt("会删掉他的全部 {} 个标签和 {} 条记录，把他从小本本删除。", &[&tags_s, &lines_s]),
+                    t("删了没法撤销，只能从之前「导出数据」的备份里恢复。"),
+                ],
+                Vec::new(),
+                ["删除", "取消"],
+                false,
+            )
+        }
+    }
+}
+
+/// The shared confirm window (`View::mod_ask`): mod install asks and 小本本 deletes. Over everything else.
 pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let Some(ask) = v.mod_ask else { return };
-    let (title, says, [yes, no]) = mod_says(ask);
+    let (title, says, warns, [yes, no], show_path) = ask_content(d, ask);
     pen.cover();
     pen.section("mod-ask");
     let (w, h) = v.size;
@@ -183,14 +249,15 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let room = W - 2.0 * PAD;
     let say = (15.0, 400, INK);
     let warn = (15.0, 600, THEM);
-    let first: Vec<Vec<String>> = says.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
-    let warns: Vec<Vec<String>> = MOD_WARNS.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, warn))).collect();
+    let first: Vec<Vec<String>> = says.iter().map(|s| wrap(s, room, &|t| pen.wide(t, say))).collect();
+    let warns: Vec<Vec<String>> = warns.iter().map(|s| wrap(s, room, &|t| pen.wide(t, warn))).collect();
     let lines = first.iter().chain(&warns).map(Vec::len).sum::<usize>();
-    let height = PAD + 30.0 + 12.0 + 22.0 * lines as f32 + 8.0 * (first.len() + warns.len()) as f32 + 22.0 + 20.0 + 36.0 + PAD;
+    let path_h = if show_path { 22.0 } else { 0.0 };
+    let height = PAD + 30.0 + 12.0 + 22.0 * lines as f32 + 8.0 * (first.len() + warns.len()) as f32 + path_h + 20.0 + 36.0 + PAD;
     let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + W - PAD);
     pen.fill(left, top, W, height, 12.0, WHITE);
-    pen.text(title, x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
+    pen.cut(&title, x, top + PAD + base(30.0, 20.0), room, Align::Left, (20.0, 600, INK));
     let mut at = top + PAD + 30.0 + 12.0;
     for (lines, ink) in first.iter().map(|l| (l, say)).chain(warns.iter().map(|l| (l, warn))) {
         for line in lines {
@@ -199,8 +266,11 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
         }
         at += 8.0;
     }
-    pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
-    at += 22.0 + 20.0;
+    if show_path {
+        pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
+        at += 22.0;
+    }
+    at += 20.0;
     let mut end = right;
     for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)] {
         let ink = (15.0, 600, if main { WHITE } else { INK });
@@ -220,40 +290,58 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     }
 }
 
-/// 小本本: 导入好友分组, then everyone noted, the last changed first; a click opens him under his row.
-pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
-    let Some(notes) = d.notes else { return y };
-    let everyone = notes.recent();
-    let top = pen.heading(y, "小本本", &format!("{} 人", everyone.len()));
-    let (left, right) = (pen.pane.0, pen.pane.1);
-    // 导入好友分组: the game's friends, groups and 黑名单 as tags, by the radar's own mod (app.rs `contacts`)
-    pen.fill(left, top, right - left, 48.0, 8.0, WHITE);
-    let r = Rect::new(left, top, right - left, 48.0);
-    pen.hit(r, Hit::Contacts);
-    pen.tip(r, "book_import");
-    pen.text("导入好友分组", left + 16.0, top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
-    let said = if d.contacts.is_empty() { "从游戏里读好友、分组和黑名单 ›" } else { d.contacts };
-    let label = pen.width("导入好友分组", (16.0, 500, INK));
-    pen.ell(said, right - 16.0, top + 12.0 + base(24.0, 16.0), right - left - 64.0 - label, Align::Right, choice(16.0, false, v.hover == Some(Hit::Contacts)));
-    let mut y = top + 48.0 + 14.0;
-    if !d.found.is_empty() {
-        y = picker(pen, d, v, left, y, right - left) + 14.0;
+/// Foldable section keys on 小本本: each tag anyone has in `Notes::offered()` order (plus any extra tag on someone),
+/// then `None` for 未贴标签 if anyone has lines with no tag.
+pub(crate) fn section_keys(notes: &Notes) -> Vec<Option<String>> {
+    let mut tags: Vec<String> = notes.offered().map(str::to_string).collect();
+    for (_, n) in notes.recent() {
+        for t in &n.tags {
+            if !tags.contains(t) {
+                tags.push(t.clone());
+            }
+        }
     }
-    if everyone.is_empty() {
-        pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", left + 2.0, y + 12.0 + base(24.0, 15.0), Align::Left, (15.0, 400, MUTE));
-        return y + 48.0;
+    let mut out: Vec<Option<String>> = tags
+        .into_iter()
+        .filter(|t| notes.people.values().any(|n| n.tags.iter().any(|nt| nt == t)))
+        .map(Some)
+        .collect();
+    if notes.people.values().any(|n| n.tags.is_empty() && !n.lines.is_empty()) {
+        out.push(None);
     }
-    let open = |a: &str| v.book.is_some_and(|b| b.to_string() == a);
-    let height: f32 = everyone.iter().map(|(a, _)| ROW + if open(a) { panel_height(pen, notes, a, right - left - 32.0, v.note_all) + 12.0 } else { 0.0 }).sum();
-    pen.fill(left, y, right - left, height, 8.0, WHITE);
-    for (i, (account, n)) in everyone.iter().enumerate() {
+    out
+}
+
+/// A row of the list: one line for someone with no lines written (a whole imported group of them stays short; user,
+/// 2026-12-18), two with his newest line under the name.
+fn row_h(n: &radar_core::notes::Note) -> f32 {
+    if n.lines.is_empty() { ROW_SHORT } else { ROW }
+}
+
+fn rows_height(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], width: f32) -> f32 {
+    people
+        .iter()
+        .filter(|(a, _)| a.parse::<u64>().is_ok())
+        .map(|(a, n)| {
+            let open = a.parse::<u64>().is_ok_and(|id| open_id == Some(id));
+            row_h(n) + if open { panel_height(pen, notes, a, width - 32.0, note_all) + 12.0 } else { 0.0 }
+        })
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], left: f32, right: f32, mut y: f32, first_hairline: bool) -> f32 {
+    let mut drawn = 0usize;
+    for (account, n) in people {
         let Ok(id) = account.parse::<u64>() else { continue };
-        let hit = Hit::Book(id);
-        if i > 0 {
+        let hit = Hit::Book(sec, id);
+        let is_open = open_id == Some(id);
+        if first_hairline || drawn > 0 {
             pen.hairline(left + 16.0, y, right - left - 32.0);
         }
-        let r = Rect::new(left, y, right - left, ROW);
-        if v.hover == Some(hit) || open(account) {
+        drawn += 1;
+        let r = Rect::new(left, y, right - left, row_h(n));
+        if v.hover == Some(hit) || is_open {
             pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
         }
         pen.hit(r, hit);
@@ -278,10 +366,86 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             let said = format!("{}  {}", meta(pen, l), l.text);
             pen.cut(&said, x, y + 30.0 + base(22.0, 14.0), right - x - 16.0, Align::Left, (14.0, 400, MUTE));
         }
-        y += ROW;
-        if open(account) {
+        y += row_h(n);
+        if is_open {
             y = panel(pen, v, notes, account, x, y + 4.0, right - left - 32.0) + 8.0;
         }
     }
-    y + 8.0
+    y
+}
+
+/// 小本本: 导入好友分组, then 最近 (10 people, always open), then foldable tag sections and 未贴标签.
+pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
+    let Some(notes) = d.notes else { return y };
+    let everyone = notes.recent();
+    let top = pen.heading(y, "小本本", &format!("{} 人", everyone.len()));
+    let (left, right) = (pen.pane.0, pen.pane.1);
+    // 导入好友分组: the game's friends, groups and 黑名单 as tags, by the radar's own mod (app.rs `contacts`)
+    pen.fill(left, top, right - left, 48.0, 8.0, WHITE);
+    let r = Rect::new(left, top, right - left, 48.0);
+    pen.hit(r, Hit::Contacts);
+    pen.tip(r, "book_import");
+    pen.text("导入好友分组", left + 16.0, top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
+    let said = if d.contacts.is_empty() { "从游戏里读好友、分组和黑名单 ›" } else { d.contacts };
+    let label = pen.width("导入好友分组", (16.0, 500, INK));
+    pen.ell(said, right - 16.0, top + 12.0 + base(24.0, 16.0), right - left - 64.0 - label, Align::Right, choice(16.0, false, v.hover == Some(Hit::Contacts)));
+    let mut y = top + 48.0 + 14.0;
+    if !d.found.is_empty() {
+        y = picker(pen, d, v, left, y, right - left) + 14.0;
+    }
+    if everyone.is_empty() {
+        pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", left + 2.0, y + 12.0 + base(24.0, 15.0), Align::Left, (15.0, 400, MUTE));
+        return y + 48.0;
+    }
+    // 最近: the 10 most recently changed people, always open
+    let recent = &everyone[..everyone.len().min(RECENT)];
+    let top = pen.heading(y - 14.0, "最近", "");
+    let open_recent = d.book.and_then(|(s, id)| (*s == BookSec::Recent).then_some(*id));
+    let height = rows_height(pen, notes, v.note_all, open_recent, recent, right - left);
+    pen.fill(left, top, right - left, height, 8.0, WHITE);
+    let mut y = draw_rows(pen, v, notes, 0, open_recent, recent, left, right, top, false) + 12.0;
+
+    // One foldable section per tag in offered() order, then 未贴标签
+    for (i, key) in section_keys(notes).into_iter().enumerate() {
+        let people: Vec<_> = everyone
+            .iter()
+            .copied()
+            .filter(|(_, n)| match &key {
+                Some(tag) => n.tags.iter().any(|t| t == tag),
+                None => n.tags.is_empty() && !n.lines.is_empty(),
+            })
+            .collect();
+        let open = d.book_open.contains(&key);
+        let open_id = d.book.and_then(|(s, id)| s.matches(&key).then_some(*id));
+        let body_h = if open { rows_height(pen, notes, v.note_all, open_id, &people, right - left) } else { 0.0 };
+        pen.fill(left, y, right - left, HEADER + body_h, 8.0, WHITE);
+        let hr = Rect::new(left, y, right - left, HEADER);
+        let hovered = v.hover == Some(Hit::BookFold(i)) || (key.is_some() && v.hover == Some(Hit::BookDropTag(i)));
+        if hovered {
+            pen.fill(hr.x, hr.y, hr.w, hr.h, 8.0, HOVER);
+        }
+        pen.put(if open { "▾" } else { "▸" }, left + 16.0, y + base(HEADER, 14.0), Align::Left, (14.0, 600, MUTE));
+        let title = match &key {
+            Some(tag) => tag_text(tag),
+            None => crate::lang::t("未贴标签").into_owned(),
+        };
+        let tw = pen.wide(&title, (16.0, 600, INK));
+        pen.put(&title, left + 34.0, y + base(HEADER, 16.0), Align::Left, (16.0, 600, INK));
+        let count = format!("· {}", crate::lang::t(&format!("{} 人", people.len())));
+        pen.put(&count, left + 34.0 + tw + 8.0, y + base(HEADER, 14.0), Align::Left, (14.0, 400, MUTE));
+        if key.is_some() && (open || hovered) {
+            let ink = (13.0, 500, if v.hover == Some(Hit::BookDropTag(i)) { THEM } else { MUTE });
+            let dw = pen.width("删掉这组", ink);
+            // Registered before BookFold so clicking 删掉这组 wins over toggling the header.
+            pen.hit(Rect::new(right - 16.0 - dw - 8.0, y, dw + 16.0, HEADER), Hit::BookDropTag(i));
+            pen.text("删掉这组", right - 16.0, y + base(HEADER, 13.0), Align::Right, ink);
+        }
+        pen.hit(hr, Hit::BookFold(i));
+        y += HEADER;
+        if open {
+            y = draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+        }
+        y += 8.0;
+    }
+    y
 }

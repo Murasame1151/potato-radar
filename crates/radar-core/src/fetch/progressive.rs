@@ -18,7 +18,11 @@ use tokio::sync::Semaphore;
 /// How long one player's vortex lookup may take before the public API is asked for them instead (times
 /// `Clients::patience`).
 const VORTEX_PATIENCE: Duration = Duration::from_secs(10);
-/// After this many failed lookups in one fetch vortex counts as down, and the rest go straight to the public API.
+/// The same where no public API is there to ask instead (Lesta, China): waiting is all there is, and a slow line needs
+/// it (a player in China: 1.4–3.9 s a request, 10 s timed 23 of 24 out, 2026-12-18).
+const ALONE_PATIENCE: Duration = Duration::from_secs(30);
+/// After this many failed lookups in one fetch vortex counts as down, and the rest go straight to the public API. Where
+/// there is none only errors count: a slow lookup is waited for.
 const VORTEX_GIVE_UP: u32 = 3;
 
 /// The account, its ships and (in `Mode::Full`) its clan; None when nobody has that name.
@@ -41,9 +45,13 @@ impl Vortex<'_> {
         if self.failures.load(Ordering::Relaxed) >= VORTEX_GIVE_UP {
             return Err(api::busy("战绩服务连接失败：Vortex 暂时不可用"));
         }
-        let result = tokio::time::timeout(self.patience, lookup).await.unwrap_or_else(|_| Err(api::busy("战绩服务连接失败：Vortex 超时")));
+        let alone = api::wg_base(self.region).is_none();
+        let (result, slow) = match tokio::time::timeout(self.patience, lookup).await {
+            Ok(r) => (r, false),
+            Err(_) => (Err(api::busy("战绩服务连接失败：Vortex 超时")), true),
+        };
         // an unknown name or account says nothing about the service
-        if result.as_ref().is_err_and(api::transient) {
+        if result.as_ref().is_err_and(api::transient) && !(slow && alone) {
             self.failures.fetch_add(1, Ordering::Relaxed);
         }
         result
@@ -96,7 +104,7 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
         Extras(usize, Update),
     }
     let Clients { vortex, wg, yuyuko, .. } = clients;
-    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(vortex.config.concurrency), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE * clients.patience, sink: clients.sink.clone() };
+    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(vortex.config.concurrency), failures: AtomicU32::new(0), patience: if api::wg_base(region).is_some() { VORTEX_PATIENCE } else { ALONE_PATIENCE } * clients.patience, sink: clients.sink.clone() };
     let full = opts.mode == Mode::Full;
     let mut players = plan.players.clone();
     let mut extras_left = plan.need_extras.clone();
@@ -469,6 +477,32 @@ mod tests {
             let (rows, _) = run(region, &[("p1", 1), ("p2", 2)], "ships/pvp");
             assert!(rows.iter().all(|p| p.status == Status::Unavailable && p.transient), "{region:?} {rows:?}");
         }
+    }
+
+    /// A slow line to a server with no public API behind it (a player in China to Lesta, 2026-12-18): each request takes
+    /// 12 s, longer than the 10 s a lookup gets where there is one, and nobody is given up on.
+    #[test]
+    fn a_slow_vortex_with_nothing_behind_it_is_waited_for() {
+        let run = |region: Region| {
+            let mut http = Http::new(ApiConfig { spacing: Duration::ZERO, retry_attempts: 0, ..ApiConfig::vortex() }).unwrap();
+            http.answer = Some(std::sync::Arc::new(|url: &str| {
+                let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default().to_string();
+                let pvp = serde_json::json!({"battles": 10, "wins": 5});
+                let data = if url.contains("ships/pvp") { serde_json::json!({id: {"statistics": {"99": {"pvp": pvp}}}}) } else { serde_json::json!({id: {"statistics": {"pvp": pvp}}}) };
+                (Duration::from_secs(12), Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let names: Vec<String> = (1..=24).map(|n| format!("p{n}")).collect();
+            let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
+            plan.know(&(1..=24).map(|n| (format!("p{n}"), n)).collect());
+            let mut rows = plan.players.clone();
+            paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
+            rows
+        };
+        let rows = run(Region::Ru);
+        assert!(rows.iter().all(|p| p.status == Status::Ready), "{rows:?}");
+        // where the public API is there the 10 s stand: vortex is left after three, and the rest are asked there
+        let rows = run(Region::Asia);
+        assert!(rows.iter().all(|p| p.status != Status::Ready), "{rows:?}");
     }
 
     #[test]

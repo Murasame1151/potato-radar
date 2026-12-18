@@ -123,6 +123,30 @@ pub fn prior(ships: &HashMap<String, Combat>, expected: &ExpectedMap, tier: impl
     account_ratios(&near, expected).unwrap_or(Ratios { damage: 1.0, frags: 1.0, wins: 1.0 })
 }
 
+/// Win-rate prior (percent) for a ship of `ship_tier`: starts from `base_wr` (padded solo, or padded overall) and
+/// removes the gap between the account's win rate over all ships and over those of tier >= ship_tier - TIER_GAP,
+/// both padded with K_ACCOUNT battles at 50 %. Unknown ship tier (0) leaves `base_wr` unchanged.
+pub fn prior_win_rate(base_wr: f64, ships: &HashMap<String, Combat>, tier: impl Fn(&str) -> Option<u8>, ship_tier: u8) -> f64 {
+    if ship_tier == 0 {
+        return base_wr.clamp(0.0, 100.0);
+    }
+    let (mut all_b, mut all_w, mut near_b, mut near_w) = (0u64, 0u64, 0u64, 0u64);
+    for (id, c) in ships {
+        if c.battles == 0 {
+            continue;
+        }
+        all_b += c.battles;
+        all_w += c.wins;
+        if tier(id).unwrap_or(0) as i32 >= ship_tier as i32 - TIER_GAP {
+            near_b += c.battles;
+            near_w += c.wins;
+        }
+    }
+    let all_tier_wr = padded_win_rate(all_w as f64, all_b);
+    let near_tier_wr = padded_win_rate(near_w as f64, near_b);
+    (base_wr - (all_tier_wr - near_tier_wr)).clamp(0.0, 100.0)
+}
+
 /// Battle-weighted tier over ships with a known tier.
 pub fn average_tier(ships: &HashMap<String, Combat>, tier: impl Fn(&str) -> Option<u8>) -> Option<f64> {
     let (mut sum, mut battles) = (0.0, 0.0);
@@ -258,5 +282,35 @@ mod tests {
         assert_eq!(counted(&invalid_only, &exp), 0.0);
         assert!(account_ratios(&invalid_only, &exp).is_none());
         assert!(ship_score(combat(10, 5, 500_000, 10), Expected { damage: 0.0, frags: 0.0, win_rate: 0.0 }, None, 50.0).is_none());
+    }
+
+    #[test]
+    fn prior_win_rate_removes_low_tier_gap_and_clamps() {
+        let ships = HashMap::from([("t3".to_string(), combat(1000, 680, 0, 0)), ("t8".to_string(), combat(10, 4, 0, 0))]);
+        let tier = |id: &str| match id { "t3" => Some(3), "t8" => Some(8), _ => None };
+        // Low-tier monster: 1000 @ 68% T3, 10 @ 40% T8; solo base_wr = 68% -> gap removes the low-tier inflation.
+        let base_wr = padded_win_rate(680.0, 1000);
+        let got = prior_win_rate(base_wr, &ships, tier, 10);
+        let want = base_wr - (padded_win_rate(684.0, 1010) - padded_win_rate(4.0, 10));
+        assert!((got - want).abs() < 1e-12 && got < 50.0);
+        // Unknown ship tier (0): unchanged.
+        assert!((prior_win_rate(base_wr, &ships, tier, 0) - base_wr).abs() < 1e-12);
+        // All ships near-tier (small N=10): exact identity == base_wr.
+        let small = HashMap::from([("t8".to_string(), combat(10, 4, 0, 0))]);
+        let small_base = padded_win_rate(4.0, 10);
+        assert!((prior_win_rate(small_base, &small, tier, 10) - small_base).abs() < 1e-12);
+        // No ships near-tier (sailing T10 with only T3 played): shifts base_wr back to 50% when base == all.
+        let low_only = HashMap::from([("t3".to_string(), combat(1000, 680, 0, 0))]);
+        assert!((prior_win_rate(base_wr, &low_only, tier, 10) - 50.0).abs() < 1e-12);
+        // Zero-battle entries are skipped; ships without expected values still count by tier.
+        let mut with_zero = ships.clone();
+        with_zero.insert("zero".to_string(), combat(0, 5, 0, 0));
+        assert!((prior_win_rate(base_wr, &with_zero, tier, 10) - want).abs() < 1e-12);
+        let lesta_mix = HashMap::from([("t3".to_string(), combat(100, 70, 0, 0)), ("t8".to_string(), combat(1000, 550, 0, 0))]);
+        assert!((prior_win_rate(padded_win_rate(620.0, 1100), &lesta_mix, tier, 10) - padded_win_rate(550.0, 1000)).abs() < 1e-12);
+        // Clamping to [0, 100].
+        assert_eq!(prior_win_rate(10.0, &ships, tier, 10), 0.0);
+        let high_strong = HashMap::from([("t3".to_string(), combat(1000, 320, 0, 0)), ("t8".to_string(), combat(100, 70, 0, 0))]);
+        assert_eq!(prior_win_rate(95.0, &high_strong, tier, 10), 100.0);
     }
 }

@@ -215,6 +215,15 @@ impl Settler {
             if let Some(seen) = &self.seen {
                 seen.record(&arena, &results, &id);
             }
+            if !crate::arena::recorded_json(&arena) {
+                match std::fs::remove_file(log_file(&self.logs, &id)) {
+                    Ok(()) => eprintln!("{id}: 结算说这局是{}，不记", arena["matchGroup"].as_str().unwrap_or("别的模式")),
+                    Err(e) => eprintln!("{id}: 不该记的局没删掉: {e}"),
+                }
+                // the battle's own loop may write the log again while it still looks players up: looked at once more
+                self.tried.remove(&id);
+                continue;
+            }
             let battle = first_battle(&self.logs, &id).unwrap_or_default();
             let clan = battle["mode"] == "clan";
             let Some(mut line) = settle(last, &battle, &results, self.blame.as_ref()) else {
@@ -537,6 +546,48 @@ pub fn battle_account(log_dir: &Path, id: &str) -> Option<i64> {
     first_battle(log_dir, id).and_then(|b| battle_owner(&b).0)
 }
 
+/// In the data folder once `recheck_modes` has been through it.
+pub const MODES_CHECKED: &str = "modes-checked";
+
+/// Once, after the version that tells a finished battle's mode from its results (`arena::settle_group`, 2026-12-18): a
+/// and the seen table has it again (`seen::Table::redo`), so the stats drop its row on their next sync. Only a battle
+/// whose replay is still in `replay_dirs` can be told. Returns how many.
+pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::Table) -> usize {
+    let marker = logs.with_file_name(MODES_CHECKED);
+    if marker.exists() {
+        return 0;
+    }
+    let mut files = Vec::new();
+    for dir in replay_dirs {
+        crate::recent::store::replays(dir, &mut files);
+    }
+    let mut told = 0;
+    for file in files {
+        let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(crate::recent::store::replay_id) else { continue };
+        let kept = [log_file(logs, id), logs.join(format!("{id}.pack"))];
+        // only what the header calls a random battle can be something else, and only one kept somewhere matters
+        if !(seen.has(id) || kept.iter().any(|f| f.exists())) || !replay::header_arena(&file).is_some_and(|a| crate::arena::random_json(&a)) {
+            continue;
+        }
+        let Some((arena, results)) = replay::read(&file).ok().and_then(|(arena, stream)| Some((arena, replay::results(&stream)?))) else { continue };
+        if crate::arena::random_json(&arena) {
+            continue;
+        }
+        seen.redo(&arena, &results, id);
+        for f in kept.iter().filter(|f| f.exists()) {
+            if let Err(e) = std::fs::remove_file(f) {
+                eprintln!("{id}: 不该记的局没删掉: {e}");
+            }
+        }
+        eprintln!("{id}: 结算说这局是{}，从记录里拿掉", arena["matchGroup"].as_str().unwrap_or("别的模式"));
+        told += 1;
+    }
+    if let Err(e) = std::fs::write(&marker, "") {
+        eprintln!("记不下模式已重判: {e}");
+    }
+    told
+}
+
 /// `<id>_*.wowsreplay` (Lesta's `.korablireplay`) directly in one of `dirs` or one folder down (Steam installs keep a
 /// folder per version).
 fn find_replay(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
@@ -716,7 +767,7 @@ mod tests {
         assert_eq!(spot, [json!(31000), json!(0), json!(7), Value::Null]);
         // and a packed log gives it back
         let unpacked = crate::log_pack::unpack(&crate::log_pack::pack(format!("{log}{got}\n").as_bytes()).unwrap()).unwrap();
-        let last: Value = serde_json::from_slice(unpacked.split(|b| *b == b'\n').filter(|l| !l.is_empty()).next_back().unwrap()).unwrap();
+        let last: Value = serde_json::from_slice(unpacked.split(|b| *b == b'\n').rfind(|l| !l.is_empty()).unwrap()).unwrap();
         assert_eq!(last["live"]["players"][0]["spot"], json!(31000));
 
         // now it is settled for good; and without players there is nothing to settle
@@ -734,6 +785,45 @@ mod tests {
             std::fs::write(&file, log).unwrap();
             std::fs::File::options().write(true).open(file).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
         })
+    }
+
+    #[test]
+    fn a_battle_its_results_say_is_not_kept_loses_its_log() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-settle-room-{}", std::process::id()));
+        let (logs, replays) = (dir.join("live-log"), dir.join("replays"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        let log = "{\"battle\":{\"mode\":\"pvp\"}}\n{\"clock\":600.5,\"live\":{\"stage\":0,\"sec\":570,\"p\":0.4,\"players\":[{\"account\":1,\"damage\":1000}]}}\n";
+        for (id, over) in [("20261218_010000", true), ("20261218_020000", false)] {
+            std::fs::write(log_file(&logs, id), log).unwrap();
+            std::fs::write(replays.join(format!("{id}_PASB740-New-Jersey_00_CO_ocean.korablireplay")), replay::training_room(over)).unwrap();
+        }
+        let mut settler = Settler::new(logs.clone(), replays, None);
+        assert!(settler.poll().is_none());
+        let kept = ["20261218_010000", "20261218_020000"].map(|id| log_file(&logs, id).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // the one not over yet is a random battle as far as anyone knows
+        assert_eq!(kept, [false, true]);
+    }
+
+    #[test]
+    fn battles_kept_by_their_header_are_told_again_once() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-recheck-{}", std::process::id()));
+        let (logs, replays) = (dir.join("live-log"), dir.join("replays"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(replays.join("15.11.0.0")).unwrap();
+        let seen = crate::seen::Table::open(dir.join(crate::seen::FILE));
+        // packed, settled: what the Settler no longer looks at; and one whose replay has no results yet
+        for (id, over, ext) in [("20261215_211927", true, "pack"), ("20261216_000000", false, "jsonl")] {
+            std::fs::write(logs.join(format!("{id}.{ext}")), "x").unwrap();
+            std::fs::write(replays.join("15.11.0.0").join(format!("{id}_PASB740-New-Jersey_00_CO_ocean.korablireplay")), replay::training_room(over)).unwrap();
+        }
+        let first = recheck_modes(&logs, std::slice::from_ref(&replays), &seen);
+        let left = ["20261215_211927.pack", "20261216_000000.jsonl"].map(|f| logs.join(f).exists());
+        std::fs::write(logs.join("20261215_211927.pack"), "x").unwrap();
+        let second = recheck_modes(&logs, std::slice::from_ref(&replays), &seen);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first, left, second), (1, [false, true], 0));
     }
 
     /// A clan battle's settled frame keeps it told man by man: the game deletes the replay, the log stays.

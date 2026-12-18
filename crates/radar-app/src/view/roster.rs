@@ -54,6 +54,10 @@ const TIER: Color = Color::hex(0x8a929b, 1.0);
 /// A good score; also the 转生 tag: not a beginner, not a star.
 const GOOD: Color = Color::hex(0x2f8000, 1.0);
 const BOSS: Color = Color::hex(0x793db6, 1.0);
+/// Minimum raw solo win rate (overall when he has no solo battles) for 大佬, so damage alone is not enough.
+const BOSS_WIN: f64 = 52.0;
+/// Below this many battles on the ship, its win rate and average damage stay ungraded (same cut as red 本船场次).
+const SHIP_MIN_BATTLES: f64 = 20.0;
 
 fn lt(l: Option<usize>) -> Color {
     l.map_or(SOFT, |l| Color::hex(LT[l], 1.0))
@@ -311,10 +315,18 @@ fn figure(m: &Model, p: &Player, f: Fig) -> Option<(String, Hue)> {
         Fig::ShipBattles => {
             o?;
             let n = s.map_or(0.0, |s| s.battles);
-            (int(Some(n)), if n < 20.0 { Hue::Few } else { Hue::Plain })
+            (int(Some(n)), if n < SHIP_MIN_BATTLES { Hue::Few } else { Hue::Plain })
         }
-        Fig::ShipWin => (pct(ship?.win_rate, 1), Hue::Level(level(ship?.win_rate, &WIN))),
-        Fig::ShipDamage => (wan(ship?.avg_damage), Hue::Level(level(ship?.damage_ratio_adj, &DMG))),
+        Fig::ShipWin => {
+            let s = ship?;
+            let hue = if s.battles < SHIP_MIN_BATTLES { Hue::Plain } else { Hue::Level(level(s.win_rate, &WIN)) };
+            (pct(s.win_rate, 1), hue)
+        }
+        Fig::ShipDamage => {
+            let s = ship?;
+            let hue = if s.battles < SHIP_MIN_BATTLES { Hue::Plain } else { Hue::Level(level(s.raw_ratio(), &DMG)) };
+            (wan(s.avg_damage), hue)
+        }
         Fig::Battles => (int(Some(o?.battles)), Hue::Plain),
         Fig::Win => (pct(Some(o?.win_rate), 1), Hue::Level(level(Some(o?.win_rate), &WIN))),
         Fig::Xp => (int(Some(o?.avg_xp?)), Hue::Plain),
@@ -420,10 +432,12 @@ fn tags(p: &Player, core: bool, alone: bool) -> Vec<(&'static str, Color, &'stat
     let f = &p.flags;
     let rated = p.overall.is_some() && !f.afk_bot;
     let score = p.score.filter(|_| rated);
+    // Ranked battles replace `p.score` with `ranked.eq.score`; check the equated win rate too (`ranked_head`).
+    let boss_wr = p.ranked.as_ref().and_then(|r| r.eq?.win_rate).or_else(|| p.overall.as_ref().map(|o| o.solo_win_rate.unwrap_or(o.win_rate)));
     [
         (core, "核心", EVEN, "tag_core"),
         (f.super_boss, "超级大佬", BOSS, "tag_super_boss"),
-        (!f.super_boss && score.is_some_and(|s| s >= PR[5]), "大佬", BOSS, "tag_boss"),
+        (!f.super_boss && score.is_some_and(|s| s >= PR[5]) && boss_wr.is_some_and(|w| w >= BOSS_WIN), "大佬", BOSS, "tag_boss"),
         (f.reroll, "转生", GOOD, "tag_reroll"),
         (f.novice, "新手", WARN, "tag_novice"),
         (f.low_tier_monster, "低级炸鱼怪", WARN, "tag_monster"),
@@ -819,11 +833,12 @@ fn cells(m: &Model, p: &Player, prefs: Prefs) -> Vec<(&'static str, Option<Strin
 /// the ship; the rest ink.
 fn tone(m: &Model, p: &Player, name: &str) -> Color {
     let (o, s) = (p.overall.as_ref(), p.ship_stats.as_ref());
+    let enough = s.filter(|s| s.battles >= SHIP_MIN_BATTLES);
     match name {
         "本局伤害" | "表现" => did(m, p).and_then(|d| d.band).and_then(|b| BT.get(usize::from(b)).or(BT.last())).map_or(INK, |&h| Color::hex(h, 1.0)),
-        "本船场次" if s.map_or(0.0, |s| s.battles) < 20.0 => Color::hex(LT[0], 1.0),
-        "本船胜率" => lt(level(s.and_then(|s| s.win_rate), &WIN)),
-        "本船场均" => lt(level(s.and_then(|s| s.damage_ratio_adj), &DMG)),
+        "本船场次" if s.map_or(0.0, |s| s.battles) < SHIP_MIN_BATTLES => Color::hex(LT[0], 1.0),
+        "本船胜率" if enough.is_some() => lt(level(enough.and_then(|s| s.win_rate), &WIN)),
+        "本船场均" if enough.is_some() => lt(level(enough.and_then(|s| s.raw_ratio()), &DMG)),
         "总胜率" => lt(level(o.map(|o| o.win_rate), &WIN)),
         "单排胜率" => lt(level(o.and_then(|o| o.solo_win_rate), &WIN)),
         "PR" => lt(level(o.and_then(|o| o.pr), &PR)),

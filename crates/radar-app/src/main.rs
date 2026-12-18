@@ -34,10 +34,8 @@ pub fn serve(port: u16, game: Option<&Path>, prefs: view::Prefs) {
     STARTS.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-pub fn friends_mod(game: &Path, on: bool) {
-    // shortcut: a game folder that will not take it says nothing (the window has no log); friends then show as
-    // numbers, never by name. Upgrade to a note in 设置 if users report it.
-    let _ = radar_core::streamer::keep_mod(game, on);
+pub fn friends_mod(game: &Path, on: bool) -> std::io::Result<()> {
+    radar_core::streamer::keep_mod(game, on)
 }
 
 /// Stops the server and waits until it is gone.

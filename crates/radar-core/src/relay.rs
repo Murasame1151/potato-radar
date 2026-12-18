@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use relay_proto::{Answer, HEDGE_MS, LADDER_FRESH, TASK_GAP};
+pub use relay_proto::{Answer, UrgentAnswer, UrgentLimit, UrgentPlayer, HEDGE_MS, LADDER_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW};
 
 /// Where the cache is unless a signed address file says otherwise (`relay-place.json`, written by the app).
 /// The name first (Cloudflare DNS only, no proxy: the client trusts the cache's own CA alone), the address if the
@@ -37,6 +37,14 @@ pub struct Sink {
     pub clans: Vec<(u64, PlayerClan)>,
 }
 
+/// Result of `Relay::urgent`.
+#[derive(Debug, Clone)]
+pub enum UrgentOutcome {
+    Answer(UrgentAnswer),
+    Limited(u64),
+    Failed,
+}
+
 pub struct Relay {
     http: reqwest::Client,
     /// Plain vortex, for verification tasks.
@@ -47,6 +55,7 @@ pub struct Relay {
     tasks: Mutex<VecDeque<Task>>,
     fails: AtomicU32,
     rest_until: AtomicU64,
+    urgent_until: AtomicU64,
 }
 
 /// The address file the app keeps beside the data, if it is readable; else the built-in one.
@@ -72,11 +81,28 @@ impl Relay {
             .http2_keep_alive_interval(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(300))
             .build()?;
+        Self::with_http(data, place.urls, http)
+    }
+
+    #[cfg(test)]
+    fn new_plain_for_test(data: &Path) -> Result<Self> {
+        let place = place(data);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(300))
+            .build()?;
+        Self::with_http(data, place.urls, http)
+    }
+
+    fn with_http(data: &Path, urls: Vec<String>, http: reqwest::Client) -> Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("X-Requested-With", "XMLHttpRequest".parse()?);
         headers.insert("Accept", "application/json".parse()?);
         let vortex = reqwest::Client::builder().default_headers(headers).timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self { http, vortex, urls: place.urls, key_file: data.join(KEY_FILE), key: tokio::sync::Mutex::new(None), tasks: Mutex::default(), fails: AtomicU32::new(0), rest_until: AtomicU64::new(0) })
+        Ok(Self { http, vortex, urls, key_file: data.join(KEY_FILE), key: tokio::sync::Mutex::new(None), tasks: Mutex::default(), fails: AtomicU32::new(0), rest_until: AtomicU64::new(0), urgent_until: AtomicU64::new(0) })
     }
 
     /// Registers and opens the connection ahead of the first battle, so its lookup is not the one that waits.
@@ -93,6 +119,11 @@ impl Relay {
         now() < self.rest_until.load(Relaxed)
     }
 
+    /// Seconds left in the client-side 15-minute urgent request window (0 = allowed to send).
+    pub fn urgent_wait(&self) -> u64 {
+        self.urgent_until.load(Relaxed).saturating_sub(now())
+    }
+
     fn outcome<T>(&self, r: &Result<T>) {
         if r.is_ok() {
             self.fails.store(0, Relaxed);
@@ -102,7 +133,7 @@ impl Relay {
         }
     }
 
-    async fn send(&self, path: &str, body: Option<Vec<u8>>, key: Option<&str>) -> Result<reqwest::Response> {
+    async fn send_timeout(&self, path: &str, body: Option<Vec<u8>>, key: Option<&str>, timeout: Option<Duration>) -> Result<reqwest::Response> {
         let mut last = None;
         for base in &self.urls {
             let url = format!("{base}{path}");
@@ -110,6 +141,9 @@ impl Relay {
                 Some(b) => self.http.post(&url).header("content-type", "application/json").header("content-encoding", "gzip").body(gzip(b)?),
                 None => self.http.get(&url),
             };
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
             if let Some(k) = key {
                 req = req.bearer_auth(k);
             }
@@ -119,6 +153,10 @@ impl Relay {
             }
         }
         Err(last.map_or_else(|| anyhow::anyhow!("no address for the cache"), Into::into))
+    }
+
+    async fn send(&self, path: &str, body: Option<Vec<u8>>, key: Option<&str>) -> Result<reqwest::Response> {
+        self.send_timeout(path, body, key, None).await
     }
 
     /// This install's key, registered on first use (a second or so of proof of work).
@@ -174,6 +212,71 @@ impl Relay {
             self.tasks.lock().unwrap().push_back(t);
         }
         Some(a)
+    }
+
+    /// Asks the server to fetch players whose local lookup failed (`POST /v1/urgent`).
+    /// Sent for every region (the server logs non-Asia requests as unsupported without fetching).
+    pub async fn urgent(&self, region: Region, players: Vec<UrgentPlayer>) -> UrgentOutcome {
+        if self.resting() || self.urgent_wait() > 0 || players.is_empty() {
+            return UrgentOutcome::Failed;
+        }
+        let body = match serde_json::to_vec(&UrgentRequest { region: region.code().into(), players }) {
+            Ok(b) => b,
+            Err(_) => return UrgentOutcome::Failed,
+        };
+        let timeout = Some(Duration::from_secs(URGENT_WAIT_SECS + 10));
+        let key = match self.key().await {
+            Ok(k) => k,
+            Err(e) => {
+                let err: Result<()> = Err(e);
+                self.outcome(&err);
+                return UrgentOutcome::Failed;
+            }
+        };
+        let mut resp = self.send_timeout("/v1/urgent", Some(body.clone()), Some(&key), timeout).await;
+        if let Ok(r) = &resp {
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+                *self.key.lock().await = None;
+                std::fs::remove_file(&self.key_file).ok();
+                if let Ok(new_key) = self.key().await {
+                    resp = self.send_timeout("/v1/urgent", Some(body), Some(&new_key), timeout).await;
+                }
+            }
+        }
+        match resp {
+            Ok(r) if r.status() == reqwest::StatusCode::OK => match r.json::<UrgentAnswer>().await {
+                Ok(ans) => {
+                    self.outcome(&Ok(()));
+                    self.urgent_until.store(now() + URGENT_WINDOW, Relaxed);
+                    UrgentOutcome::Answer(ans)
+                }
+                Err(e) => {
+                    let err: Result<()> = Err(e.into());
+                    self.outcome(&err);
+                    UrgentOutcome::Failed
+                }
+            },
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let header_wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+                let body_wait = r.json::<UrgentLimit>().await.ok().map(|l| l.retry_after);
+                let wait = body_wait.or(header_wait).unwrap_or(URGENT_WINDOW).clamp(1, URGENT_WINDOW);
+                self.urgent_until.store(now() + wait, Relaxed);
+                UrgentOutcome::Limited(wait)
+            }
+            Ok(r) => {
+                let s = r.status().as_u16();
+                let err: Result<()> = Err(anyhow::anyhow!("urgent HTTP {s}"));
+                self.outcome(&err);
+                eprintln!("共享缓存代查失败: HTTP {s}");
+                UrgentOutcome::Failed
+            }
+            Err(e) => {
+                let err: Result<()> = Err(e);
+                self.outcome(&err);
+                eprintln!("共享缓存代查没连上");
+                UrgentOutcome::Failed
+            }
+        }
     }
 
     /// What one account played lately, from the cache's daily snapshots; none when it has no two of them, or is off.
@@ -348,6 +451,42 @@ pub fn round(answer: &Answer, players: &[RawPlayer], opts: Options) -> Round {
     out
 }
 
+/// Failed or unfound players from a battle to send in one `POST /v1/urgent` request.
+pub fn urgent_players(players: &[RawPlayer]) -> Vec<(usize, UrgentPlayer)> {
+    players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.status, Status::Unavailable | Status::NotFound))
+        .take(MOST_IDS)
+        .map(|(i, p)| {
+            let id = p.account_id.as_deref().and_then(|s| s.parse::<u64>().ok()).filter(|id| *id > 0);
+            let name = id.is_none().then(|| p.name.clone());
+            (i, UrgentPlayer { id, name, reason: p.failure_reason() })
+        })
+        .collect()
+}
+
+/// Applies the records answered by `POST /v1/urgent` to still-missing rows, returning `(roster_index, age)`.
+pub fn apply_urgent(answer: &UrgentAnswer, asked: &[(usize, UrgentPlayer)], players: &mut [RawPlayer], opts: Options) -> Vec<(usize, u64)> {
+    if answer.unsupported {
+        return Vec::new();
+    }
+    let by_id: std::collections::HashMap<u64, &Hit<Stats>> = answer.accounts.iter().map(|h| (h.id, h)).collect();
+    let mut filled = Vec::new();
+    for (idx, up) in asked {
+        let Some(p) = players.get_mut(*idx) else { continue };
+        if !matches!(p.status, Status::Unavailable | Status::NotFound) {
+            continue;
+        }
+        let id = up.id.or_else(|| up.name.as_ref().and_then(|n| answer.names.get(&n.trim().to_lowercase()).copied()));
+        let Some(hit) = id.and_then(|id| by_id.get(&id)) else { continue };
+        let fresh = row(&p.name, hit.id, &hit.data, opts);
+        p.apply(crate::fetch::Update::Stats(fresh));
+        filled.push((*idx, hit.age));
+    }
+    filled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +566,144 @@ mod tests {
         let p = place(Path::new("no such dir"));
         assert!(p.urls[0].starts_with("https://") && p.ca.contains("BEGIN CERTIFICATE"));
         assert!(Relay::new(Path::new("no such dir")).is_ok());
+    }
+
+    #[test]
+    fn urgent_players_collects_only_unavailable_and_not_found_and_apply_fills_them() {
+        let mut ready = RawPlayer::new("ReadyOne");
+        ready.status = Status::Ready;
+        ready.account_id = Some("10".into());
+
+        let mut hidden = RawPlayer::new("HiddenOne");
+        hidden.status = Status::Hidden;
+        hidden.account_id = Some("11".into());
+
+        let bot = RawPlayer::new(":Bot:");
+
+        let mut unavail = RawPlayer::new("TimedOut");
+        unavail.account_id = Some("12".into());
+        unavail.error = Some("战绩服务连接失败：Vortex 超时".into());
+
+        let mut not_found = RawPlayer::new(" MissingOne ");
+        not_found.status = Status::NotFound;
+
+        let mut players = vec![ready, hidden, bot, unavail, not_found];
+        let asked = urgent_players(&players);
+        assert_eq!(asked.len(), 2);
+        assert_eq!((asked[0].0, asked[0].1.id, asked[0].1.name.as_deref(), asked[0].1.reason.as_str()), (3, Some(12), None, "timeout"));
+        assert_eq!((asked[1].0, asked[1].1.id, asked[1].1.name.as_deref(), asked[1].1.reason.as_str()), (4, None, Some(" MissingOne "), "not_found"));
+
+        let s12 = Stats { account: Account { pvp: Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 }, ..Default::default() }, ships: Ships::new() };
+        let s13 = Stats { account: Account { hidden: true, ..Default::default() }, ships: Ships::new() };
+        let ans = UrgentAnswer {
+            unsupported: false,
+            accounts: vec![
+                Hit { id: 12, age: 30, trusted: true, data: s12 },
+                Hit { id: 13, age: 0, trusted: true, data: s13 },
+            ],
+            names: std::collections::HashMap::from([("missingone".into(), 13)]),
+        };
+        let filled = apply_urgent(&ans, &asked, &mut players, Options::default());
+        assert_eq!(filled, vec![(3, 30), (4, 0)]);
+        assert_eq!((players[3].status, players[3].overall.battles, players[3].error.as_deref()), (Status::Ready, 20, None));
+        assert_eq!((players[4].status, players[4].account_id.as_deref()), (Status::Hidden, Some("13")));
+    }
+
+    #[tokio::test]
+    async fn urgent_respects_window_and_handles_429_and_non_asia_regions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let responses = [
+                ("POST /v1/urgent", "429 Too Many Requests", r#"{"retry_after":300}"#),
+                ("POST /v1/urgent", "200 OK", r#"{"unsupported":true,"accounts":[],"names":{}}"#),
+            ];
+            for (_, status, body) in responses {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("radar-relay-urgent-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
+        std::fs::write(dir.join(KEY_FILE), "1.secret\n").unwrap();
+        let relay = Relay::new_plain_for_test(&dir).unwrap();
+        let req = vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }];
+
+        // 1. Server returns 429 with retry_after=300: client sets urgent_wait and does not trip resting()
+        match relay.urgent(Region::Asia, req.clone()).await {
+            UrgentOutcome::Limited(w) => assert_eq!(w, 300),
+            other => panic!("expected Limited, got {other:?}"),
+        }
+        assert!(!relay.resting());
+        assert!(relay.urgent_wait() > 250 && relay.urgent_wait() <= 300);
+        // 2. Inside window: client does not send a second request
+        assert!(matches!(relay.urgent(Region::Asia, req.clone()).await, UrgentOutcome::Failed));
+
+        // 3. Clear client window and send for EU: server returns unsupported=true, window now set to 15 min
+        relay.urgent_until.store(0, Relaxed);
+        match relay.urgent(Region::Eu, req).await {
+            UrgentOutcome::Answer(a) => assert!(a.unsupported),
+            other => panic!("expected Answer(unsupported), got {other:?}"),
+        }
+        assert!(relay.urgent_wait() > URGENT_WINDOW - 5);
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_new_rejects_plain_http_and_authority_bypass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case A: empty CA / plain http URL should either fail to construct or never hit a plain HTTP listener
+        let dir = std::env::temp_dir().join(format!("radar-relay-no-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+            }
+        });
+        std::fs::write(dir.join(KEY_FILE), "1.secret\n").unwrap();
+
+        // Case A: http://127.0.0.1:<port> with empty CA -> fails Relay::new (or fails without hitting server)
+        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
+        if let Ok(r) = Relay::new(&dir) {
+            let res = r.urgent(Region::Asia, vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }]).await;
+            assert!(matches!(res, UrgentOutcome::Failed), "expected Failed, got {res:?}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "Case A must not connect over plain HTTP");
+
+        // Case B: authority-confusion bypass http://127.0.0.1:80@evil.invalid
+        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec!["http://127.0.0.1:80@evil.invalid".into()], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
+        if let Ok(r) = Relay::new(&dir) {
+            let res = r.urgent(Region::Asia, vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }]).await;
+            assert!(matches!(res, UrgentOutcome::Failed), "Case B must not succeed");
+        }
+
+        // Case C: http://127.0.0.1:<port> with valid DEFAULT_CA -> https_only(true) must reject before connecting
+        std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: DEFAULT_CA.into(), issued: 1, public: false }).unwrap()).unwrap();
+        let r = Relay::new(&dir).unwrap();
+        let res = r.urgent(Region::Asia, vec![UrgentPlayer { id: Some(12), name: None, reason: "timeout".into() }]).await;
+        assert!(matches!(res, UrgentOutcome::Failed), "Case C must reject plain HTTP");
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "Case C must not connect over plain HTTP");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

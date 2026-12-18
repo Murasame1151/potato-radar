@@ -106,11 +106,22 @@ pub fn battle(arena: &Value, results: &Value, id: &str) -> Option<Battle> {
     Some(Battle { id: id.into(), win: (winner != -1).then_some(Some(winner) == team), players: humans.iter().filter(|_| random).filter_map(player).collect() })
 }
 
-/// The battles in `path`, each id once; lines that do not parse are skipped, no file is no battles.
+/// The battles in `path`, each id once as its last line has it (`Table::redo`); lines that do not parse are skipped,
+/// no file is no battles.
 pub fn read(path: &Path) -> Vec<Battle> {
-    let mut ids = HashSet::new();
+    let mut at = HashMap::new();
+    let mut out = Vec::new();
     let bytes = std::fs::read(path).unwrap_or_default();
-    bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Battle>(l).ok()).filter(|b| ids.insert(b.id.clone())).collect()
+    for b in bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Battle>(l).ok()) {
+        match at.get(&b.id) {
+            Some(&i) => out[i] = b,
+            None => {
+                at.insert(b.id.clone(), out.len());
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 /// `seen.jsonl` for those who add to it. One for the whole process: its lock is what keeps two of them from adding
@@ -151,16 +162,31 @@ impl Table {
         if ids.contains_key(id) {
             return true;
         }
+        battle(arena, results, id).is_some_and(|b| self.add(&mut ids, b, id))
+    }
+
+    /// The battle once more, as these results tell its mode (`arena::settle_group`): a line after the one an older
+    /// version wrote, which `read` takes instead. True when the table has it as it should.
+    pub fn redo(&self, arena: &Value, results: &Value, id: &str) -> bool {
+        let mut ids = self.ids.lock().unwrap();
         let Some(b) = battle(arena, results, id) else { return false };
+        ids.get(id) == Some(&b.players.is_empty()) || self.add(&mut ids, b, id)
+    }
+
+    fn add(&self, ids: &mut HashMap<String, bool>, b: Battle, id: &str) -> bool {
         let (line, bare) = (serde_json::to_string(&b).unwrap_or_default(), b.players.is_empty());
         // one line, one write: a reader sees the battle whole or not at all
         let added = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
         match added {
             Ok(()) => {
+                let mut bots = self.bots.lock().unwrap();
                 if b.players.iter().any(|p| p.account <= 0) {
-                    self.bots.lock().unwrap().insert(id.into());
+                    bots.insert(id.into());
+                } else {
+                    bots.remove(id);
                 }
-                ids.insert(id.into(), bare).is_none()
+                ids.insert(id.into(), bare);
+                true
             }
             Err(e) => {
                 eprintln!("观察表没写进去: {e}");
@@ -186,7 +212,7 @@ const SEED_STRIDE: usize = 7;
 impl Seed {
     fn seats(&self) -> impl Iterator<Item = (i64, &str, Fact)> + '_ {
         self.seen.iter().flat_map(move |(account, runs)| {
-            runs.chunks_exact(SEED_STRIDE).filter_map(move |r| {
+            runs.as_chunks::<SEED_STRIDE>().0.iter().filter_map(move |r| {
                 let fact = Fact { ship: r[1], win: r[2] == 1, damage: r[3] as f64, place: r[4] as f64 / 1000.0, xpr: r[5] as f64 / 1000.0, life: r[6] as f64 / 1000.0 };
                 Some((*account, self.battles.get(r[0] as usize)?.as_str(), fact))
             })
@@ -416,6 +442,26 @@ mod tests {
         let read = read(&path);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read, [b, Battle { id: "20261212_031000".into(), win: Some(true), players: vec![] }]);
+    }
+
+    #[test]
+    fn a_battle_told_again_counts_as_its_last_line() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seen-redo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, id) = (dir.join(FILE), "20261215_211927");
+        let table = Table::open(path.clone());
+        assert!(table.record(&arena("15,11,0,1"), &results(0), id) && !table.not_random(id));
+        let mut room = arena("15,11,0,1");
+        room["matchGroup"] = json!("training");
+        assert!(table.redo(&room, &results(0), id) && table.not_random(id));
+        // told as it is already: nothing written
+        assert!(table.redo(&room, &results(0), id));
+        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        let (again, read) = (Table::open(path.clone()), read(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(lines == 2 && again.not_random(id));
+        assert_eq!(read, [Battle { id: id.into(), win: Some(true), players: vec![] }]);
     }
 
     #[test]

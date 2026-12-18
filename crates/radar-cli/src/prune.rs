@@ -5,25 +5,8 @@ use radar_core::recent::store;
 use radar_core::{arena, cache, history, recent, seen};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use radar_core::live::replay::header_arena as replay_arena;
 use std::path::{Path, PathBuf};
-
-/// Reads block 0 (arena JSON) from a `.wowsreplay` file without reading or decrypting the packet stream.
-fn replay_arena(path: &Path) -> Option<Value> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 12];
-    f.read_exact(&mut head).ok()?;
-    if head[..4] != [0x12, 0x32, 0x34, 0x11] {
-        return None;
-    }
-    let size = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-    if !(2..=(4 << 20)).contains(&size) {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    f.read_exact(&mut buf).ok()?;
-    serde_json::from_slice(&buf).ok()
-}
 
 pub(crate) fn run(data: &Path, game_dir: Option<&Path>, dry_run: bool) -> Result<()> {
     let mut replay_dirs = Vec::new();

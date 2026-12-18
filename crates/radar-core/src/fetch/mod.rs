@@ -160,6 +160,28 @@ impl RawPlayer {
         (self.status, self.error) = (Status::NotFound, Some("该区服未找到匹配账号".into()));
     }
 
+    /// Short reason code for an urgent stats fallback request (`timeout`, `http_502`, `connect`, `not_found`, `other`).
+    pub fn failure_reason(&self) -> String {
+        if self.status == Status::NotFound {
+            return "not_found".into();
+        }
+        let err = self.error.as_deref().unwrap_or_default();
+        let lower = err.to_ascii_lowercase();
+        if err.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
+            return "timeout".into();
+        }
+        if let Some(rest) = err.split("HTTP ").nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return format!("http_{digits}");
+            }
+        }
+        if err.contains("连接失败") || err.contains("读取响应失败") || lower.contains("connect") || lower.contains("dns") {
+            return "connect".into();
+        }
+        "other".into()
+    }
+
     /// Takes over `data[id]` of vortex `/{id}/` or of account/info (the same shape; only vortex has karma).
     /// False when it holds no answer about the player's stats.
     pub fn read_account(&mut self, account: &Value, opts: Options) -> bool {
@@ -464,5 +486,25 @@ pub(crate) mod tests {
             assert_eq!(clients.vortex.started(), starts.len() as u64);
             assert_eq!(clients.yuyuko.started(), starts.len() as u64);
         }
+    }
+
+    #[test]
+    fn failure_reasons_are_short_codes() {
+        let mut p = RawPlayer::new("x");
+        p.status = Status::NotFound;
+        assert_eq!(p.failure_reason(), "not_found");
+
+        p.status = Status::Unavailable;
+        p.error = Some("战绩服务连接失败：Vortex 超时".into());
+        assert_eq!(p.failure_reason(), "timeout");
+
+        p.error = Some("战绩服务返回 HTTP 502".into());
+        assert_eq!(p.failure_reason(), "http_502");
+
+        p.error = Some("战绩服务连接失败：connection refused".into());
+        assert_eq!(p.failure_reason(), "connect");
+
+        p.error = Some("战绩服务返回了未知内容".into());
+        assert_eq!(p.failure_reason(), "other");
     }
 }

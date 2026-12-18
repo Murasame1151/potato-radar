@@ -103,6 +103,7 @@ fn seat_player(p: &PlayerView, ally: bool, shiptool: &Table, specs: &ShipSpecs) 
         band_wr: i.band_wr,
         solo_wr: i.solo_wr,
         div_wr: i.div_wr,
+        div_battles: i.div_battles,
         ship_str: i.ship_str,
         wr_raw: i.wr_raw,
         survival_rate: i.survival_rate,

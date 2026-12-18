@@ -77,12 +77,72 @@ pub fn t(zh: &str) -> Cow<'_, str> {
     Cow::Owned(said)
 }
 
+/// `zh` in the language of this thread, with `args` filled into its template holes verbatim.
+pub fn fmt(zh: &str, args: &[&str]) -> String {
+    TABLE.fmt(zh, args, now())
+}
+
 /// Chinese and Japanese script, and their punctuation: what a Chinese text has and an English one has not.
 fn han(c: char) -> bool {
     c >= '\u{2e80}'
 }
 
-static TABLE: LazyLock<Table> = LazyLock::new(|| Table::new(serde_json::from_str(include_str!("../assets/lang.json")).unwrap_or_default()));
+/// New headings and 小本本 copy merged into `TABLE` so `assets/lang.json` stays untouched.
+const EXTRA: &[(&str, [&str; 3])] = &[
+    ("显示", ["Display", "表示", "顯示"]),
+    ("备份与录像", ["Backup & Replays", "バックアップとリプレイ", "備份與錄像"]),
+    ("上传与统计", ["Upload & Stats", "送信と統計", "上傳與統計"]),
+    ("胜率模型", ["Win Model", "勝率モデル", "勝率模型"]),
+    ("更新与反馈", ["Updates & Feedback", "更新と要望", "更新與回報"]),
+    ("实验", ["Experimental", "実験機能", "實驗"]),
+    ("最近", ["Recent", "最近", "最近"]),
+    ("未贴标签", ["Untagged", "タグなし", "未貼標籤"]),
+    ("删掉这组", ["Delete group", "グループ削除", "刪掉這組"]),
+    ("从小本本删除", ["Remove from notebook", "メモ帳から削除", "從小本本刪除"]),
+    ("删除", ["Delete", "削除", "刪除"]),
+    ("删掉「{}」这组", ["Delete group \"{}\"", "グループ「{}」を削除", "刪掉「{}」這組"]),
+    ("从小本本删除 {}", ["Remove {} from notebook", "{} をメモ帳から削除", "從小本本刪除 {}"]),
+    (
+        "{} 人会去掉「{}」标签，其中 {} 人没有别的标签和记录，会从小本本删除。",
+        [
+            "{} players will lose the \"{}\" tag; {} of them have no other tags or lines and will leave the notebook.",
+            "{} 人から「{}」タグを外します。そのうち {} 人は他のタグもメモもないためメモ帳から削除されます。",
+            "{} 人會去掉「{}」標籤，其中 {} 人沒有別的標籤和記錄，會從小本本刪除。",
+        ],
+    ),
+    (
+        "{} 人会去掉「{}」标签，没人会从小本本删除。",
+        [
+            "{} players will lose the \"{}\" tag; nobody will leave the notebook.",
+            "{} 人から「{}」タグを外します。メモ帳から削除される人はいません。",
+            "{} 人會去掉「{}」標籤，沒人會從小本本刪除。",
+        ],
+    ),
+    (
+        "会删掉他的全部 {} 个标签和 {} 条记录，把他从小本本删除。",
+        [
+            "All {} tags and {} lines for this player will be removed from the notebook.",
+            "このプレイヤーのタグ {} 件とメモ {} 件をすべてメモ帳から削除します。",
+            "會刪掉他的全部 {} 個標籤和 {} 條記錄，把他從小本本刪除。",
+        ],
+    ),
+    (
+        "删了没法撤销，只能从之前「导出数据」的备份里恢复。",
+        [
+            "This cannot be undone, except by restoring from a backup made with Export Data.",
+            "取り消せません。「データ書出」のバックアップからのみ復元できます。",
+            "刪了沒法撤銷，只能從之前「匯出資料」的備份裡恢復。",
+        ],
+    ),
+];
+
+static TABLE: LazyLock<Table> = LazyLock::new(|| {
+    let mut rows: HashMap<String, [String; 3]> = serde_json::from_str(include_str!("../assets/lang.json")).unwrap_or_default();
+    for (zh, to) in EXTRA {
+        rows.entry((*zh).into()).or_insert_with(|| to.map(String::from));
+    }
+    Table::new(rows)
+});
 
 /// `{"中文": ["English", "日本語"]}`; a key with `{…}` in it is a template.
 pub(crate) struct Table {
@@ -91,6 +151,7 @@ pub(crate) struct Table {
     templates: Vec<Template>,
 }
 struct Template {
+    zh: String,
     /// The fixed text around the holes: one more than there are holes.
     pieces: Vec<String>,
     holes: Vec<String>,
@@ -106,12 +167,28 @@ impl Table {
                 exact.insert(zh, to);
             } else if pieces[1..pieces.len() - 1].iter().all(|p| !p.is_empty()) && pieces.iter().any(|p| !p.is_empty()) {
                 // two holes side by side cannot be told apart, and holes alone say nothing
-                templates.push(Template { pieces, holes, to });
+                templates.push(Template { zh, pieces, holes, to });
             }
         }
         // ties by the text itself: the rows come from a map, and the same sentence must read the same every run
         templates.sort_by_cached_key(|t| (std::cmp::Reverse(t.pieces.iter().map(|p| p.chars().count()).sum::<usize>()), t.pieces.clone()));
         Table { exact, templates }
+    }
+
+    /// Translates the template pattern `zh` to `lang` and fills its holes with `args` verbatim.
+    pub(crate) fn fmt(&self, zh: &str, args: &[&str], lang: Lang) -> String {
+        let vals: Vec<Cow<'_, str>> = args.iter().map(|&a| Cow::Borrowed(a)).collect();
+        if let Some(tpl) = self.templates.iter().find(|t| t.zh == zh) {
+            let to = if lang == Lang::Zh { zh } else { &tpl.to[lang as usize - 1] };
+            return tpl.fill(to, &vals);
+        }
+        #[cfg(test)]
+        if lang == Lang::En && zh.chars().any(han) {
+            MISSED.with_borrow_mut(|m| m.insert(zh.to_string()));
+        }
+        let (pieces, holes) = split(zh);
+        let tpl = Template { zh: zh.to_string(), pieces, holes, to: [String::new(), String::new(), String::new()] };
+        tpl.fill(zh, &vals)
     }
 
     /// `s` in `lang`; `depth` how many times a figure's own words may be looked up again.
@@ -318,6 +395,22 @@ mod tests {
         set(Lang::Tw);
         assert_eq!(t("我方 諸葛巧思 被秒(100%血)"), "我方 諸葛巧思 被秒(100%血)");
         assert_eq!(t("敌方 諸葛巧思 血量 80%→10%(刚点亮)"), "敵方 諸葛巧思 血量 80%→10%(剛點亮)");
+        set(Lang::Zh);
+    }
+
+    #[test]
+    fn fmt_translates_pattern_and_keeps_args_verbatim() {
+        for (lang, expected_tag, expected_person, expected_ranked) in [
+            (Lang::Zh, "删掉「亚服开黑车队分组」这组", "从小本本删除 戦艦大和の艦長さん", "删掉「排位」这组"),
+            (Lang::En, "Delete group \"亚服开黑车队分组\"", "Remove 戦艦大和の艦長さん from notebook", "Delete group \"排位\""),
+            (Lang::Ja, "グループ「亚服开黑车队分组」を削除", "戦艦大和の艦長さん をメモ帳から削除", "グループ「排位」を削除"),
+            (Lang::Tw, "刪掉「亚服开黑车队分组」這組", "從小本本刪除 戦艦大和の艦長さん", "刪掉「排位」這組"),
+        ] {
+            set(lang);
+            assert_eq!(fmt("删掉「{}」这组", &["亚服开黑车队分组"]), expected_tag);
+            assert_eq!(fmt("从小本本删除 {}", &["戦艦大和の艦長さん"]), expected_person);
+            assert_eq!(fmt("删掉「{}」这组", &["排位"]), expected_ranked);
+        }
         set(Lang::Zh);
     }
 }

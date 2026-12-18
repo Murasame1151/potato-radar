@@ -1,6 +1,6 @@
 [package]
 name = "radar-app"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 
 [build-dependencies]
@@ -20,3 +20,6 @@ tokio.workspace = true
 ring = "0.17"
 # the user's own Win32 + Direct2D toolkit
 kit = { git = "https://github.com/Simohara/windows-widget-kit", rev = "f70185ac9092de8e9f788979c836d7e19e9045c6" }
+
+[lints]
+workspace = true

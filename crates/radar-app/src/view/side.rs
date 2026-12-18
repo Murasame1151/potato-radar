@@ -391,7 +391,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         match o.goal(chance_now(m)) {
             // a log from before 2026-12-16 has no even-odds line: what the difference takes, as it was
             None => {
-                let done = Some((o.dealt / o.target * 100.0).round()).filter(|_| fought && o.target > 0.0);
+                let done = (fought && o.target > 0.0).then(|| (o.dealt / o.target * 100.0).round());
                 // what it takes goes in the small print: the label leaves no room beside it
                 let need = (o.target > 0.0).then(|| format!("要打 {}", wan(Some(o.target))));
                 let (figure, small) = match done {
@@ -411,7 +411,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
                 if goal == Goal::Done {
                     lines.push((label.into(), String::new(), ("已稳".into(), GOLD), String::new(), Some(1.0), "goal"));
                 } else {
-                    let done = Some((o.done() / l * 100.0).round()).filter(|_| fought);
+                    let done = fought.then(|| (o.done() / l * 100.0).round());
                     let made = done.is_some_and(|d| d >= 100.0);
                     let figure = if made { (pct(done, 0), GOLD) } else { (wan(Some(l)), WHITE) };
                     // the bar's small print is what is done, no 胜率75% (user, 2026-12-17: "胜率进度条不显示胜率xxx");

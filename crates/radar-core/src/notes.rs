@@ -178,6 +178,32 @@ impl Notes {
         }
     }
 
+    /// Removes a person entirely from 小本本.
+    pub fn remove(&mut self, account: &str) {
+        self.people.remove(account);
+    }
+
+    /// Drops `tag` from everyone and from `custom`; people left with no tag and no line leave 小本本.
+    /// Returns `(people_who_lost_tag, people_who_left)`.
+    pub fn drop_tag(&mut self, tag: &str) -> (usize, usize) {
+        let (mut lost, mut left) = (0, 0);
+        self.people.retain(|_, n| {
+            let before = n.tags.len();
+            n.tags.retain(|t| t != tag);
+            let had = n.tags.len() < before;
+            if had {
+                lost += 1;
+            }
+            let gone = n.tags.is_empty() && n.lines.is_empty();
+            if had && gone {
+                left += 1;
+            }
+            !gone
+        });
+        self.custom.retain(|t| t != tag);
+        (lost, left)
+    }
+
     /// offered from then on. Only adds: one taken off a group in the game keeps the tag until it is taken off here.
     /// Returns how many people changed.
     pub fn import(&mut self, groups: &[Group], now: u64) -> usize {
@@ -371,5 +397,37 @@ mod tests {
         std::fs::write(dir.join(FILE), "{ half").unwrap();
         assert!(Notes::read(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_and_drop_tag_clean_up_people_and_custom_tags() {
+        let mut n = Notes::default();
+        n.toggle("1", "a", "黑名单", 10);
+        n.toggle("2", "b", "黑名单", 20);
+        n.toggle("2", "b", "大佬", 20);
+        n.toggle("3", "c", "黑名单", 30);
+        n.add("3", "c", "放行", &at("m"), 30);
+        n.make("4", "d", "黑名单", 40);
+        n.make("4", "d", "自定义组", 40);
+
+        // removing one person leaves everyone else and their order intact
+        n.remove("missing");
+        n.remove("4");
+        assert!(n.get("4").is_none());
+        assert_eq!(n.recent().iter().map(|r| r.0).collect::<Vec<_>>(), ["3", "2", "1"]);
+
+        // dropping a missing tag changes nothing
+        assert_eq!(n.drop_tag("不存在"), (0, 0));
+
+        // dropping 黑名单: 1, 2, 3 lose it; only 1 has no other tag or line and leaves
+        n.custom.push("黑名单".into());
+        assert_eq!(n.drop_tag("黑名单"), (3, 1));
+        assert!(n.get("1").is_none());
+        assert_eq!(n.get("2").unwrap().tags, ["大佬"]);
+        assert!(n.get("3").unwrap().tags.is_empty() && n.get("3").unwrap().lines.len() == 1);
+        assert_eq!(n.recent().iter().map(|r| r.0).collect::<Vec<_>>(), ["3", "2"]);
+        assert!(!n.custom.iter().any(|t| t == "黑名单"));
+        assert!(n.custom.iter().any(|t| t == "自定义组"));
+        assert_eq!(QUICK.len(), 8);
     }
 }

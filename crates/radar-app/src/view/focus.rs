@@ -115,6 +115,13 @@ pub(super) fn cause(c: &Cause, b: &Battle, zh: bool) -> String {
     }
 }
 
+/// How far a swing moved the chance, as its two ends are shown rounded: "+9", "−32". The replay's chips subtracted
+/// first and could say one point other than 重点 for the same swing.
+pub(super) fn moved(s: &Swing) -> String {
+    let (from, to) = ((s.p0 * 100.0).round(), (s.p1 * 100.0).round());
+    format!("{}{:.0}", if to > from { "+" } else { "−" }, (to - from).abs())
+}
+
 /// 转折: where the win chance swung and why, under `y`. Returns the bottom; `y` itself when there is none.
 fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
     let (shown, more) = told(&m.swings, TOLD);
@@ -132,8 +139,7 @@ fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
             (false, _, Some(theirs)) => format!("敌方已{theirs:.0}分"),
             _ => format!("{from:.0}→{to:.0}%"),
         };
-        let moved = format!("{}{:.0}", if to > from { "+" } else { "−" }, (to - from).abs());
-        (why, format!("{}　{beside}", mmss(s.to)), vec![(moved, if to > from { US } else { THEM })])
+        (why, format!("{}　{beside}", mmss(s.to)), vec![(moved(s), if to > from { US } else { THEM })])
     }).collect();
     let note = if more > 0 { format!("另有 {more} 处小波动") } else { "10秒内变8个点以上".into() };
     pen.list(y, "拐点", &note, "swings", 17.0, &rows)

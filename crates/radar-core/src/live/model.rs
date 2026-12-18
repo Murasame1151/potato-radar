@@ -144,7 +144,6 @@ impl LiveModel {
 
     /// Everyone's numbers: the estimates to come start from them.
     pub fn players(&mut self, players: &Players, seats: &HashMap<i64, due::Seat>, who: &HashMap<i64, Who>) -> Result<()> {
-        self.div_wr = players.iter().filter_map(|(a, t)| Some(((*a)?, t.get("div_wr")?))).collect();
         let seats: Vec<(i64, due::Seat)> = seats.iter().map(|(a, s)| (*a, s.clone())).collect();
         if let Some((classes, _)) = &mut self.clan {
             *classes = who.iter().map(|(a, w)| (*a, w.cls.clone())).collect();
@@ -158,6 +157,7 @@ impl LiveModel {
     }
 
     pub fn plan_view(&mut self, view: PlanView) {
+        self.div_wr = divisions::rates(&view.players);
         self.feed.call::<_, ()>(feed_op::PLAN_VIEW, &view);
     }
 
@@ -322,6 +322,144 @@ mod tests {
         let expected = 1.0 / (1.0 + (-(0.6_f64 / 0.4).ln() - corr).exp());
         let got = m5_chance(&[Event { kind: event::M5, x: [0.6, corr, 0.5, 1.0] }]).unwrap();
         assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn audit_u18_5_zero_division_battles_not_in_division_record() {
+        use crate::arena::{parse_arena_bytes, Arena};
+        use crate::battle;
+        use crate::fetch::{Combat, RawPlayer, Status};
+        use crate::game::Region;
+        use crate::plan_a::seat::plan_view;
+        use crate::ships::Catalog;
+        use radar_model_sys::Pull;
+
+        let catalog = Catalog::load(None);
+        let ship_id = "3248404240";
+        let make_raw = |name: &str, id: &str, all_b, all_w, solo_b, solo_w| RawPlayer {
+            name: name.into(),
+            account_id: Some(id.into()),
+            status: Status::Ready,
+            overall: Combat { battles: all_b, wins: all_w, damage: all_b * 50_000, frags: all_b, survived: all_b / 2 },
+            solo: Combat { battles: solo_b, wins: solo_w, ..Default::default() },
+            ships: HashMap::from([(ship_id.into(), Combat { battles: 50, wins: 25, damage: 2_500_000, frags: 50, survived: 25 })]),
+            ..RawPlayer::new(name)
+        };
+        let raws = vec![
+            make_raw("div_real", "1", 500, 220, 0, 0),
+            make_raw("zero_1", "2", 500, 220, 500, 220),
+            make_raw("zero_2", "3", 500, 220, 500, 220),
+        ];
+        let vehicles: Vec<String> = raws.iter().enumerate().map(|(i, r)| format!(r#"{{"id":{},"name":"{}","relation":{},"shipId":{ship_id}}}"#, i + 1, r.name, if i == 0 { 0 } else { 1 })).collect();
+        let arena: Arena = parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"pvp"}}"#, vehicles.join(",")).as_bytes()).unwrap();
+        let view = battle::build(&arena, Region::Asia, raws, &catalog, &Default::default());
+        let expected_real = view.allies.players[0].inputs.div_wr.unwrap();
+        assert!(expected_real < 46.0);
+        assert!((view.allies.players[1].inputs.div_wr.unwrap() - 56.5).abs() < 1e-9);
+
+        let mut model = LiveModel::new().unwrap();
+        let players = crate::win::players(&view);
+        model.players(&players, &HashMap::new(), &HashMap::new()).unwrap();
+        model.plan_view(plan_view(&view, &Default::default()));
+        // Simulate stream roster arrival (`feed.rs:201`) calling `players` again without `plan_view`:
+        // it must not overwrite `self.div_wr`.
+        model.players(&players, &HashMap::new(), &HashMap::new()).unwrap();
+
+        let pulls = [
+            Pull { accounts: vec![1, 2], ally: true, logit: 0.2 },
+            Pull { accounts: vec![2, 3], ally: true, logit: 0.66 },
+        ];
+        let (_, divs) = divisions::read(&pulls, &model.div_wr);
+        assert!((divs[0].record.unwrap() - expected_real).abs() < 1e-9, "got {:?}", divs[0].record);
+        assert_eq!(divs[0].kind, divisions::Kind::Toy);
+        assert_eq!(divs[1].record, None);
+        assert_eq!(divs[1].kind, divisions::Kind::Boss);
+    }
+
+    #[test]
+    fn prebuilt_lib_drops_shiptool_level_in_without_and_excludes_zero_div_battles_in_dirty3() {
+        if !crate::plan_a::Mode::NoApi.available() {
+            return;
+        }
+        use crate::arena::parse_arena_bytes;
+        use crate::battle;
+        use crate::fetch::{Combat, RawPlayer, Status};
+        use crate::game::Region;
+        use crate::plan_a::seat::plan_view;
+        use crate::ships::Catalog;
+        use radar_model_sys::SeatPlayer;
+
+        let catalog = Catalog::load(None);
+        let ship_id = "3248404240";
+        let make_raw = |name: &str, id: &str, all_b, all_w, solo_b, solo_w| RawPlayer {
+            name: name.into(),
+            account_id: Some(id.into()),
+            status: Status::Ready,
+            overall: Combat { battles: all_b, wins: all_w, damage: all_b * 50_000, frags: all_b, survived: all_b / 2 },
+            solo: Combat { battles: solo_b, wins: solo_w, ..Default::default() },
+            ships: HashMap::from([(ship_id.into(), Combat { battles: 50, wins: 25, damage: 2_500_000, frags: 50, survived: 25 })]),
+            ..RawPlayer::new(name)
+        };
+        let logit = |p: f64| (p / (1.0 - p)).ln();
+
+        // 1) M2: `own.without` must use the levelless ShipTool bracket rate, not `me`'s own level.
+        let run_without = |level: Option<usize>| -> f64 {
+            let arena = parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240},{"id":2,"name":"foe","relation":2,"shipId":3248404240}],"matchGroup":"pvp"}"#).unwrap();
+            let view = battle::build(&arena, Region::Asia, vec![make_raw("me", "1", 1000, 650, 1000, 650), make_raw("foe", "2", 1000, 500, 1000, 500)], &catalog, &Default::default());
+            let mut pv = plan_view(&view, &Default::default());
+            for p in &mut pv.players {
+                p.shiptool = Some([[1000, 420], [1000, 500], [1000, 620]]);
+            }
+            pv.players[0].level = level;
+            let mut feed = Feed::new().unwrap();
+            assert!(feed.call::<_, bool>(feed_op::PLAN, &(0u8, false)).unwrap_or(false));
+            feed.call::<_, ()>(feed_op::PLAYERS, &(crate::win::players(&view), Vec::<(i64, due::Seat)>::new(), Vec::<(i64, Who)>::new())).unwrap();
+            feed.call::<_, ()>(feed_op::PLAN_VIEW, &pv);
+            let fi = FrameIn {
+                stage: Some(1),
+                my_team: Some(0),
+                me: Some(1),
+                group: vec![1],
+                players: vec![
+                    FramePlayer { id: 1, account: Some(1), team: Some(0), max_hp: Some(40_000), ..Default::default() },
+                    FramePlayer { id: 2, account: Some(2), team: Some(1), max_hp: Some(40_000), ..Default::default() },
+                ],
+                ..Default::default()
+            };
+            feed.call::<_, FrameOut>(feed_op::FRAME, &fi).unwrap().own.unwrap().without
+        };
+        let without_hi = run_without(Some(2));
+        let without_lo = run_without(Some(0));
+        assert!((without_hi - without_lo).abs() < 1e-12, "without leaked player's ShipTool level: hi={without_hi} lo={without_lo}");
+
+        // 2) M3 (`dirty3`): enemy 3-div (#2 ~65.1%, #3 ~59.0%, #4 padded 56.5% with 0 div_battles)
+        let run_dirty3 = |e3_div_battles: u64| -> f64 {
+            let arena = parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240},{"id":2,"name":"e1","relation":2,"shipId":3248404240},{"id":3,"name":"e2","relation":2,"shipId":3248404240},{"id":4,"name":"e3","relation":2,"shipId":3248404240}],"matchGroup":"pvp"}"#).unwrap();
+            let view = battle::build(&arena, Region::Asia, vec![make_raw("me", "1", 500, 250, 500, 250), make_raw("e1", "2", 1000, 629, 500, 300), make_raw("e2", "3", 1000, 596, 500, 300), make_raw("e3", "4", 500, 220, 500, 220)], &catalog, &Default::default());
+            let mut pv = plan_view(&view, &Default::default());
+            let e3: &mut SeatPlayer = pv.players.iter_mut().find(|p| p.account_id.as_deref() == Some("4")).unwrap();
+            assert!((e3.div_wr.unwrap() - 56.5).abs() < 1e-9);
+            e3.div_battles = Some(e3_div_battles);
+            let mut feed = Feed::new().unwrap();
+            assert!(feed.call::<_, bool>(feed_op::PLAN, &(0u8, false)).unwrap_or(false));
+            feed.call::<_, ()>(feed_op::PLAYERS, &(crate::win::players(&view), Vec::<(i64, due::Seat)>::new(), Vec::<(i64, Who)>::new())).unwrap();
+            feed.call::<_, ()>(feed_op::PLAN_VIEW, &pv);
+            let fi = FrameIn {
+                stage: Some(1),
+                my_team: Some(0),
+                me: Some(1),
+                group: vec![1],
+                players: (1..=4)
+                    .map(|id| FramePlayer { id, account: Some(id), team: Some(if id == 1 { 0 } else { 1 }), division: Some(if id == 1 { 0 } else { 9 }), max_hp: Some(40_000), ..Default::default() })
+                    .collect(),
+                ..Default::default()
+            };
+            feed.call::<_, FrameOut>(feed_op::FRAME, &fi).unwrap().own.unwrap().with
+        };
+        let with_zero = run_dirty3(0);
+        let with_real = run_dirty3(500);
+        let d_logit = logit(with_zero) - logit(with_real);
+        assert!((d_logit - (-0.15)).abs() < 1e-9, "expected dirty3 shift -0.15 in prebuilt lib, got {d_logit} (with_zero={with_zero}, with_real={with_real})");
     }
 }
 

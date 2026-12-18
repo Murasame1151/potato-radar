@@ -76,6 +76,28 @@ pub fn operation(group: Option<&str>) -> bool {
     group == Some("pve")
 }
 
+/// The mode the server says a finished battle was, `commonList[5]` of its results, as a `matchGroup`: the header calls
+pub fn group_of(results: &serde_json::Value) -> Option<&'static str> {
+    Some(match results["commonList"][5].as_i64()? {
+        0 => "pvp",
+        1 => "training",
+        2 => "cooperative",
+        4 => "ranked",
+        6 => "pve",
+        8 => "clan",
+        9 => "event",
+        10 => "brawl",
+        _ => return None,
+    })
+}
+
+/// The arena block of a finished replay told by its results (`group_of`); one whose code is unknown keeps its header's.
+pub fn settle_group(arena: &mut serde_json::Value, results: &serde_json::Value) {
+    if let (Some(group), Some(a)) = (group_of(results), arena.as_object_mut()) {
+        a.insert("matchGroup".into(), group.into());
+    }
+}
+
 /// `random` of an arena block as JSON (a replay's header).
 pub fn random_json(arena: &serde_json::Value) -> bool {
     random(arena["matchGroup"].as_str(), arena["playersPerTeam"].as_u64())
@@ -145,8 +167,24 @@ pub fn parse_arena_bytes(bytes: &[u8]) -> Result<Arena> {
     Ok(arena)
 }
 
+/// come from the roster the game writes first into the battle's temp.korablireplay, and until it has, this fails and the
+/// caller looks again.
 pub fn read_arena(path: &Path) -> Result<Arena> {
-    parse_arena_bytes(&std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?)
+    let bytes = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
+    parse_arena_bytes(&bytes).or_else(|e| lesta_arena(path, &bytes).ok_or(e))
+}
+
+fn lesta_arena(path: &Path, bytes: &[u8]) -> Option<Arena> {
+    let mut arena: serde_json::Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
+    if !crate::live::lesta::is(&arena) || arena.get("vehicles").is_some() {
+        return None;
+    }
+    let temp = crate::game::live_replay(path);
+    let mut stream = std::fs::read(&temp).ok()?;
+    crate::live::lesta::adapt(&mut arena, &mut stream, None);
+    let filled = parse_arena_bytes(&serde_json::to_vec(&arena).ok()?).ok()?;
+    eprintln!("莱服阵容文件没有 vehicles，从 {}（{} 字节）的名单补了 {} 人", temp.display(), stream.len(), filled.vehicles.len());
+    Some(filled)
 }
 
 #[cfg(test)]
@@ -182,6 +220,30 @@ mod tests {
         assert!(!kept("pvp", Some(1)) && !kept("pvp", Some(9)));
         assert!(["cooperative", "pve", "event", "brawl"].iter().all(|g| !kept(g, Some(12))));
         assert!(!random(Some("ranked"), Some(7)));
+    }
+
+    #[test]
+    fn the_results_tell_the_mode() {
+        let header = || serde_json::json!({ "vehicles": [{ "id": 1, "name": "a", "relation": 0, "shipId": 1 }], "matchGroup": "pvp", "playersPerTeam": 12 });
+        let told = |code: serde_json::Value| {
+            let mut arena = header();
+            settle_group(&mut arena, &serde_json::json!({ "commonList": [1, 4622, 1797344620, 0, 9, code] }));
+            arena
+        };
+        assert!(recorded_json(&header()));
+        let room = told(1.into());
+        assert_eq!(room["matchGroup"], "training");
+        assert!(!random_json(&room) && !recorded_json(&room) && !counted_json(&room));
+        assert!(recorded_json(&told(0.into())) && random_json(&told(0.into())));
+        let ranked = told(4.into());
+        assert!(!random_json(&ranked) && counted_json(&ranked));
+        assert!(!counted_json(&told(8.into())) && recorded_json(&told(8.into())));
+        assert!([2, 6, 9, 10].iter().all(|c| !recorded_json(&told((*c).into()))));
+        // a code nobody has seen, or none: the header's
+        assert_eq!([told(3.into()), told(serde_json::Value::Null)].map(|a| a["matchGroup"].clone()), ["pvp", "pvp"]);
+        let mut bare = header();
+        settle_group(&mut bare, &serde_json::json!({}));
+        assert_eq!(bare, header());
     }
 
     #[test]

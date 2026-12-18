@@ -149,8 +149,8 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &s
         if !arena::human_random_json(&arena_json) || stale {
             if let Some(account) = replay::owner_account(file) {
                 let file_of = personal::file(data, account);
-                if !mine.contains_key(&account) {
-                    mine.insert(account, personal::read(&file_of, hyper)?);
+                if let std::collections::hash_map::Entry::Vacant(e) = mine.entry(account) {
+                    e.insert(personal::read(&file_of, hyper)?);
                 }
                 if mine[&account].pre.seen.iter().any(|s| s == id) {
                     return Ok(Some(false));
@@ -166,8 +166,8 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &s
     };
     let account = results["accountDBID"].as_i64().context("结算里没有本人")?;
     let file_of = personal::file(data, account);
-    if !mine.contains_key(&account) {
-        mine.insert(account, personal::read(&file_of, hyper)?);
+    if let std::collections::hash_map::Entry::Vacant(e) = mine.entry(account) {
+        e.insert(personal::read(&file_of, hyper)?);
     }
     let kept = &mine[&account];
     if kept.pre.seen.iter().any(|s| s == id) {

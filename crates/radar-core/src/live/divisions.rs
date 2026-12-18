@@ -28,7 +28,8 @@ pub struct Division {
     pub accounts: Vec<i64>,
     /// The whole division's pull, as `PlayerPull::points`.
     pub points: f64,
-    /// The members' division win rate (`Inputs::div_wr`, padded), averaged; None when none of them shows one.
+    /// The members' division win rate (`Inputs::div_wr`, padded), averaged, leaving out members with 0 division
+    /// battles; None when none of them shows a real record.
     pub record: Option<f64>,
     pub kind: Kind,
     /// The member whose pull alone is the largest.
@@ -52,6 +53,15 @@ fn kind(size: usize, points: f64, record: Option<f64>) -> Kind {
     } else {
         Kind::Plain
     }
+}
+
+/// Each ready account's division win rate, leaving out accounts with 0 division battles (whose `div_wr` is the pad alone).
+pub fn rates(players: &[radar_model_sys::SeatPlayer]) -> HashMap<i64, f64> {
+    players
+        .iter()
+        .filter(|p| p.status == 0 && p.div_battles != Some(0))
+        .filter_map(|p| Some((p.account_id.as_deref()?.parse().ok()?, p.div_wr?)))
+        .collect()
 }
 
 /// Everyone's pull and the divisions, from the win module's pulls and each account's division win rate.
@@ -113,5 +123,31 @@ mod tests {
         assert_eq!(kind(3, 30.0, None), Kind::Boss);
         assert_eq!(kind(3, -0.1, None), Kind::Toy);
         assert_eq!(kind(3, 10.0, None), Kind::Plain);
+    }
+
+    #[test]
+    fn rates_filters_non_ready_zero_div_battles_and_keeps_legacy_none() {
+        use radar_model_sys::{PlanView, SeatPlayer};
+
+        let seat = |id: &str, status, div_wr, div_battles| SeatPlayer {
+            account_id: Some(id.into()),
+            status,
+            div_wr,
+            div_battles,
+            ..Default::default()
+        };
+        let players = vec![
+            seat("1", 0, Some(60.0), Some(50)),
+            seat("2", 0, Some(56.5), Some(0)),
+            seat("3", 1, Some(65.0), Some(100)),
+            seat("4", 2, Some(65.0), Some(100)),
+            seat("5", 3, Some(65.0), Some(100)),
+            seat("6", 4, Some(65.0), Some(100)),
+        ];
+        assert_eq!(rates(&players), HashMap::from([(1, 60.0)]));
+
+        let legacy: PlanView = serde_json::from_str(r#"{"players":[{"status":0,"account_id":"7","div_wr":58.0}],"session":[]}"#).unwrap();
+        assert_eq!(legacy.players[0].div_battles, None);
+        assert_eq!(rates(&legacy.players), HashMap::from([(7, 58.0)]));
     }
 }

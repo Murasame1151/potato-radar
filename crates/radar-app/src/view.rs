@@ -5,6 +5,7 @@ mod shots;
 #[cfg(test)]
 pub(crate) mod tests;
 mod focus;
+mod help;
 mod history;
 mod notebook;
 mod parts;
@@ -39,8 +40,8 @@ const SIDE: f32 = 220.0;
 const BAR: f32 = 10.0;
 /// Where the tab bar ends: it stays, what is under it scrolls.
 const NAV: f32 = 53.0;
-/// 战绩 never asks for a taller window than this; the rest of it scrolls. Every other page asks for all of its content.
-const STATS_H: f32 = 720.0;
+/// Fixed height of the main window on every tab (`12v12` 海猴式 阵容 fits without a scroll bar); taller pages scroll in `v.pane`.
+pub const PAGE_H: f32 = 720.0;
 
 const INK: Color = Color::hex(0x14171a, 1.0);
 const MUTE: Color = Color::hex(0x59626b, 1.0);
@@ -130,6 +131,8 @@ pub enum Tab {
     History,
     Settings,
     Notebook,
+    /// 帮助: the questions players ask most (`help.rs`)
+    Help,
 }
 
 /// A day (`2026-12-11`) or a battle (`20261211_025530`) as a key that can be copied.
@@ -145,8 +148,11 @@ pub type Id = Key<15>;
 impl<const N: usize> Key<N> {
     pub fn of(s: &str) -> Self {
         let mut k = [0; N];
-        let b = s.as_bytes();
-        k[..b.len().min(N)].copy_from_slice(&b[..b.len().min(N)]);
+        let mut end = s.len().min(N);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        k[..end].copy_from_slice(&s.as_bytes()[..end]);
         Key(k)
     }
     pub fn as_str(&self) -> &str {
@@ -570,15 +576,23 @@ pub enum Hit {
     NoteEdit(usize),
     NoteDel(usize),
     NoteAll,
-    /// 小本本's page: someone in its list, by account, opened under his row or closed; 导入好友分组.
-    Book(u64),
+    /// 小本本's page: someone in section `0` (最近) or `1 + i` (foldable section `i`), opened under his row or closed;
+    /// 导入好友分组; foldable section header; delete a tag group; delete a person from his opened panel.
+    Book(usize, u64),
+    BookFold(usize),
+    BookDropTag(usize),
+    BookDropPerson,
     Contacts,
+    /// A question of 帮助, opened under its row or closed.
+    Help(usize),
     /// 导入好友分组's groups read from the game, one to tick (`View::pick`; `Pick` above is 阵容's), and 导入选中的; the window that asks
     /// before the mod goes into the game: 装 and 不装.
     Group(usize),
     Take,
     ModYes,
     ModNo,
+    /// 设置's 删除 mod beside 主播模式: the friends mod out of every build, 主播模式 off.
+    DropMod,
     /// The scrollbar thumbs of the right pane, the history in it, and the two tables of 战绩.
     PaneBar,
     ListBar,
@@ -613,9 +627,10 @@ pub enum Update {
 pub struct View {
     pub tab: Tab,
     pub open: Option<(bool, usize)>,
-    /// 小本本's page: whom it has opened, by account; and whether the opened player's lines are all on show.
-    pub book: Option<u64>,
+    /// 小本本's page: whether the opened player's lines are all on show (opened person and open sections live in `Radar` / `Lists`).
     pub note_all: bool,
+    /// 帮助: the question opened.
+    pub help: Option<usize>,
     /// 导入好友分组: the groups ticked, a bit each by their place in `Lists::found`; the window asking whether the
     /// mod may go into the game is open, and for which of the two that use it.
     pub pick: u32,
@@ -639,19 +654,49 @@ pub struct View {
     pub update: Update,
     /// The one-time window that says 个人修正 is now on is open (`update::told`).
     pub told: bool,
+    /// The same window, saying in red that the lagging friends mod is mended and 主播模式 off (`Radar::purge_mods`).
+    pub purged: bool,
     /// The one-time window about what goes to the author's server is open (`update::share`).
     pub share_ask: bool,
     pub size: (f32, f32),
     pub scale: f32,
 }
 
-/// Who asks to put the friends mod into the game (`notebook::ask_mod`, one window for both; user, 2026-12-17:
-/// "换成共用确认窗"): 小本本's 导入好友分组, or 主播模式 being ticked (turned on only if the user says yes).
+/// Which section of 小本本 a row belongs to, by stable key rather than its current index.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BookSec {
+    Recent,
+    Tag(String),
+    Untagged,
+}
+impl BookSec {
+    pub(crate) fn from_section(key: Option<String>) -> Self {
+        match key {
+            Some(tag) => Self::Tag(tag),
+            None => Self::Untagged,
+        }
+    }
+    pub(crate) fn matches(&self, key: &Option<String>) -> bool {
+        match (self, key) {
+            (Self::Tag(a), Some(b)) => a == b,
+            (Self::Untagged, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Who opens the shared confirm window (`notebook::ask_mod`, `View::mod_ask`):
+/// putting the friends mod in for 小本本 or 主播模式, or confirming a delete in 小本本.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ask {
     Notes,
     Streamer,
+    DropTag,
+    DropPerson(u64),
 }
+
+pub(crate) use notebook::RECENT as NOTEBOOK_RECENT;
+pub(crate) use notebook::section_keys as notebook_sections;
 
 /// Something that scrolls: where it is seen, and how high all of it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -702,16 +747,28 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     pen.clip = area;
     let content = body(&mut pen, m, d, v, NAV) - NAV + 22.0;
     let mut at = v.pane;
-    let pane = Bar::new(area, content, &mut at);
+    let mut pane = Bar::new(area, content, &mut at);
     if pane.is_some() {
-        // once more, with the bar taking its room
-        pen = Pen::new(v, measure);
-        pen.pane.1 -= BAR;
-        pen.clip = area;
-        pen.section("pane");
-        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
-        body(&mut pen, m, d, v, NAV - at.offset());
-        pen.item(Kind::PopClip);
+        // Measure at the narrowed width so wrapped text/chips count toward the scroll range;
+        // commit to the narrowed layout even if narrowing makes it fit (e.g. Roster crossing ROOMY),
+        // and only redraw when the final clamped offset differs from what was already drawn.
+        let draw = |offset: f32| {
+            let mut pen = Pen::new(v, measure);
+            pen.pane.1 -= BAR;
+            pen.clip = area;
+            pen.section("pane");
+            pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+            let start = NAV - offset;
+            let content = body(&mut pen, m, d, v, start) - start + 22.0;
+            pen.item(Kind::PopClip);
+            (pen, content)
+        };
+        let tried = at.offset();
+        let (narrow, content) = draw(tried);
+        at = v.pane;
+        pane = Bar::new(area, content, &mut at);
+        let offset = if pane.is_some() { at.offset() } else { 0.0 };
+        pen = if offset == tried { narrow } else { draw(offset).0 };
     }
     pen.clip = Rect::new(0.0, 0.0, w, h);
     if let Some(bar) = &pane {
@@ -735,9 +792,7 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
-    // 战绩, and a finished battle told in full, are taller than a screen: the window stops growing and the pane scrolls
-    let tall = v.tab == Tab::Stats || (v.tab == Tab::Focus && m.review.is_some());
-    let wanted = (NAV + content).max(440.0).min(if tall { STATS_H } else { f32::INFINITY }) + strip;
+    let wanted = PAGE_H + strip;
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, list: pen.list, rows: pen.rows, ships: pen.ships, heights: pen.heights }
 }
 
@@ -755,7 +810,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
     }));
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
     let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
-    let links = [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩"), (Hit::Tab(Tab::Notebook), "小本本")];
+    let links = [(Hit::Mini, "小窗"), (Hit::Tab(Tab::Settings), "设置"), (Hit::Tab(Tab::History), "历史"), (Hit::Tab(Tab::Stats), "战绩"), (Hit::Tab(Tab::Notebook), "小本本"), (Hit::Tab(Tab::Help), "帮助")];
     let links: Vec<_> = links.into_iter().filter(|(hit, _)| Some(*hit) != from).collect();
     // the tabs get smaller, down to 15, where they would run into the links at the right (English at 720)
     let found = matches!(v.update, Update::Found | Update::Asking);
@@ -837,6 +892,7 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, y: f32) -> f32 {
         Tab::Stats => stats::page(pen, d, v, y),
         Tab::Settings => settings::settings(pen, d, v, y),
         Tab::Notebook => notebook::page(pen, d, v, y),
+        Tab::Help => help::page(pen, v, y),
         _ => match &m.battle {
             Some(b) => focus::battle(pen, m, b, d, v, y),
             None => note(pen, y, "进入对局后自动显示", false),

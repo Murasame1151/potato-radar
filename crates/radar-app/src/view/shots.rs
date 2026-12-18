@@ -25,12 +25,12 @@ fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     super::mini(m, &View { prefs: Prefs { lang: lang(), ..v.prefs }, ..*v }, measure)
 }
 
-/// As the app does: as tall as the content (at least 440) unless `h` is given.
+/// Captures a page at `h` (default: its full unclipped content height, or `PAGE_H` if it fits without scrolling).
 fn shoot(dir: &std::path::Path, name: &str, m: &Model, d: &Lists, v: View, h: Option<f32>) {
     let v = View { prefs: Prefs { lang: lang(), ..v.prefs }, ..v };
     // a window taller than 440 folds the tables less tightly, so ask from a tall one
     let first = page(m, d, &View { size: (v.size.0, 3000.0), ..v }, &Approx);
-    // all of the page, to set beside the prototype: 战绩 itself asks for less and scrolls
+    // all of the page when `h` is None: 战绩/设置/小本本 themselves ask for PAGE_H and scroll
     let whole = page(m, d, &View { size: (v.size.0, 441.0), ..v }, &Approx).pane.map(|b| b.content + super::NAV);
     let height = h.unwrap_or(whole.unwrap_or(first.wanted).ceil());
     let p = page(m, d, &View { size: (v.size.0, height), ..v }, &Approx);
@@ -347,7 +347,8 @@ fn render_noted_players() {
     let d = Lists { notes: Some(&notes), contacts: "新贴了 23 人 · 好友 20 · 黑名单 3", ..Lists::default() };
     let v = View { size: (1060.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 0)), ..Default::default() };
     shoot(&dir, "roster-notes", &live, &d, v, None);
-    shoot(&dir, "notebook", &live, &d, View { tab: Tab::Notebook, open: None, book: Some(7003), ..v }, None);
+    let opened_7003 = (BookSec::Recent, 7003);
+    shoot(&dir, "notebook", &live, &Lists { book: Some(&opened_7003), ..d }, View { tab: Tab::Notebook, open: None, ..v }, None);
     // 导入好友分组: the groups read, two ticked; and the window that asks before the mod goes in
     let g = |tag: &str, n: usize| radar_core::notes::Group { tag: tag.into(), people: (0..n).map(|i| (i.to_string(), String::new())).collect() };
     let found = [g("好友", 97), g("黑名单", 23), g("DAlao", 12)];
@@ -355,6 +356,8 @@ fn render_noted_players() {
     shoot(&dir, "notebook-groups", &live, &picking, View { tab: Tab::Notebook, open: None, pick: 0b101, ..v }, None);
     let asking = Lists { mod_at: r"D:\World_of_Warships\bin\13699633\res_mods\PnFMods\PotatoRadarFriends", ..d };
     shoot(&dir, "notebook-mod-ask", &live, &asking, View { tab: Tab::Notebook, open: None, mod_ask: Some(crate::view::Ask::Notes), ..v }, Some(440.0));
+    // 帮助, the third question opened
+    shoot(&dir, "help", &live, &d, View { tab: Tab::Help, open: None, help: Some(2), ..v }, None);
 }
 #[test]
 #[ignore = "writes PNGs; run by hand to inspect a ranked roster"]
@@ -408,14 +411,73 @@ fn render_the_update_window() {
         shoot(&dir, &format!("update-{name}"), &m, &found, View { update, ..base }, Some(440.0));
     }
     shoot(&dir, "update-told", &m, &none, View { told: true, ..base }, Some(440.0));
+    shoot(&dir, "update-purged", &m, &none, View { purged: true, ..base }, Some(440.0));
     shoot(&dir, "update-share", &m, &none, View { share_ask: true, ..base }, Some(440.0));
     // 主播模式 being ticked: the window shared with 小本本 asks first; and 设置 with the friends mod's row
     use radar_core::streamer::Link;
     let asking = Lists { mod_at: r"D:\World_of_Warships\bin\13699633\res_mods\PnFMods\PotatoRadarFriends", ..none };
     shoot(&dir, "streamer-ask", &m, &asking, View { tab: Tab::Settings, mod_ask: Some(crate::view::Ask::Streamer), ..base }, Some(560.0));
     let streamer = View { tab: Tab::Settings, prefs: Prefs { streamer: true, ..base.prefs }, ..base };
-    shoot(&dir, "streamer-settings-linked", &m, &Lists { friends: Some(Link::Friends(97)), ..none }, streamer, None);
+    shoot(&dir, "streamer-settings-linked", &m, &Lists { friends: Some(Link::Friends(97)), mod_in: true, ..none }, streamer, None);
+    shoot(&dir, "streamer-drop-failed", &m, &Lists { mod_in: true, drop_failed: true, ..none }, View { tab: Tab::Settings, ..base }, Some(400.0));
     shoot(&dir, "update-share-smallest", &m, &none, View { share_ask: true, size: crate::app::MIN, ..base }, Some(crate::app::MIN.1));
     let p = mini(&m, &View { size: MINI, update: Update::Found, ..base }, &Approx);
     std::fs::write(dir.join("update-mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "writes PNGs; run by hand to inspect 小本本分组与设置滚动"]
+fn render_notebook_and_settings_tidy() {
+    let dir = shots_dir();
+    let mut notes = radar_core::notes::Notes::default();
+    let day = 1_797_400_000u64;
+    let place = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into() };
+    let mut groups = Vec::new();
+    groups.push(radar_core::notes::Group {
+        tag: "好友".into(),
+        people: (1..=97).map(|i| (format!("{}", 10_000 + i), format!("Friend_{i:02}"))).collect(),
+    });
+    groups.push(radar_core::notes::Group {
+        tag: "黑名单".into(),
+        people: (1..=23).map(|i| (format!("{}", 20_000 + i), format!("Blacklisted_{i:02}"))).collect(),
+    });
+    let dalao: Vec<_> = (1..=6)
+        .map(|i| (format!("{}", 10_000 + i), format!("Friend_{i:02}")))
+        .chain((1..=6).map(|i| (format!("{}", 30_000 + i), format!("DAlao_{i:02}"))))
+        .collect();
+    groups.push(radar_core::notes::Group { tag: "DAlao".into(), people: dalao });
+    notes.import(&groups, day);
+    notes.add("20001", "Blacklisted_01", "开局送一血还喷队友", &place("16_OC_bees_to_honey", "PASB018", "Iowa"), day + 10);
+    notes.add("10001", "Friend_01", "配合默契，防空护航", &place("19_OC_prey", "PJSD012", "Shimakaze"), day + 20);
+    notes.add("30001", "DAlao_01", "会看小地图转场", &place("34_OC_islands", "PASC020", "Des Moines"), day + 30);
+    notes.add("40001", "Untagged_01", "没贴标签但记了一条", &place("17_NA_fault_line", "", ""), day + 40);
+
+    let scrolled = |offset: f32| {
+        let mut s = Scroll::default();
+        s.fit(0.0, 1e6);
+        s.jump(offset);
+        s
+    };
+    let d = Lists { notes: Some(&notes), contacts: "新贴了 126 人 · 好友 97 · 黑名单 23 · DAlao 12", ..Lists::default() };
+    let base = View { size: (1060.0, PAGE_H), scale: 1.0, tab: Tab::Notebook, ..Default::default() };
+    shoot(&dir, "notebook-folded-1060", &Model::default(), &d, View { pane: scrolled(1e5), ..base }, Some(PAGE_H));
+    shoot(&dir, "notebook-folded-full-1060", &Model::default(), &d, base, None);
+
+    let black_idx = super::notebook::section_keys(&notes).iter().position(|k| k.as_deref() == Some("黑名单")).unwrap();
+    let open_black = [Some("黑名单".to_string())];
+    let d_open = Lists { book_open: &open_black, ..d };
+    let probe = page(&Model::default(), &d_open, &View { size: (1060.0, 3000.0), ..base }, &Approx);
+    let fold_y = probe.hits.iter().find(|h| h.1 == Hit::BookFold(black_idx)).unwrap().0.y;
+    let black_view = View { pane: scrolled((fold_y - NAV - 12.0).max(0.0)), ..base };
+    shoot(&dir, "notebook-blacklist-open-1060", &Model::default(), &d_open, black_view, Some(PAGE_H));
+    shoot(&dir, "notebook-drop-tag-ask-1060", &Model::default(), &Lists { drop_tag: Some("黑名单"), ..d_open }, View { mod_ask: Some(Ask::DropTag), ..black_view }, Some(PAGE_H));
+
+    let games = [
+        GameRow { path: r"D:\World_of_Warships".into(), note: "WG 游戏中心 · 最近一局：今天 · 自动选的".into() },
+        GameRow { path: r"D:\SteamLibrary\steamapps\common\World of Warships".into(), note: "Steam · 最近一局：1 年前".into() },
+    ];
+    let sd = Lists { games: &games, game: Some(0), ..Lists::default() };
+    let sbase = View { size: (1060.0, PAGE_H), scale: 1.0, tab: Tab::Settings, ..Default::default() };
+    shoot(&dir, "settings-top-1060", &Model::default(), &sd, sbase, Some(PAGE_H));
+    shoot(&dir, "settings-bottom-1060", &Model::default(), &sd, View { pane: scrolled(1e5), ..sbase }, Some(PAGE_H));
 }

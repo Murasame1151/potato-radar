@@ -7,7 +7,7 @@ mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
-use crate::view::{self, Ask, Bar, Day, Fx, GameRow, Got, Hit, Id, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
+use crate::view::{self, Ask, Bar, BookSec, Day, Fx, GameRow, Got, Hit, Id, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
 use radar_core::game::{self, Found, Source};
 use radar_core::contacts;
 use radar_core::notes::{self, Notes, Place};
@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// 1060 wide since 2026-12-16: the roster's two lines a player need it (user: "220加这个").
-pub const SIZE: (f32, f32) = (1060.0, 440.0);
+/// 1060 wide since 2026-12-16; fixed height `PAGE_H` since 2026-12-18.
+pub const SIZE: (f32, f32) = (1060.0, view::PAGE_H);
 pub const MIN: (f32, f32) = (720.0, 400.0);
 
 /// Seconds the pointer has to rest on something before its tip shows.
@@ -53,10 +53,18 @@ struct Saved {
     /// 个人修正 has been ticked once for a file from before it was on by default (user, 2026-12-16: "一次性都勾上").
     #[serde(default)]
     personal_on: bool,
+    /// The friends mod of v0.1.12 and before (its timers piled up and lagged the game) has been taken out of every
+    /// install once (`Radar::purge_mods`); false in files from before, and in a first start, and while an install
+    /// would not let it go (tried again at the next start).
+    #[serde(default)]
+    mod_purged: bool,
+    /// 主播模式 has been turned off for it and the user told, once, however many starts the taking out takes.
+    #[serde(default)]
+    mod_told: bool,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new(), personal_on: true }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false }
     }
 }
 impl Saved {
@@ -163,10 +171,18 @@ pub struct Radar {
     game_pick: String,
     /// 主播模式's friends mod as last looked at, and when (`tick` looks again every few seconds while 设置 is on show).
     friends: (Option<radar_core::streamer::Link>, f64),
+    /// Whether any build of the install in use holds that mod, 主播模式's or 小本本's: 设置's 删除 mod shows then.
+    mod_in: bool,
+    /// 删除 mod could not take it all out; cleared once the mod is gone.
+    drop_failed: bool,
     /// What 导出数据 and 导入数据 say on their right, and whether one of them is at work (its dialog included).
     backup: [String; 2],
     backing: Arc<AtomicBool>,
+    /// whether its box is open; what 导入好友分组 said last.
     notes: Notes,
+    book_open: Vec<Option<String>>,
+    book: Option<(BookSec, u64)>,
+    drop_tag: Option<String>,
     noting: Arc<AtomicBool>,
     contacts: String,
     /// 导入好友分组: the groups read and not yet put on; the folder the mod would go into.
@@ -211,6 +227,7 @@ impl Radar {
         let read: Option<Saved> = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok());
         // a ui.json from before 个人修正 was on by default: ticked now, and said so once
         let told = read.as_ref().is_some_and(|s| !s.personal_on);
+        let had = read.is_some();
         let saved = read
             .unwrap_or_else(|| {
                 let mut fresh = Saved::default();
@@ -235,6 +252,9 @@ impl Radar {
         }
         radar.view.share_ask = !radar.view.prefs.share_asked;
         radar.relist();
+        if !radar.saved.mod_purged {
+            radar.purge_mods(had);
+        }
         radar.friends_mod();
         if own {
             crate::serve(port, radar.chosen().map(|i| radar.games[i].path.as_path()), radar.view.prefs);
@@ -300,17 +320,54 @@ impl Radar {
         self.chosen().or((!self.games.is_empty()).then_some(0))
     }
 
+    /// Once, at the first start of the version that mended the friends mod (user, 2026-12-18: "下次更新时自动去玩家的每个
+    /// wows目录里删除旧的mod（不管有没有）"): the mod out of every build of every install found or picked, 小本本's too,
+    /// and 主播模式 off, to be ticked again by whoever wants it (which puts the mended mod in). `say`, a ui.json having
+    /// been there (a version before this one ran), opens the window that says so in red. One that will not go (the
+    /// old mod writing in a game left open) is tried again at the next start, without turning 主播模式 off or saying
+    /// so again; meanwhile `keep_mod` brings the copy in the install in use up to this version.
+    fn purge_mods(&mut self, say: bool) {
+        let mut clean = true;
+        for found in &self.games {
+            if let Err(e) = radar_core::streamer::drop_mod(&found.path, true) {
+                eprintln!("old friends mod not taken out of {}: {e}", found.path.display());
+                clean = false;
+            }
+        }
+        if !self.saved.mod_told {
+            (self.view.prefs.streamer, self.view.purged, self.saved.mod_told) = (false, say, true);
+        }
+        self.saved.mod_purged = clean;
+        self.save();
+    }
+
     fn friends_mod(&mut self) {
+        let mut kept = Ok(());
         if let Some(i) = self.in_use() {
-            crate::friends_mod(&self.games[i].path, self.view.prefs.streamer);
+            kept = crate::friends_mod(&self.games[i].path, self.view.prefs.streamer);
         }
         self.look_at_friends();
+        // shortcut: a game folder that will not take it in says nothing; friends then show as numbers, never by name.
+        // One that will not let it go says so in red, as 删除 mod does (Gemini's review, 2026-12-18); one that did
+        // takes back what was said before (Gemini's second review: it stuck)
+        match kept {
+            Err(e) if !self.view.prefs.streamer => {
+                eprintln!("friends mod not taken out as 主播模式 is off: {e}");
+                self.drop_failed = true;
+            }
+            Err(e) => eprintln!("friends mod not put in for 主播模式: {e}"),
+            Ok(()) => self.drop_failed = false,
+        }
     }
 
     fn look_at_friends(&mut self) {
         let game = self.in_use().map(|i| self.games[i].path.as_path());
         let link = game.map_or(radar_core::streamer::Link::Missing, radar_core::streamer::link);
         self.friends = (self.view.prefs.streamer.then_some(link), self.now);
+        self.mod_in = game.is_some_and(radar_core::streamer::mod_in);
+        // said until the mod is gone after all (taken out by hand, or by the game closed and 删除 mod again), as far as
+        // can be seen: a folder that cannot be looked into keeps it said. With 主播模式 on the mod is meant to be in
+        self.drop_failed &= !self.view.prefs.streamer && game.is_some_and(radar_core::streamer::mod_maybe_in);
     }
 
     fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, saved: Saved) -> Self {
@@ -343,9 +400,14 @@ impl Radar {
             game_rows: Vec::new(),
             game_pick: String::new(),
             friends: (None, 0.0),
+            mod_in: false,
+            drop_failed: false,
             backup: Default::default(),
             backing: Arc::default(),
             notes: Notes::default(),
+            book_open: Vec::new(),
+            book: None,
+            drop_tag: None,
             noting: Arc::default(),
             contacts: String::new(),
             found: Vec::new(),
@@ -512,7 +574,7 @@ impl Radar {
     }
 
     fn go(&mut self, tab: Tab) {
-        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings | Tab::Notebook) {
+        if matches!(tab, Tab::Stats | Tab::History | Tab::Settings | Tab::Notebook | Tab::Help) {
             (self.opened, self.playback) = (None, None);
         }
         if tab == Tab::Settings && self.post.is_some() {
@@ -529,7 +591,11 @@ impl Radar {
         }
         self.want_recent.store(matches!(tab, Tab::Stats | Tab::History | Tab::Settings), Ordering::Relaxed);
         let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
-        self.view = View { tab, open: None, book: None, note_all: false, pane: Scroll::default(), list: Scroll::default(), stats, ..self.view };
+        self.book_open.clear();
+        self.book = None;
+        self.drop_tag = None;
+        let mod_ask = self.view.mod_ask.filter(|a| !matches!(a, Ask::DropTag | Ask::DropPerson(_)));
+        self.view = View { tab, open: None, note_all: false, help: None, mod_ask, pane: Scroll::default(), list: Scroll::default(), stats, ..self.view };
     }
 
     /// A change of page: the old one leaves first, then `go` happens.
@@ -812,7 +878,7 @@ impl Radar {
             Hit::UpdateNow => self.take(),
             // asked again at the next start; until then 设置 still has it
             Hit::UpdateLater => self.view.update = Update::Found,
-            Hit::Told => self.view.told = false,
+            Hit::Told => (self.view.told, self.view.purged) = (false, false),
             // the server held back what goes to the author's server till now: started again with what was chosen
             Hit::Shared => {
                 (self.view.share_ask, self.view.prefs.share_asked) = (false, true);
@@ -864,40 +930,116 @@ impl Radar {
             }
             Hit::NoteMake | Hit::NoteAdd | Hit::NoteEdit(_) => self.type_note(hit),
             Hit::NoteAll => self.view.note_all = !self.view.note_all,
-            Hit::Book(account) => {
-                self.view.book = if self.view.book == Some(account) { None } else { Some(account) };
-                self.view.note_all = false;
+            Hit::Book(sec, account) => {
+                let section = if sec == 0 {
+                    Some(BookSec::Recent)
+                } else {
+                    view::notebook_sections(&self.notes).into_iter().nth(sec - 1).map(BookSec::from_section)
+                };
+                if let Some(section) = section {
+                    let this = (section, account);
+                    self.book = if self.book.as_ref() == Some(&this) { None } else { Some(this) };
+                    self.view.note_all = false;
+                }
+            }
+            Hit::BookFold(i) => {
+                if let Some(key) = view::notebook_sections(&self.notes).into_iter().nth(i) {
+                    if let Some(pos) = self.book_open.iter().position(|k| k == &key) {
+                        self.book_open.remove(pos);
+                        if self.book.as_ref().is_some_and(|(sec, _)| sec.matches(&key)) {
+                            self.book = None;
+                            self.view.note_all = false;
+                        }
+                    } else {
+                        self.book_open.push(key);
+                    }
+                }
+            }
+            Hit::BookDropTag(i) => {
+                if let Some(Some(tag)) = view::notebook_sections(&self.notes).into_iter().nth(i) {
+                    self.drop_tag = Some(tag);
+                    self.view.mod_ask = Some(Ask::DropTag);
+                }
+            }
+            Hit::BookDropPerson => {
+                if let Some((account, ..)) = self.noted()
+                    && let Ok(id) = account.parse::<u64>()
+                {
+                    self.drop_tag = None;
+                    self.view.mod_ask = Some(Ask::DropPerson(id));
+                }
             }
             Hit::Contacts => self.contacts(),
-            Hit::Group(i) => self.view.pick ^= 1 << i,
+            Hit::Help(i) => self.view.help = if self.view.help == Some(i) { None } else { Some(i) },
+            // a bit of `pick` each, for the 32 listed (Gemini's second review: unguarded)
+            Hit::Group(i) if i < 32 => self.view.pick ^= 1 << i,
+            Hit::Group(_) => {}
             Hit::Take if self.view.pick != 0 => {
                 let pick = self.view.pick;
-                let chosen = std::mem::take(&mut self.found).into_iter().enumerate().filter(|(i, _)| pick & (1 << i) != 0).map(|(_, g)| g).collect();
+                // the 32 listed only: `pick` has a bit each (Gemini's review, 2026-12-18: a 33rd shifted past it)
+                let chosen = std::mem::take(&mut self.found).into_iter().take(32).enumerate().filter(|(i, _)| pick & (1 << i) != 0).map(|(_, g)| g).collect();
                 self.view.pick = 0;
                 self.took(chosen);
             }
             Hit::Take => {}
-            Hit::ModYes if self.view.mod_ask == Some(Ask::Streamer) => {
-                self.view.mod_ask = None;
-                self.view.prefs.streamer = true;
-                self.save();
-                self.friends_mod();
-            }
-            Hit::ModYes => {
-                self.view.mod_ask = None;
-                let Some(game) = self.in_use().map(|i| self.games[i].path.clone()) else { return };
-                let said = match contacts::install(&game) {
-                    Ok(_) => "mod 已装好：重启游戏、进港后再点一次导入",
-                    Err(e) => {
-                        eprintln!("friends mod not installed in {}: {e}", game.display());
-                        "mod 没装上，游戏目录写不进去"
+            Hit::ModYes => match self.view.mod_ask.take() {
+                Some(Ask::Streamer) => {
+                    self.view.prefs.streamer = true;
+                    self.save();
+                    self.friends_mod();
+                }
+                Some(Ask::Notes) => {
+                    let Some(game) = self.in_use().map(|i| self.games[i].path.clone()) else { return };
+                    let said = match contacts::install(&game) {
+                        Ok(_) => "mod 已装好：重启游戏、进港后再点一次导入",
+                        Err(e) => {
+                            eprintln!("friends mod not installed in {}: {e}", game.display());
+                            "mod 没装上，游戏目录写不进去"
+                        }
+                    };
+                    self.contacts = crate::lang::t(said).into_owned();
+                    self.look_at_friends();
+                }
+                Some(Ask::DropTag) => {
+                    if let Some(tag) = self.drop_tag.take() {
+                        self.note("", "", |n, _| {
+                            n.drop_tag(&tag);
+                        });
                     }
-                };
-                self.contacts = crate::lang::t(said).into_owned();
+                }
+                Some(Ask::DropPerson(id)) => {
+                    let acc = id.to_string();
+                    self.note(&acc, "", |n, _| n.remove(&acc));
+                }
+                None => {}
+            },
+            // the mod out of every build, whoever put it in; 主播模式 off too, as on it would put the mod back at the next start
+            Hit::DropMod => {
+                self.view.prefs.streamer = false;
+                self.save();
+                let gone = self.in_use().map(|i| self.games[i].path.clone()).map_or(Ok(()), |game| {
+                    let gone = radar_core::streamer::drop_mod(&game, true);
+                    if let Err(e) = &gone {
+                        eprintln!("friends mod not taken out of {}: {e}", game.display());
+                    }
+                    gone
+                });
+                self.look_at_friends();
+                // after the look: a folder it could not see into is no reason to say it went (Gemini's second review)
+                self.drop_failed = gone.is_err();
+                // the groups it read, not yet put on, go with it (user, 2026-12-18: "加上"), once it has gone
+                if gone.is_ok() && !self.mod_in {
+                    self.found.clear();
+                    self.view.pick = 0;
+                }
             }
-            // 主播模式 stays off: on, it would put the mod in at every start
-            Hit::ModNo if self.view.mod_ask.take() == Some(Ask::Streamer) => {}
-            Hit::ModNo => self.contacts = crate::lang::t("没装 mod，没导入").into_owned(),
+            // 主播模式 stays off: on, it would put the mod in at every start; deletes leave everything unchanged
+            Hit::ModNo => {
+                self.drop_tag = None;
+                if self.view.mod_ask.take() == Some(Ask::Notes) {
+                    self.contacts = crate::lang::t("没装 mod，没导入").into_owned();
+                }
+            }
             Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar => {}
         }
     }
@@ -908,7 +1050,7 @@ impl Radar {
         let b = self.model().battle.as_ref();
         let place = |p: &crate::battle::Player| Place { map: b.map_or_else(String::new, |b| b.map.clone()), ship: p.ship.id.clone(), ship_name: p.ship.name.clone() };
         if self.view.tab == Tab::Notebook {
-            let account = self.view.book?;
+            let account = self.book.as_ref()?.1;
             let name = self.notes.get(&account.to_string()).map(|n| n.name.clone()).unwrap_or_default();
             let here = b.and_then(|b| b.player(account as i64)).map(place).unwrap_or_default();
             return Some((account.to_string(), name, here));
@@ -917,6 +1059,24 @@ impl Radar {
         let b = b?;
         let p = if enemy { &b.enemies } else { &b.allies }.players.get(row)?;
         Some((p.account_id.clone()?, p.name.clone(), place(p)))
+    }
+
+    /// Drops open foldable sections and an opened person row that no longer exist in `self.notes`.
+    fn prune_book(&mut self) {
+        let secs = view::notebook_sections(&self.notes);
+        self.book_open.retain(|k| secs.contains(k));
+        if let Some((sec, id)) = self.book.as_ref() {
+            let acc = id.to_string();
+            let keep = match sec {
+                BookSec::Recent => self.notes.recent().iter().take(view::NOTEBOOK_RECENT).any(|(a, _)| *a == acc),
+                BookSec::Tag(tag) => self.notes.get(&acc).is_some_and(|n| n.tags.iter().any(|t| t == tag)),
+                BookSec::Untagged => self.notes.get(&acc).is_some_and(|n| n.tags.is_empty() && !n.lines.is_empty()),
+            };
+            if !keep {
+                self.book = None;
+                self.view.note_all = false;
+            }
+        }
     }
 
     /// from. Without this version of the mod in the build the game runs, the window asking whether to put it in opens
@@ -932,13 +1092,31 @@ impl Radar {
         }
         let t = |s: &str| crate::lang::t(s).into_owned();
         match contacts::read(&game) {
-            Some(c) if c.how == "hub" => self.found(c.groups(&t("好友"), &t("黑名单"))),
+            Some(c) if c.how == "hub" => {
+                let groups = c.groups(&t("好友"), &t("黑名单"));
+                let read = !groups.is_empty();
+                self.found(groups);
+                // read into memory first, then the mod out of the game (主播模式 on: kept for it). An empty list is
+                // not done: its read 5 minutes on may still find the groups (Gemini's review, 2026-12-18)
+                let used = if read { contacts::used(&game, self.view.prefs.streamer) } else { Ok(()) };
+                self.look_at_friends();
+                if let Err(e) = used {
+                    eprintln!("friends mod not taken out of {} after the import: {e}", game.display());
+                    // 主播模式 on keeps the mod anyway: only the 小本本 mark failed to go, nothing to tell
+                    if !self.view.prefs.streamer {
+                        // 设置 shows 删除 mod while it says so, even where the folder could not be looked into
+                        self.drop_failed = true;
+                        self.contacts = t("读到了，但 mod 没删掉：先导入，再关游戏到 设置 → 主播模式 点「删除 mod」");
+                    }
+                }
+            }
             _ => self.contacts = t("mod 已装好，还没读到名单：重启游戏、进港后再点一次"),
         }
     }
 
     /// The window asking whether the friends mod may go into the game, saying where it would go.
     fn ask_mod(&mut self, ask: Ask) {
+        self.drop_tag = None;
         let game = self.in_use().map(|i| self.games[i].path.clone());
         self.mod_at = game.map_or_else(String::new, |g| contacts::dir(&g).map_or_else(|| g.display().to_string(), |d| d.display().to_string()));
         self.view.mod_ask = Some(ask);
@@ -968,7 +1146,9 @@ impl Radar {
     fn note(&mut self, account: &str, name: &str, f: impl FnOnce(&mut Notes, u64)) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         if self.post.is_none() {
-            return f(&mut self.notes, now);
+            f(&mut self.notes, now);
+            self.prune_book();
+            return;
         }
         let dir = radar_core::data::dir();
         match Notes::read(&dir) {
@@ -978,6 +1158,7 @@ impl Radar {
                     eprintln!("player notes not written ({account} {name}): {e}");
                 }
                 self.notes = notes;
+                self.prune_book();
             }
             Err(e) => eprintln!("player notes unreadable, left unchanged ({account} {name}): {e}"),
         }
@@ -1085,7 +1266,7 @@ impl Radar {
             None
         }
         .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|_| self.view.prefs.streamer) }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|_| self.view.prefs.streamer), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref() }
     }
 
     fn cycle_account(&mut self) {
@@ -1153,8 +1334,9 @@ impl App for Radar {
             self.layout_looked = now;
             self.reread_layout();
         }
-        // the game writes friends.json some seconds after it starts: 设置 follows it
-        if self.view.tab == Tab::Settings && self.view.prefs.streamer && now - self.friends.1 >= 3.0 {
+        // the game writes friends.json some seconds after it starts, and the mod may be taken out by hand: 设置 follows
+        // (and a failed delete is looked at again while said, though no mod could be seen: Gemini's third review)
+        if self.view.tab == Tab::Settings && (self.view.prefs.streamer || self.mod_in || self.drop_failed) && now - self.friends.1 >= 3.0 {
             self.look_at_friends();
         }
         if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
@@ -1246,10 +1428,11 @@ impl App for Radar {
                 }
                 News::Recent(Some(answer)) => {
                     // Drop a stale in-flight response for another account when the user just switched.
-                    if let (Some(want), Some(got)) = (self.account, answer.account) {
-                        if want != got && answer.accounts.iter().any(|a| a.id == want) {
-                            continue;
-                        }
+                    if let (Some(want), Some(got)) = (self.account, answer.account)
+                        && want != got
+                        && answer.accounts.iter().any(|a| a.id == want)
+                    {
+                        continue;
                     }
                     if self.account.is_some_and(|want| !answer.accounts.iter().any(|a| a.id == want)) {
                         self.account = answer.account;
@@ -1275,6 +1458,7 @@ impl App for Radar {
                     self.backup[usize::from(import)] = note;
                     if let (true, Ok(notes)) = (import, Notes::read(&radar_core::data::dir())) {
                         self.notes = notes;
+                        self.prune_book();
                     }
                     if settings {
                         self.adopt_settings();
@@ -1299,8 +1483,8 @@ impl App for Radar {
                         m.review = Some(review);
                     }
                 }
-                News::Replay(Ok(p)) => {
-                    self.replay.clear();
+                News::Replay(Ok((p, note))) => {
+                    self.replay = note;
                     self.show_replay(p);
                 }
                 News::Replay(Err(why)) => self.replay = why,

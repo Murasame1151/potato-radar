@@ -61,7 +61,9 @@ pub(super) fn replay(port: u16, replay: &Path) -> News {
     let (dir, id) = (Path::new(v["dir"].as_str().unwrap_or_default()), v["id"].as_str().unwrap_or_default());
     let swings = radar_core::history::swings(dir, id).and_then(|s| serde_json::from_value(serde_json::to_value(s).ok()?).ok()).unwrap_or_default();
     let played = radar_core::history::read_log(dir, id).and_then(|log| Playback::of_log(&log, swings));
-    News::Replay(played.ok_or_else(|| "没打开：这局的记录读不懂".into()))
+    // opened with whoever was found: the row says who was not, and why
+    let note = v["missed"].as_str().map(|m| format!("已打开，{m}")).unwrap_or_default();
+    News::Replay(played.map(|p| (p, note)).ok_or_else(|| "没打开：这局的记录读不懂".into()))
 }
 
 /// 近7天 of one account, asked for when his row is opened: the server keeps Yuyuko's answers a day (POST /recent7).
@@ -128,7 +130,8 @@ pub(super) enum News {
     /// Of the battle with this id, the live one once it is over or a past one.
     Review(String, crate::review::Review),
     /// 录像回放: the battle to step through, or why it could not be opened.
-    Replay(Result<Playback, String>),
+    /// The replay with what the 设置 row says of it then.
+    Replay(Result<(Playback, String), String>),
     /// The folder picked in 游戏目录.
     GameDir(std::path::PathBuf),
     /// 近7天 of an account: Some(None) when he played no random battle in seven days, None when there was no answer.

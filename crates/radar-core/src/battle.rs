@@ -34,7 +34,9 @@ pub struct ShipStats {
     pub avg_damage: Option<f64>,
     pub avg_frags: Option<f64>,
     pub survival: Option<f64>,
-    /// Shrunk values used for colours and the score.
+    /// `avg_damage` over the ship's expected damage, raw: what colours the shown average.
+    pub damage_ratio: Option<f64>,
+    /// Shrunk values used for the score.
     pub win_rate_adj: Option<f64>,
     pub damage_ratio_adj: Option<f64>,
     pub frags_ratio_adj: Option<f64>,
@@ -69,6 +71,8 @@ pub struct Inputs {
     /// whether the player is in a division in this battle (`win::team_features`).
     pub solo_wr: Option<f64>,
     pub div_wr: Option<f64>,
+    /// Division battles behind `div_wr` (all battles minus solo): 0 means `div_wr` is the pad alone.
+    pub div_battles: Option<u64>,
     /// The ship's strength among its tier and class at the player's own skill level, and the one for everybody
     /// (an account too small to have a level gets that).
     pub ship_str: Option<f64>,
@@ -236,6 +240,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     }
     view.inputs.solo_wr = Some(rating::padded_rate(raw.solo.wins, raw.solo.battles, rating::SOLO_PAD));
     view.inputs.div_wr = Some(rating::padded_rate(o.wins.saturating_sub(raw.solo.wins), o.battles.saturating_sub(raw.solo.battles), rating::DIV_PAD));
+    view.inputs.div_battles = Some(o.battles.saturating_sub(raw.solo.battles));
     if let Some(own) = rating::level(o.wins, o.battles).and_then(|lv| strength?[lv]) {
         view.inputs.ship_str = Some(own);
     }
@@ -297,9 +302,10 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         afk_account,
     };
 
-    // solo once there are 50 solo battles, the account's average battles added
+    // solo once there are 50 solo battles, with the all-tier vs near-tier win-rate gap removed
     let base = if raw.solo.battles >= 50 { raw.solo } else { o };
-    let prior_wr = rating::padded_win_rate(base.wins as f64, base.battles);
+    let base_wr = rating::padded_win_rate(base.wins as f64, base.battles);
+    let prior_wr = rating::prior_win_rate(base_wr, &raw.ships, |id| catalog.tier(id), view.ship.tier);
     let prior = rating::prior(&raw.ships, expected, |id| catalog.tier(id), view.ship.tier);
     let scored = expected.get(&view.ship.id).and_then(|e| rating::ship_score(s, *e, Some(prior), prior_wr));
     let per = |v: u64| (s.battles > 0).then(|| v as f64 / s.battles as f64);
@@ -309,6 +315,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         avg_damage: per(s.damage),
         avg_frags: per(s.frags),
         survival: (s.battles > 0).then(|| pct(s.survived, s.battles)),
+        damage_ratio: per(s.damage).zip(expected.get(&view.ship.id)).filter(|(_, e)| e.damage > 0.0).map(|(d, e)| d / e.damage),
         win_rate_adj: scored.map(|x| x.win_rate),
         damage_ratio_adj: scored.map(|x| x.damage_ratio),
         frags_ratio_adj: scored.map(|x| x.frags_ratio),
@@ -566,5 +573,76 @@ mod tests {
             let flags = player_view(raw, ship.clone(), false, &catalog, &expected).flags;
             assert_eq!((flags.afk_bot, flags.afk_account), (flagged, who.starts_with("AAA")), "{who}");
         }
+    }
+
+    #[test]
+    fn audit_u18_6_win_rate_prior_ignores_low_tiers() {
+        let catalog = Catalog::load(None);
+        let (t2, t5, t8, t10) = ("3768465392", "3545183952", "3248404240", "4276041424"); // Smith, HSF Hiei, Statenland, Yamato
+        let e = Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 };
+        let expected: ExpectedMap = [t2, t5, t8, t10].iter().map(|id| (id.to_string(), e)).collect();
+        let c = |battles: u64, wins: u64, ratio: f64| Combat { battles, wins, damage: (battles as f64 * ratio * 50_000.0) as u64, frags: (battles as f64 * ratio) as u64, survived: battles / 2 };
+        let ships = HashMap::from([(t2.to_string(), c(500, 340, 1.5)), (t5.to_string(), c(500, 340, 1.5)), (t8.to_string(), c(10, 4, 1.0))]);
+        let overall = Combat { battles: 1010, wins: 684, damage: 1010 * 50_000, frags: 1010, survived: 505 };
+        let solo = Combat { battles: 600, wins: 408, ..Default::default() };
+        let raw = RawPlayer { status: Status::Ready, overall, solo, ships, ..RawPlayer::new("monster") };
+        let v = player_view(raw, catalog.get(t10), false, &catalog, &expected);
+        assert!(v.flags.low_tier_monster);
+        let wr_adj = v.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
+        assert!(wr_adj < 50.0, "win_rate_adj={wr_adj}");
+        assert!(v.score.unwrap() < 1150.0, "score={:?}", v.score);
+
+        // Solo preference stays intact when all counted ships are near the sailed ship's tier.
+        let high_ships = HashMap::from([(t8.to_string(), c(1000, 625, 1.0))]);
+        let raw_solo = RawPlayer {
+            status: Status::Ready,
+            overall: Combat { battles: 1000, wins: 625, damage: 1000 * 50_000, frags: 1000, survived: 500 },
+            solo: Combat { battles: 500, wins: 275, ..Default::default() },
+            ships: high_ships,
+            ..RawPlayer::new("solo_pref")
+        };
+        let v_solo = player_view(raw_solo, catalog.get(t10), false, &catalog, &expected);
+        let wr_solo = v_solo.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
+        assert!((wr_solo - rating::padded_win_rate(275.0, 500)).abs() < 1e-9, "wr_solo={wr_solo}");
+    }
+
+    #[test]
+    fn prior_win_rate_counts_ships_without_expected_values() {
+        let catalog = Catalog::load(None);
+        let (t2, t5, t8, t10) = ("3768465392", "3545183952", "3248404240", "4276041424"); // Smith, HSF Hiei, Statenland, Yamato
+        let e = Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 };
+        let c = |battles: u64, wins: u64| Combat { battles, wins, damage: battles * 50_000, frags: battles, survived: battles / 2 };
+
+        // Case 1: high-tier ships without expected values (e.g. Lesta/new ships) must count in prior_win_rate like base_wr.
+        let expected_high_missing: ExpectedMap = [t2, t10].iter().map(|id| (id.to_string(), e)).collect();
+        let raw_high = RawPlayer {
+            status: Status::Ready,
+            overall: c(1100, 620),
+            solo: c(1100, 620),
+            ships: HashMap::from([(t2.to_string(), c(100, 70)), (t8.to_string(), c(1000, 550))]),
+            ..RawPlayer::new("lesta_high")
+        };
+        let v_high = player_view(raw_high, catalog.get(t10), false, &catalog, &expected_high_missing);
+        let wr_high = v_high.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
+        assert!((wr_high - rating::padded_win_rate(550.0, 1000)).abs() < 1e-9, "wr_high={wr_high}");
+
+        // Case 2: low-tier ships without expected values must still have their low-tier inflation removed.
+        let expected_low_missing: ExpectedMap = [t8, t10].iter().map(|id| (id.to_string(), e)).collect();
+        let raw_low = RawPlayer {
+            status: Status::Ready,
+            overall: c(510, 354),
+            solo: c(510, 354),
+            ships: HashMap::from([(t2.to_string(), c(250, 175)), (t5.to_string(), c(250, 175)), (t8.to_string(), c(10, 4))]),
+            ..RawPlayer::new("unexpected_low")
+        };
+        let v_low = player_view(raw_low.clone(), catalog.get(t10), false, &catalog, &expected_low_missing);
+        let wr_low = v_low.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
+        assert!((wr_low - rating::padded_win_rate(4.0, 10)).abs() < 1e-9, "wr_low={wr_low}");
+
+        // Case 3: unknown ship tier leaves base_wr unchanged.
+        let unknown_t10 = Ship { tier: 0, ..catalog.get(t10) };
+        let v_unk = player_view(raw_low, unknown_t10, false, &catalog, &expected_low_missing);
+        let wr_unk = v_unk.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
+        assert!((wr_unk - rating::padded_win_rate(354.0, 510)).abs() < 1e-9, "wr_unk={wr_unk}");
     }
 }

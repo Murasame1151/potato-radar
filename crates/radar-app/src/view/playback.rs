@@ -35,7 +35,7 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
 
     // the swings: as many chips as there is room for, the one on show among them
     let ink = |on: bool, up: bool| (13.0, 600, if on { WHITE } else if up { US } else { THEM });
-    let label = |s: &Swing| format!("{}  {:+.0}", mmss(s.to), (s.p1 - s.p0) * 100.0).replace('-', "−");
+    let label = |s: &Swing| format!("{}  {}", mmss(s.to), focus::moved(s));
     let widths: Vec<f32> = p.swings.iter().map(|s| pen.width(&label(s), ink(false, true)) + 16.0).collect();
     let fits = |from: usize, to: usize| widths[from..to].iter().map(|w| w + 6.0).sum::<f32>() - 6.0 <= x1 - x0;
     let mut first = current.unwrap_or(0).saturating_sub(4);
@@ -72,9 +72,48 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let when = mmss(s.to);
     pen.text(&when, x0, line, Align::Left, (16.0, 600, MUTE));
     let mut x = x0 + pen.width(&when, (16.0, 600, MUTE)) + 12.0;
-    let why = s.causes.iter().map(|c| focus::cause(c, b, v.prefs.zh)).collect::<Vec<_>>().join("，");
+    let why = why(s, b, v.prefs.zh);
     let room = x1 - 130.0 - x - 150.0;
     x += pen.ell(&why, x, line, room, Align::Left, (16.0, 600, INK)) + 14.0;
     let change = format!("{} → {}", pct(Some(s.p0 * 100.0), 1), pct(Some(s.p1 * 100.0), 1));
     pen.text(&change, x, line, Align::Left, (16.0, 600, if s.p1 > s.p0 { US } else { THEM }));
+}
+
+/// Every cause of a swing, in a line: a swing with none was left blank, and causes joined by "，" stayed Chinese in
+/// the other languages, which word a line part by part at " · " (2026-12-18).
+fn why(s: &Swing, b: &Battle, zh: bool) -> String {
+    if s.causes.is_empty() {
+        return "原因不明".into();
+    }
+    s.causes.iter().map(|c| focus::cause(c, b, zh)).collect::<Vec<_>>().join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::Cause;
+
+    fn swing(p0: f64, p1: f64, causes: Vec<Cause>) -> Swing {
+        Swing { to: 300.0, p0, p1, causes, score: vec![] }
+    }
+
+    #[test]
+    fn a_swing_is_told_in_every_language_and_never_blank() {
+        let b = super::super::tests::fixture();
+        assert_eq!(why(&swing(0.5, 0.6, vec![]), &b, true), "原因不明");
+        let cause = |kind: &str, zone: Option<usize>, owner: Option<&str>| Cause { kind: kind.into(), account: None, ally: Some(true), zone, owner: owner.map(Into::into), hp: Some((0.4, 0.0)), seen: Some(true) };
+        let both = why(&swing(0.6, 0.4, vec![cause("sink", None, None), cause("zone", Some(0), Some("enemy"))]), &b, true);
+        crate::lang::set(crate::lang::Lang::En);
+        let said = crate::lang::t(&both).into_owned();
+        crate::lang::set(crate::lang::Lang::Zh);
+        assert!(!said.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{both} -> {said}");
+    }
+
+    /// The chip and 重点 round the two numbers before they subtract: 50.4 -> 58.6 is 50→59%, +9 on both.
+    #[test]
+    fn a_chip_says_the_move_as_the_turns_list_does() {
+        assert_eq!(focus::moved(&swing(0.504, 0.586, vec![])), "+9");
+        assert_eq!(focus::moved(&swing(0.506, 0.594, vec![])), "+8");
+        assert_eq!(focus::moved(&swing(0.78, 0.46, vec![])), "−32");
+    }
 }

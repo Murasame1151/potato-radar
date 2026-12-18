@@ -72,23 +72,35 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
 
 /// Once, at the first start of a version that ticked 个人修正 for those who had it unticked (user, 2026-12-16:
 /// "一次性都勾上，在更新通知里标红"): the update window of the old version cannot colour a line, so the new one says it.
+/// Likewise once, at the first start of the version that took the lagging friends mod out of every install (user,
+/// 2026-12-18: "新版提示一定要加修复了导入黑名单/主播模式导致的游戏卡顿bug…主播模式按钮已关闭，需要的重新打开，用红字").
 pub(super) fn told(pen: &mut Pen, v: &View) {
-    if !v.told || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
+    if !(v.told || v.purged) || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
         return;
     }
     pen.cover();
     pen.section("told");
+    let mut lines: Vec<(&str, Ink)> = Vec::new();
+    if v.purged {
+        lines.push(("修复了导入黑名单/主播模式导致的游戏卡顿bug", (15.0, 600, THEM)));
+        lines.push(("「主播模式」已关闭，需要的请在 设置 里重新打开", (15.0, 400, THEM)));
+    }
+    if v.told {
+        lines.push(("「个人修正」已默认打开", (15.0, 600, THEM)));
+        lines.push(("不想要可在 设置 → 高级 里关掉", (15.0, 400, MUTE)));
+    }
     let (w, h) = v.size;
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
-    let height = PAD + 30.0 + 12.0 + 48.0 + 20.0 + 36.0 + PAD;
+    let height = PAD + 30.0 + 12.0 + 24.0 * lines.len() as f32 + 20.0 + 36.0 + PAD;
     let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + W - PAD);
     pen.fill(left, top, W, height, 12.0, WHITE);
     pen.text(&format!("已更新到 v{}", crate::update::running()), x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
     let at = top + PAD + 30.0 + 12.0;
-    pen.ell("「个人修正」已默认打开", x, at + base(24.0, 15.0), right - x, Align::Left, (15.0, 600, THEM));
-    pen.ell("不想要可在 设置 → 高级 里关掉", x, at + 24.0 + base(24.0, 15.0), right - x, Align::Left, (15.0, 400, MUTE));
-    let (row, ink) = (at + 48.0 + 20.0, (15.0, 600, WHITE));
+    for (i, (line, ink)) in lines.iter().enumerate() {
+        pen.ell(line, x, at + 24.0 * i as f32 + base(24.0, 15.0), right - x, Align::Left, *ink);
+    }
+    let (row, ink) = (at + 24.0 * lines.len() as f32 + 20.0, (15.0, 600, WHITE));
     let wide = pen.width("知道了", ink) + 36.0;
     let rect = Rect::new(right - wide, row, wide, 36.0);
     pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Told) { EVEN } else { INK } });
@@ -107,50 +119,130 @@ pub(super) const SHARE_SAYS: [&str; 3] = [
 /// Once, until it is answered: what goes to the author's server, and the two tick boxes of 设置 that send it, to choose
 /// here ("把两个复选框都放在窗口里让用户选"). After the other two windows.
 pub(super) fn share(pen: &mut Pen, v: &View) {
-    if !v.share_ask || v.told || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
+    if !v.share_ask || v.told || v.purged || matches!(v.update, Update::Asking | Update::Loading(_) | Update::Broken(_)) {
         return;
+    }
+    struct ShareLayout {
+        w: f32,
+        pad_x: f32,
+        pad_y: f32,
+        title_size: f32,
+        title_h: f32,
+        title_gap: f32,
+        body_size: f32,
+        line_h: f32,
+        para_gap: f32,
+        after_body: f32,
+        box_h: f32,
+        mode_size: f32,
+        btn_gap: f32,
     }
     pen.cover();
     pen.section("share");
     let (w, h) = v.size;
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
-    let say = (15.0, 400, INK);
-    // wider than the other windows so that it fits the smallest window (app::MIN, 720 × 400) in every language
-    const W: f32 = 560.0;
-    let room = W - 2.0 * PAD;
-    let paragraphs: Vec<Vec<String>> = SHARE_SAYS.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
-    let lines = paragraphs.iter().map(Vec::len).sum::<usize>() as f32;
-    let body = 22.0 * lines + 8.0 * (paragraphs.len() - 1) as f32;
     let boxes = [(Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay), (Toggle::Stats, "匿名统计", v.prefs.stats)];
-    // the modes' boxes under the first, indented as its words are
-    let strips = settings::mode_strips(pen, 15.0, room - 32.0);
-    let height = PAD + 30.0 + 12.0 + body + 12.0 + 34.0 * (boxes.len() + strips) as f32 + 20.0 + 36.0 + PAD;
-    let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
-    let (x, right) = (left + PAD, left + W - PAD);
-    pen.fill(left, top, W, height, 12.0, WHITE);
-    pen.text("对局数据上传", x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
-    let mut at = top + PAD + 30.0 + 12.0;
+    let wide = (w - 32.0).clamp(560.0, 688.0);
+    let full = (w - 16.0).clamp(560.0, 704.0);
+    let default = ShareLayout {
+        w: 560.0,
+        pad_x: PAD,
+        pad_y: PAD,
+        title_size: 20.0,
+        title_h: 30.0,
+        title_gap: 12.0,
+        body_size: 15.0,
+        line_h: 22.0,
+        para_gap: 8.0,
+        after_body: 12.0,
+        box_h: 40.0,
+        mode_size: 15.0,
+        btn_gap: 20.0,
+    };
+    let presets = [
+        ShareLayout { ..default },
+        ShareLayout { w: wide, ..default },
+        ShareLayout {
+            w: wide,
+            pad_x: 20.0,
+            pad_y: 16.0,
+            title_size: 18.0,
+            title_h: 24.0,
+            title_gap: 6.0,
+            body_size: 14.0,
+            line_h: 19.0,
+            para_gap: 4.0,
+            after_body: 6.0,
+            box_h: 30.0,
+            mode_size: 14.0,
+            btn_gap: 10.0,
+        },
+        ShareLayout {
+            w: full,
+            pad_x: 16.0,
+            pad_y: 12.0,
+            title_size: 17.0,
+            title_h: 22.0,
+            title_gap: 4.0,
+            body_size: 12.5,
+            line_h: 16.0,
+            para_gap: 3.0,
+            after_body: 4.0,
+            box_h: 26.0,
+            mode_size: 12.5,
+            btn_gap: 8.0,
+        },
+    ];
+    let measure = |l: &ShareLayout| {
+        let room = l.w - 2.0 * l.pad_x;
+        let say = (l.body_size, 400, INK);
+        let paragraphs: Vec<Vec<String>> = SHARE_SAYS.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
+        let lines = paragraphs.iter().map(Vec::len).sum::<usize>() as f32;
+        let body = l.line_h * lines + l.para_gap * (paragraphs.len() - 1) as f32;
+        let strips = settings::mode_strips(pen, l.mode_size, room - 32.0);
+        let height = l.pad_y + l.title_h + l.title_gap + body + l.after_body + l.box_h * boxes.len() as f32 + 40.0 * strips as f32 + l.btn_gap + 36.0 + l.pad_y;
+        (room, paragraphs, strips, height)
+    };
+    let mut picked = None;
+    for l in &presets {
+        let m = measure(l);
+        if m.3 + 16.0 <= h {
+            picked = Some((l, m));
+            break;
+        }
+    }
+    let (l, (room, paragraphs, strips, height)) = picked.unwrap_or_else(|| {
+        let l = presets.last().unwrap();
+        (l, measure(l))
+    });
+    let (left, top) = ((w - l.w) / 2.0, ((h - height) / 2.0).max(0.0));
+    let (x, right) = (left + l.pad_x, left + l.w - l.pad_x);
+    pen.fill(left, top, l.w, height, 12.0, WHITE);
+    pen.text("对局数据上传", x, top + l.pad_y + base(l.title_h, l.title_size), Align::Left, (l.title_size, 600, INK));
+    let mut at = top + l.pad_y + l.title_h + l.title_gap;
     for (i, lines) in paragraphs.iter().enumerate() {
-        let ink = if i == 0 { say } else { (15.0, 400, MUTE) };
+        let ink = if i == 0 { (l.body_size, 400, INK) } else { (l.body_size, 400, MUTE) };
         for line in lines {
-            pen.put(line, x, at + base(22.0, 15.0), Align::Left, ink);
-            at += 22.0;
+            pen.put(line, x, at + base(l.line_h, l.body_size), Align::Left, ink);
+            at += l.line_h;
         }
-        at += 8.0;
+        if i + 1 < paragraphs.len() {
+            at += l.para_gap;
+        }
     }
-    at += 4.0;
+    at += l.after_body;
     for (which, text, on) in boxes {
-        let rect = Rect::new(x - 8.0, at - 3.0, right - x + 16.0, 40.0);
+        let rect = Rect::new(x - 8.0, at, right - x + 16.0, l.box_h);
         pen.hit(rect, Hit::Toggle(which));
-        pen.check(Rect::new(x, at + 7.0, 20.0, 20.0), 2.0, on);
-        pen.ell(text, x + 32.0, at + 5.0 + base(24.0, 15.0), right - x - 32.0, Align::Left, choice(15.0, false, v.hover == Some(Hit::Toggle(which))));
-        at += 34.0;
+        pen.check(Rect::new(x, at + (l.box_h - 20.0) / 2.0, 20.0, 20.0), 2.0, on);
+        pen.ell(text, x + 32.0, at + base(l.box_h, l.body_size), right - x - 32.0, Align::Left, choice(l.body_size, false, v.hover == Some(Hit::Toggle(which))));
+        at += l.box_h;
         if which == Toggle::Relay {
-            settings::modes(pen, x + 32.0, at - 3.0, 15.0, room - 32.0, v);
-            at += 34.0 * strips as f32;
+            settings::modes(pen, x + 32.0, at, l.mode_size, room - 32.0, v);
+            at += 40.0 * strips as f32;
         }
     }
-    let (row, ink) = (at + 20.0, (15.0, 600, WHITE));
+    let (row, ink) = (at + l.btn_gap, (15.0, 600, WHITE));
     let wide = pen.width("确定", ink) + 48.0;
     let rect = Rect::new(right - wide, row, wide, 36.0);
     pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Shared) { EVEN } else { INK } });

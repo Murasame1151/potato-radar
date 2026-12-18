@@ -10,3 +10,6 @@ tokio.workspace = true
 radar-core = { path = "../radar-core" }
 radar-model-sys = { path = "../radar-model-sys", features = ["host", "serde"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

@@ -40,6 +40,15 @@ pub struct Lists<'a> {
     pub mod_at: &'a str,
     /// 主播模式's friends mod, for its row in 设置: none while the switch is off.
     pub friends: Option<radar_core::streamer::Link>,
+    /// That mod in some build of the game, 主播模式's or 小本本's: 删除 mod beside 主播模式.
+    pub mod_in: bool,
+    /// 删除 mod failed (the game holding the folder, most likely): said in red in its row.
+    pub drop_failed: bool,
+    /// 小本本's open foldable sections (by key: `Some(tag)` or `None` for 未贴标签), opened person `(section, account)`,
+    /// and the full tag pending deletion when `View::mod_ask == Some(Ask::DropTag)`.
+    pub book_open: &'a [Option<String>],
+    pub book: Option<&'a (BookSec, u64)>,
+    pub drop_tag: Option<&'a str>,
 }
 
 /// An install as 设置 lists it: its folder, and where it was found and when it was last played.

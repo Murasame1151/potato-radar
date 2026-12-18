@@ -93,12 +93,29 @@ pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
     Some((account, arena_name))
 }
 
+/// Block 0 (the arena JSON) of a replay, without reading or decrypting the packet stream: the mode its header says.
+pub fn header_arena(path: &Path) -> Option<serde_json::Value> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if head[..4] != MAGIC {
+        return None;
+    }
+    let size = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    if !(2..=(4 << 20)).contains(&size) {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    f.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
 /// Recording player's account id from the replay header's last block (`"<account id>.<number>"`), without decrypting.
 pub fn owner_account(path: &Path) -> Option<i64> {
     header_info(path)?.0
 }
 
-/// (arena JSON, packet stream) of a finished replay.
+/// (arena JSON, packet stream) of a finished replay. Once over, the arena's `matchGroup` is the mode its results say
 pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
     let b = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
     let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).context("录像文件不完整");
@@ -127,6 +144,9 @@ pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
     if super::lesta::is(&arena) {
         super::lesta::adapt(&mut arena, &mut stream, blocks.get(1).copied());
     }
+    if let Some(results) = results(&stream) {
+        crate::arena::settle_group(&mut arena, &results);
+    }
     Ok((arena, stream))
 }
 
@@ -136,6 +156,25 @@ pub fn is_replay(path: &Path) -> bool {
 }
 
 pub const EXTENSIONS: [&str; 2] = ["wowsreplay", "korablireplay"];
+
+/// stream is empty, so nothing needs encrypting.
+#[cfg(test)]
+pub(crate) fn training_room(over: bool) -> Vec<u8> {
+    // Blowfish-ECB encrypted zlib stream of empty payload, as in learn.rs's tests
+    const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];
+    let arena = br#"{"clientVersionFromXml":"26,12,0,8873943","playerName":"a","vehicles":[{"id":1,"name":"a","relation":0,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#;
+    let results: &[u8] = if over { br#"{"arenaUniqueID":1,"accountDBID":7,"commonList":[1,4622,1797344620,0,9,1]}"# } else { b"" };
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    for b in [&arena[..], results, b"7.123"] {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&EMPTY_STREAM);
+    out
+}
 
 /// The results packet of a finished replay. The client adds it only once the battle is over, even if the player left
 pub fn results(stream: &[u8]) -> Option<serde_json::Value> {
@@ -252,6 +291,9 @@ pub struct Follower {
     /// The running battle every `SIGHT` seconds, with where every ship is and whether it is in sight: what the review of
     pub sights: Vec<Sight>,
     due: f64,
+    /// A Lesta client's temp.korablireplay: its packets get WG's numbers as they come (`lesta::renumber`). Not for a
+    /// finished replay, which `read` has renumbered already.
+    pub lesta: bool,
 }
 
 const STEP: f64 = 10.0;
@@ -259,7 +301,7 @@ pub const SIGHT: f64 = 5.0;
 
 impl Follower {
     pub fn new(decoder: Decoder) -> Self {
-        Self { decoder, buf: Vec::new(), clock: 0.0, snaps: Vec::new(), next: 0.0, sights: Vec::new(), due: 0.0 }
+        Self { decoder, buf: Vec::new(), clock: 0.0, snaps: Vec::new(), next: 0.0, sights: Vec::new(), due: 0.0, lesta: false }
     }
 
     /// Appends the bytes read since last time and plays every packet that is now complete; returns how many.
@@ -269,7 +311,8 @@ impl Follower {
         let (mut pos, mut n) = (0, 0);
         while let Some(p) = next_packet(&self.buf, &mut pos) {
             self.decoder.clock = p.time as f64;
-            let ok = self.decoder.packet(p.kind, p.data).is_ok();
+            let kind = if self.lesta { super::lesta::renumber(p.kind) } else { p.kind };
+            let ok = self.decoder.packet(kind, p.data).is_ok();
             if ok && p.time as f64 >= self.next {
                 self.next = p.time as f64 + STEP;
                 self.snaps.extend(self.decoder.snapshot());
@@ -454,5 +497,40 @@ mod tests {
         assert_eq!(header_info(&p_one), Some((None, Some("gabale".into()))));
         assert_eq!(owner_account(&p_one), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every finished replay in the folders has a mode code `arena::group_of` knows; prints what the header said against
+    /// what the results say. Run again after a big client update: the code may move.
+    #[test]
+    #[ignore = "reads real replays: RADAR_MODE_REPLAYS=<folder>;<folder>"]
+    fn real_replays_tell_their_mode() {
+        let Some(dirs) = std::env::var("RADAR_MODE_REPLAYS").ok() else {
+            return eprintln!("skipped: no RADAR_MODE_REPLAYS");
+        };
+        let mut files = Vec::new();
+        for dir in dirs.split(';') {
+            crate::recent::store::replays(Path::new(dir), &mut files);
+        }
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for file in &files {
+            let (Some(header), Ok((arena, stream))) = (header_arena(file), read(file)) else { continue };
+            let Some(results) = results(&stream) else { continue };
+            assert!(crate::arena::group_of(&results).is_some(), "{}: code {}", file.display(), results["commonList"][5]);
+            *seen.entry(format!("{}/{} -> {}", header["matchGroup"], header["playersPerTeam"], arena["matchGroup"])).or_default() += 1;
+        }
+        eprintln!("{} replays: {seen:#?}", files.len());
+    }
+
+    /// Read as what the server says, or as its header while it is not over.
+    #[test]
+    fn a_finished_replay_is_the_mode_its_results_say() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (room, unfinished) = (dir.join("room.korablireplay"), dir.join("unfinished.korablireplay"));
+        std::fs::write(&room, training_room(true)).unwrap();
+        std::fs::write(&unfinished, training_room(false)).unwrap();
+        let got = [&room, &unfinished].map(|f| read(f).unwrap().0["matchGroup"].clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, ["training", "pvp"]);
     }
 }

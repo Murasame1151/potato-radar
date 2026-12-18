@@ -28,11 +28,11 @@ fn a_map_goes_by_the_name_the_settings_pick() {
         let v = View { prefs: Prefs { maps: which, ..Default::default() }, ..view() };
         assert!(texts(&page(&m, &v)).contains(&name), "{which:?}");
         // 设置 offers all three
-        let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 1100.0), ..v });
+        let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 1500.0), ..v });
         assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::Maps(_))).count(), 3);
         // the GitHub row names the QQ group for feedback in Chinese, GitHub in English and Japanese
         assert!(p.hits.iter().filter(|h| h.1 == Hit::GitHub).count() == 1 && texts(&p).contains(&"加群反馈 274187814"));
-        let en = page(&m, &View { tab: Tab::Settings, size: (840.0, 1100.0), prefs: Prefs { lang: Lang::En, ..v.prefs }, ..v });
+        let en = page(&m, &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::En, ..v.prefs }, ..v });
         assert!(texts(&en).contains(&"GitHub") && !texts(&en).iter().any(|t| t.contains("274187814")));
         assert!([Hit::Export, Hit::ImportData].iter().all(|h| p.hits.iter().filter(|x| x.1 == *h).count() == 1) && ["导出数据", "导入数据"].iter().all(|t| texts(&p).contains(t)));
         assert!(["完整版胜率模型", "个人修正"].iter().all(|t| texts(&p).contains(t)));
@@ -54,24 +54,76 @@ fn settings_list_the_installs_and_only_several_can_be_picked() {
 }
 
 #[test]
-fn the_advanced_rows_sit_below_the_installs() {
+fn settings_cards_follow_the_grouped_order() {
     let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
     let d = Lists { games: &rows, game: Some(0), ..Lists::default() };
-    let p = super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1200.0), ..view() }, &Flat);
+    let p = super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1600.0), ..view() }, &Flat);
     let top = |want: Hit| p.hits.iter().find(|h| h.1 == want).map(|h| h.0.y).unwrap_or_else(|| panic!("{want:?}"));
-    let games = top(Hit::Game(1));
-    for advanced in [Hit::Toggle(Toggle::Full), Hit::Toggle(Toggle::Personal), Hit::Import, Hit::Replay] {
-        assert!(top(advanced) > games, "{advanced:?}");
+    let head = |title: &str| {
+        p.scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Text { text, y, .. } if text == title => Some(*y),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing heading {title}"))
+    };
+    let headings = ["显示", "备份与录像", "游戏目录", "上传与统计", "胜率模型", "更新与反馈", "实验"];
+    assert!(headings.windows(2).all(|w| head(w[0]) < head(w[1])), "{:?}", texts(&p));
+    assert!(!texts(&p).contains(&"高级"));
+    assert!(top(Hit::Toggle(Toggle::Zh)) < top(Hit::Maps(Maps::Asia)) && top(Hit::Maps(Maps::Asia)) < top(Hit::Import));
+    assert!(top(Hit::Import) < top(Hit::Export) && top(Hit::ImportData) < top(Hit::Game(0)) && top(Hit::Game(1)) < top(Hit::Toggle(Toggle::Relay)));
+    assert!(top(Hit::Toggle(Toggle::Stats)) < top(Hit::Toggle(Toggle::Full)) && top(Hit::Toggle(Toggle::Personal)) < top(Hit::Toggle(Toggle::Update)));
+    assert!(top(Hit::GitHub) < top(Hit::Replay));
+}
+
+#[test]
+fn settings_hit_rects_do_not_overlap_at_min_width() {
+    let games = [
+        GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() },
+        GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() },
+    ];
+    let d = Lists { games: &games, game: Some(0), mod_in: true, friends: Some(radar_core::streamer::Link::Waiting), ..Lists::default() };
+    let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+    let allowed = |a: Hit, b: Hit| {
+        matches!((a, b), (Hit::DropMod, Hit::Toggle(Toggle::Streamer)) | (Hit::Toggle(Toggle::Streamer), Hit::DropMod))
+    };
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        for (h, pane) in [(2000.0, Scroll::default()), (PAGE_H, Scroll::default()), (PAGE_H, down(450.0)), (PAGE_H, down(1e5))] {
+            let v = View {
+                tab: Tab::Settings,
+                size: (crate::app::MIN.0, h),
+                pane,
+                prefs: Prefs { lang, streamer: true, ..Default::default() },
+                ..view()
+            };
+            let p = super::page(&Model::default(), &d, &v, &Flat);
+            let hits: Vec<_> = p.hits.iter().copied().filter(|(r, _)| r.y >= NAV).collect();
+            if h == 2000.0 {
+                assert!(p.pane.is_none(), "expected unclipped full Settings page at height {h} ({lang:?})");
+                for want in [Hit::Toggle(Toggle::Upload(3)), Hit::Toggle(Toggle::Stats), Hit::Replay] {
+                    assert!(hits.iter().any(|h| h.1 == want), "missing {want:?} in {lang:?}");
+                }
+            }
+            for (i, &(ra, ha)) in hits.iter().enumerate() {
+                for &(rb, hb) in &hits[i + 1..] {
+                    assert!(
+                        !overlaps(ra, rb) || allowed(ha, hb),
+                        "overlapping 设置 hits in {lang:?} at {}x{h} (scroll {}): {ha:?} ({ra:?}) vs {hb:?} ({rb:?})",
+                        crate::app::MIN.0,
+                        pane.offset(),
+                    );
+                }
+            }
+        }
     }
-    for everyday in [Hit::Toggle(Toggle::Zh), Hit::GitHub, Hit::Export, Hit::Toggle(Toggle::Update), Hit::Check] {
-        assert!(top(everyday) < top(Hit::Game(0)), "{everyday:?}");
-    }
-    assert!(texts(&p).contains(&"高级"));
+    crate::lang::set(Lang::Zh);
 }
 
 #[test]
 fn the_backup_rows_say_how_the_last_one_went() {
-    let v = View { tab: Tab::Settings, size: (840.0, 700.0), ..view() };
+    let v = View { tab: Tab::Settings, size: (840.0, 1000.0), ..view() };
     let d = Lists { backup: ["导出了 115 局 · 38.2 MB", ""], ..Lists::default() };
     let p = super::page(&Model::default(), &d, &v, &Flat);
     let t = texts(&p);
@@ -143,15 +195,16 @@ fn an_answer_becomes_the_page() {
     let struck = p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Styled { style, .. } if style.strike)).count();
     assert_eq!(struck + m.frame.as_ref().unwrap().ship_weights.len(), players);
 
-    // an opened player asks for a taller window; in a short one the pane scrolls and its first rows are out of reach
+    // an opened player makes the pane taller; in a short window the pane scrolls and its first rows are out of reach
     let open = View { open: Some((true, 0)), ..roster };
     let tall = page(&m, &open);
-    assert!(tall.wanted > p.wanted);
+    assert_eq!(tall.wanted, PAGE_H);
+    assert!(tall.pane.unwrap().content > p.pane.map_or(0.0, |b| b.content));
     let low = page(&m, &View { pane: down(1e5), size: (840.0, 300.0), ..open });
     // the tab bar stays: only what is under it scrolls
-    assert_eq!(low.pane.unwrap().content + NAV, tall.wanted);
+    assert_eq!(low.pane.unwrap().content, tall.pane.unwrap().content);
     assert!(low.hits.iter().all(|(r, h)| r.y >= 0.0 && r.bottom() <= 300.0 && *h != Hit::Player(true, 0)));
-    assert!(page(&m, &View { size: (840.0, tall.wanted), ..open }).pane.is_none());
+    assert!(page(&m, &View { size: (840.0, low.pane.unwrap().content + NAV), ..open }).pane.is_none());
 
     // who is to blame: by the damage while the battle runs, by the experience once it is settled
     let account = m.battle.as_ref().unwrap().enemies.players[0].account_id.clone().unwrap().parse().unwrap();
@@ -351,7 +404,7 @@ fn a_replayed_battle_has_its_strip_with_why_the_chance_moved() {
     p.at = 100.0;
     assert!(texts(&at(&p)).contains(&"还没有拐点"));
     // the strip is under everything, and the window grows by it
-    assert!(t.wanted >= 440.0 + 170.0);
+    assert_eq!(t.wanted, PAGE_H + 170.0);
     assert_eq!(page(&p.model(), &v).wanted + 170.0, at(&p).wanted);
 }
 
@@ -545,6 +598,7 @@ fn every_region_has_its_tip() {
     // what the user writes stays his: English here, so that only the program's words are looked for
     book.toggle("11", "Wang", "大佬", 5);
     book.add("11", "Wang", "calls spots", &radar_core::notes::Place { map: "16_OC_bees_to_honey".into(), ship: "PASB018".into(), ship_name: "Iowa".into() }, 9);
+    book.add("12", "Li", "runs early", &radar_core::notes::Place::default(), 4);
     // as the app makes them: its own two in the window's language, the user's group by its own name
     let found = [radar_core::notes::Group { tag: "Friends".into(), people: vec![("11".into(), "Wang".into())] }, radar_core::notes::Group { tag: "DAlao".into(), people: vec![] }];
     // and every text of the same pages and tips drawn in English: what still has Chinese in it lacks a line in lang.json
@@ -563,9 +617,9 @@ fn every_region_has_its_tip() {
         let two_acc = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
         views.push((Lists { account: Some(&two_acc), ..lists(&got, &history) }, View { tab: Tab::Stats, ..view() }));
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
-        // 设置 after an update failed: the link over a mirror
-        views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), ..view() }));
-        views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(1e5), ..view() }));
+        // 设置 scrolled to middle and bottom (incl. Update::Failed's manual link)
+        views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(450.0), ..view() }));
+        views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), pane: self::down(1e5), ..view() }));
         // a newer release found: 有新版 in the tab bar
         views.push((lists(&got, &history), View { update: Update::Found, ..view() }));
         views.push((lists(&importing, &history), View { tab: Tab::History, list: self::down(1e5), ..view() }));
@@ -573,12 +627,22 @@ fn every_region_has_its_tip() {
         // the end of a finished battle's page
         views.push((lists(&got, &history), View { tab: Tab::Focus, pane: self::down(1e5), ..view() }));
         views.push((Lists { playback: Some(&replayed), ..lists(&got, &history) }, View { tab: Tab::Focus, ..view() }));
-        // 小本本, someone opened in it
-        views.push((Lists { notes: Some(&book), ..lists(&got, &history) }, View { tab: Tab::Notebook, book: Some(11), ..view() }));
+        // 小本本, someone opened in it, a foldable tag section open, and both delete confirms
+        let open_dalao = [Some("大佬".to_string())];
+        let opened_wang = (BookSec::Recent, 11);
+        views.push((Lists { notes: Some(&book), book: Some(&opened_wang), ..lists(&got, &history) }, View { tab: Tab::Notebook, ..view() }));
+        views.push((Lists { notes: Some(&book), book_open: &open_dalao, ..lists(&got, &history) }, View { tab: Tab::Notebook, ..view() }));
+        views.push((Lists { notes: Some(&book), drop_tag: Some("大佬"), ..lists(&got, &history) }, View { tab: Tab::Notebook, mod_ask: Some(Ask::DropTag), ..view() }));
+        views.push((Lists { notes: Some(&book), ..lists(&got, &history) }, View { tab: Tab::Notebook, mod_ask: Some(Ask::DropPerson(11)), ..view() }));
         // its groups read from the game to pick from, one ticked; and the window that asks before the mod goes in
         views.push((Lists { notes: Some(&book), found: &found, ..lists(&got, &history) }, View { tab: Tab::Notebook, pick: 1, ..view() }));
         views.push((Lists { notes: Some(&book), mod_at: r"D:\Games\bin\1\res_mods\PnFMods\PotatoRadarFriends", ..lists(&got, &history) }, View { tab: Tab::Notebook, mod_ask: Some(Ask::Notes), ..view() }));
         views.push((Lists { mod_at: r"D:\Games\bin\1\res_mods\PnFMods\PotatoRadarFriends", ..lists(&got, &history) }, View { tab: Tab::Settings, mod_ask: Some(Ask::Streamer), ..view() }));
+        // 删除 mod beside 主播模式, the mod in the game
+        views.push((Lists { mod_in: true, friends: Some(radar_core::streamer::Link::Waiting), ..lists(&got, &history) }, View { tab: Tab::Settings, ..view() }));
+        views.push((Lists { mod_in: true, drop_failed: true, ..lists(&got, &history) }, View { tab: Tab::Settings, ..view() }));
+        // the one-time window after an update, both its messages
+        views.push((lists(&got, &history), View { told: true, purged: true, ..view() }));
         // 阵容 laid out 海猴式, everyone on two lines with his division's chip, and with all the battle's figures
         views.push((lists(&got, &history), View { tab: Tab::Roster, prefs: Prefs { ape: true, ..Prefs::default() }, ..view() }));
         let live = [Some(Fig::Dealt), Some(Fig::LiveXp), Some(Fig::Spot), Some(Fig::Ratio), Some(Fig::Hp), Some(Fig::Pull)];
@@ -788,7 +852,7 @@ fn a_day_is_two_rows_of_tiles_read_from_the_oldest_battle() {
         let p = super::page(&Model::default(), &lists(&got, &[]), &View { tab: Tab::Stats, stats: Stats { day: latest, shown: latest, ..Default::default() }, size: (w, 3000.0), ..view() }, &Flat);
         let (t, b) = (texts(&p), boxes(&p));
         // the table's narrow column head is 分房 as well
-        let head = usize::from(t.iter().any(|x| *x == "评价"));
+        let head = usize::from(t.contains(&"评价"));
         assert_eq!(["分房", "结果"].map(|s| t.iter().filter(|x| **x == s).count()), [lines + head, lines], "{n} at {w}");
         // a column a battle, in time order from the left, a later line under an earlier one
         let cols: Vec<(Rect, Id)> = p.hits.iter().filter_map(|(r, h)| if let Hit::Pick(id) = h { Some((*r, *id)) } else { None }).collect();
@@ -846,14 +910,14 @@ fn the_stats_page_keeps_the_window_at_one_height() {
     let latest = Some(Day::of(answer().answer.summary.days.keys().last().unwrap()));
     // folded or unfolded, a day or the total: the window stays, the page scrolls
     for (day, open) in [(None, false), (latest, false), (latest, true)] {
-        let p = stats_at(840.0, STATS_H, Stats { day, shown: day, open: [open; 2], ..Default::default() }, Tab::Stats);
-        assert_eq!(p.wanted, STATS_H);
-        assert!(p.pane.unwrap().content + NAV > STATS_H);
+        let p = stats_at(840.0, PAGE_H, Stats { day, shown: day, open: [open; 2], ..Default::default() }, Tab::Stats);
+        assert_eq!(p.wanted, PAGE_H);
+        assert!(p.pane.unwrap().content + NAV > PAGE_H);
     }
-    // little to show: no taller than it needs
+    // little to show: still the fixed height
     let empty = Got { answer: recent::Answer::default(), down: false };
     let p = super::page(&Model::default(), &lists(&empty, &[]), &View { tab: Tab::Stats, size: (840.0, 440.0), ..view() }, &Flat);
-    assert_eq!(p.wanted, 440.0);
+    assert_eq!(p.wanted, PAGE_H);
 }
 
 #[test]
@@ -897,7 +961,15 @@ fn the_history_lists_every_battle_by_day() {
     let p = super::page(&Model::default(), &d, &View { tab: Tab::History, size: (840.0, 700.0), list: down(1e5), ..view() }, &Flat);
     assert!(!p.hits.iter().any(|h| h.1 == Hit::Open(Id::of(&nolog.id))));
     // the list scrolls in its own region, the day at its top keeps its heading
-    assert_eq!(p.list.unwrap().area.h, 489.0);
+    // it reaches down to the pane's bottom margin, however tall the window, and the pane itself does not scroll
+    assert_eq!((p.list.unwrap().area.bottom(), p.pane.is_none()), (700.0 - 22.0, true));
+    let tall = super::page(&Model::default(), &d, &View { tab: Tab::History, size: (840.0, 1000.0), ..view() }, &Flat);
+    assert_eq!((tall.list.unwrap().area.bottom(), tall.pane.is_none()), (1000.0 - 22.0, true));
+    // a lower window is grown to the list's 489 (the page asks for it), a screen too low for that fits it
+    let short = super::page(&Model::default(), &d, &View { tab: Tab::History, size: (840.0, 600.0), ..view() }, &Flat);
+    assert_eq!((short.list.unwrap().area.h, short.wanted > 600.0), (489.0, true));
+    let low = super::page(&Model::default(), &d, &View { tab: Tab::History, size: (840.0, 400.0), ..view() }, &Flat);
+    assert_eq!(low.list.unwrap().area.bottom(), 400.0 - 22.0);
     assert!(texts(&p).iter().any(|t| t.starts_with("12-10")));
 }
 
@@ -999,7 +1071,7 @@ fn a_finished_battle_is_told_again_under_its_swings() {
     assert!(["−55", "+33", "+36", "沉 4 : 2", "64→9%", "全场", "10.0万", "拿下B点，之后进账", "120 分", "Player_03 · 4分钟连沉", "3 条", "平时 11.0万 · 经验 1200 · 命中 30% · 存活 11:40", "8.5万 · 1340经验"].iter().all(|w| t.contains(w)), "{t:?}");
     // a kind this build does not know is left out; the window stops growing and the pane scrolls
     assert!(!t.contains(&"0:01"));
-    assert_eq!(super::page(&m, &lists(&got, &history), &View { size: (840.0, 440.0), ..v }, &Flat).wanted, super::STATS_H);
+    assert_eq!(super::page(&m, &lists(&got, &history), &View { size: (840.0, 440.0), ..v }, &Flat).wanted, super::PAGE_H);
 
     // before the results are in nobody has been judged; and a battle of which nothing could be worked out says nothing
     m.review = Some(crate::review::Review { settled: false, best: Vec::new(), ..told() });
@@ -1099,8 +1171,7 @@ fn the_layout_file_sets_the_six_figures_and_tolerates_old_and_newer_ones() {
     // the heads are what was picked: 3 over 3; 界面设置 opens the page
     let mut m = Model { battle: Some(fixture()), ..Default::default() };
     play(&mut m);
-    let mut prefs = Prefs::default();
-    prefs.figs = [Some(Fig::Pr), Some(Fig::Karma), None, None, None, None];
+    let prefs = Prefs { figs: [Some(Fig::Pr), Some(Fig::Karma), None, None, None, None], ..Default::default() };
     let p = page(&m, &View { tab: Tab::Roster, prefs, size: (1060.0, 700.0), ..view() });
     assert!(texts(&p).contains(&"PR") && texts(&p).contains(&"人品") && !texts(&p).contains(&"船场次"), "{:?}", texts(&p));
     assert!(texts(&p).contains(&"界面设置") && p.hits.iter().any(|h| h.1 == Hit::Figs));
@@ -1219,13 +1290,29 @@ fn a_noted_player_wears_a_sticker_and_the_opened_one_can_be_noted() {
     assert_eq!((lines(&open), open.hits.iter().filter(|h| matches!(h.1, Hit::NoteEdit(_))).count()), (5, 5));
     let all = at(&View { note_all: true, ..opened });
     assert_eq!(lines(&all), 7);
-    assert!(all.wanted > open.wanted + 40.0);
+    let content = |v: &View| super::page(&m, &d, &View { size: (1060.0, 200.0), ..*v }, &Flat).pane.unwrap().content;
+    assert!(content(&View { note_all: true, ..opened }) > content(&opened) + 40.0);
     // the opened player's panel grows by the notes
-    let bare = super::page(&m, &Lists::default(), &opened, &Flat);
-    assert!(open.wanted > bare.wanted + 60.0, "{} {}", open.wanted, bare.wanted);
+    let bare = super::page(&m, &Lists::default(), &View { size: (1060.0, 200.0), ..opened }, &Flat);
+    assert!(content(&opened) > bare.pane.unwrap().content + 60.0);
     assert!(!bare.hits.iter().any(|h| matches!(h.1, Hit::NoteTag(_) | Hit::NoteAdd)));
     let nobody = at(&View { open: Some((true, 2)), ..roster });
     assert!(!nobody.hits.iter().any(|h| matches!(h.1, Hit::NoteTag(_) | Hit::NoteMake | Hit::NoteAdd)));
+}
+
+/// 帮助: a row each question in help.json; the one opened has its answer under it, all of it inside the card.
+#[test]
+fn help_lists_the_questions_and_opens_one() {
+    let faq = &*super::help::FAQ;
+    assert!(faq.len() >= 2 && faq.iter().all(|qa| !qa.q.is_empty() && !qa.a.is_empty()), "help.json read");
+    let v = View { tab: Tab::Help, size: (840.0, 3000.0), ..view() };
+    let at = |p: &Page, i: usize| p.hits.iter().find(|h| h.1 == Hit::Help(i)).map(|h| h.0);
+    let shut = super::page(&Model::default(), &Lists::default(), &v, &Flat);
+    assert!((0..faq.len()).all(|i| at(&shut, i).is_some()));
+    let open = super::page(&Model::default(), &Lists::default(), &View { help: Some(0), ..v }, &Flat);
+    let first: String = faq[0].a.chars().filter(|c| *c != '\n').take(4).collect();
+    assert!(open.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, .. } if text.starts_with(&first))), "answer drawn");
+    assert!(at(&open, 1).unwrap().y >= at(&shut, 1).unwrap().y + 24.0, "the rows below make room");
 }
 
 #[test]
@@ -1236,18 +1323,32 @@ fn the_notebook_lists_everyone_noted_and_opens_one() {
     let d = Lists { notes: Some(&notes), contacts: "新贴了 2 人", ..Lists::default() };
     let v = View { tab: Tab::Notebook, size: (1060.0, 1500.0), ..view() };
     let p = super::page(&Model::default(), &d, &v, &Flat);
-    let rows: Vec<Hit> = p.hits.iter().map(|h| h.1).filter(|h| matches!(h, Hit::Book(_))).collect();
-    assert_eq!(rows, [Hit::Book(22), Hit::Book(11)], "the last changed first");
+    // 最近 is open (sec 0); the tag section (sec 1) and 未贴标签 (sec 2) are folded by default
+    let rows: Vec<Hit> = p.hits.iter().map(|h| h.1).filter(|h| matches!(h, Hit::Book(..))).collect();
+    assert_eq!(rows, [Hit::Book(0, 22), Hit::Book(0, 11)], "the last changed first in 最近");
+    // someone with no line written takes one line, someone with lines two (user, 2026-12-18: an imported group of
+    // 0 条 rows made the page long)
+    let high = |hit: Hit| p.hits.iter().find(|h| h.1 == hit).unwrap().0.h;
+    assert!(high(Hit::Book(0, 11)) < 40.0 && high(Hit::Book(0, 22)) > 50.0, "{} {}", high(Hit::Book(0, 11)), high(Hit::Book(0, 22)));
+    let folds: Vec<Hit> = p.hits.iter().map(|h| h.1).filter(|h| matches!(h, Hit::BookFold(_))).collect();
+    assert_eq!(folds, [Hit::BookFold(0), Hit::BookFold(1)]);
+    assert!(texts(&p).contains(&"最近") && texts(&p).contains(&"未贴标签"));
+    assert!(!p.hits.iter().any(|h| matches!(h.1, Hit::BookDropTag(_) | Hit::BookDropPerson | Hit::NoteAdd)));
     assert!(p.hits.iter().any(|h| h.1 == Hit::Contacts) && p.hits.iter().any(|h| h.1 == Hit::Tab(Tab::Notebook)));
-    assert!(!p.hits.iter().any(|h| matches!(h.1, Hit::NoteAdd)));
-    let opened = super::page(&Model::default(), &d, &View { book: Some(11), ..v }, &Flat);
+    // opening the tag section shows its rows and 删掉这组; opening 未贴标签 has no 删掉这组
+    let both_secs = [Some("大佬".to_string()), None];
+    let open_sec = super::page(&Model::default(), &Lists { book_open: &both_secs, ..d }, &v, &Flat);
+    assert!(open_sec.hits.iter().any(|h| h.1 == Hit::Book(1, 11)) && open_sec.hits.iter().any(|h| h.1 == Hit::Book(2, 22)));
+    assert_eq!(open_sec.hits.iter().filter(|h| matches!(h.1, Hit::BookDropTag(_))).map(|h| h.1).collect::<Vec<_>>(), [Hit::BookDropTag(0)]);
+    // opening a person shows his panel and 从小本本删除
+    let opened_11 = (BookSec::Recent, 11);
+    let opened = super::page(&Model::default(), &Lists { book: Some(&opened_11), ..d }, &v, &Flat);
     let bottom = |p: &Page| p.hits.iter().map(|h| h.0.bottom()).fold(0.0, f32::max);
-    // his tags and ＋记一条 (he has no lines) under his row
-    assert!(opened.hits.iter().any(|h| h.1 == Hit::NoteAdd) && bottom(&opened) >= bottom(&p) + 60.0);
+    assert!(opened.hits.iter().any(|h| h.1 == Hit::NoteAdd) && opened.hits.iter().any(|h| h.1 == Hit::BookDropPerson) && bottom(&opened) >= bottom(&p) + 60.0);
     // nobody yet: a line that says how to begin
     let empty = radar_core::notes::Notes::default();
     let none = super::page(&Model::default(), &Lists { notes: Some(&empty), ..Lists::default() }, &v, &Flat);
-    assert!(!none.hits.iter().any(|h| matches!(h.1, Hit::Book(_))));
+    assert!(!none.hits.iter().any(|h| matches!(h.1, Hit::Book(..))));
     // the groups read from the game: one chip each and 导入选中的, above the list
     let g = |tag: &str| radar_core::notes::Group { tag: tag.into(), people: vec![("1".into(), String::new())] };
     let found = [g("好友"), g("黑名单"), g("DAlao")];
@@ -1255,22 +1356,96 @@ fn the_notebook_lists_everyone_noted_and_opens_one() {
     let hits: Vec<Hit> = picking.hits.iter().map(|h| h.1).filter(|h| matches!(h, Hit::Group(_) | Hit::Take)).collect();
     assert_eq!(hits, [Hit::Group(0), Hit::Group(1), Hit::Group(2), Hit::Take]);
     let at = |p: &Page, hit: Hit| p.hits.iter().find(|h| h.1 == hit).unwrap().0.y;
-    assert!(at(&picking, Hit::Take) < at(&picking, Hit::Book(22)));
+    assert!(at(&picking, Hit::Take) < at(&picking, Hit::Book(0, 22)));
     // the window that asks: only 装 and 不装 answer, the warnings in red
     let asking = super::page(&Model::default(), &Lists { mod_at: r"D:\g\PotatoRadarFriends", ..d }, &View { mod_ask: Some(Ask::Notes), ..v }, &Flat);
     let hits: Vec<Hit> = asking.hits.iter().map(|h| h.1).collect();
     assert_eq!(hits, [Hit::ModYes, Hit::ModNo]);
     let red: Vec<&str> = asking.scene.items.iter().filter_map(|i| match &i.kind { Kind::Text { text, color, .. } if *color == THEM => Some(text.as_str()), _ => None }).collect();
     assert!(red.concat().contains("重启游戏") && red.concat().contains("只读一次"), "{red:?}");
+    // the shared confirm window for deleting a group or a person has no red MOD_WARNS
+    let drop_tag = super::page(&Model::default(), &Lists { drop_tag: Some("大佬"), ..d }, &View { mod_ask: Some(Ask::DropTag), ..v }, &Flat);
+    assert_eq!(drop_tag.hits.iter().map(|h| h.1).collect::<Vec<_>>(), [Hit::ModYes, Hit::ModNo]);
+    assert!(texts(&drop_tag).contains(&"删掉「大佬」这组") && texts(&drop_tag).contains(&"删除") && texts(&drop_tag).contains(&"取消"));
+    assert!(!drop_tag.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { color, .. } if *color == THEM)));
+    let drop_person = super::page(&Model::default(), &d, &View { mod_ask: Some(Ask::DropPerson(11)), ..v }, &Flat);
+    assert!(texts(&drop_person).contains(&"从小本本删除 老王") && texts(&drop_person).contains(&"删除"));
+    assert!(!drop_person.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { color, .. } if *color == THEM)));
+}
+
+/// Guards the fixed window height (`PAGE_H`) across every tab and verifies it fits 12v12 海猴式 阵容 with no scroll bar.
+#[test]
+fn every_tab_asks_for_the_same_fixed_height() {
+    let mut b = fixture();
+    let double = |team: &mut Vec<Player>, prefix: &str| {
+        let base = team.clone();
+        for (i, mut p) in base.into_iter().enumerate() {
+            p.is_self = false;
+            p.account_id = Some(format!("{prefix}{i}"));
+            p.name = format!("{prefix}_{i}");
+            team.push(p);
+        }
+    };
+    double(&mut b.allies.players, "90");
+    double(&mut b.enemies.players, "91");
+    assert_eq!((b.allies.players.len(), b.enemies.players.len()), (12, 12));
+    let m_12 = Model { battle: Some(b), ..Default::default() };
+    let ape_fit = super::page(&m_12, &Lists::default(), &View { tab: Tab::Roster, size: (1060.0, PAGE_H), prefs: Prefs { ape: true, ..Default::default() }, ..view() }, &Flat);
+    assert!(ape_fit.pane.is_none(), "12v12 海猴式 阵容 must fit in PAGE_H={PAGE_H} without a scroll bar");
+    let ape_tight = super::page(&m_12, &Lists::default(), &View { tab: Tab::Roster, size: (1060.0, PAGE_H - 1.0), prefs: Prefs { ape: true, ..Default::default() }, ..view() }, &Flat);
+    assert!(ape_tight.pane.is_some(), "PAGE_H={PAGE_H} should be the smallest height without a scroll bar");
+    const { assert!(PAGE_H >= 720.0); }
+
+    let mut notes = radar_core::notes::Notes::default();
+    for i in 1..=97 {
+        notes.toggle(&format!("{}", 10_000 + i), &format!("Friend_{i}"), "好友", i);
+    }
+    for i in 1..=23 {
+        notes.toggle(&format!("{}", 20_000 + i), &format!("Blocked_{i}"), "黑名单", 100 + i);
+    }
+    notes.add("30001", "Solo", "line", &radar_core::notes::Place::default(), 200);
+    let got = answer();
+    let history = logged(&got);
+    let d_full = Lists { notes: Some(&notes), ..lists(&got, &history) };
+    let empty_notes = radar_core::notes::Notes::default();
+    let empty_got = Got { answer: recent::Answer::default(), down: false };
+    let d_empty = Lists { notes: Some(&empty_notes), ..lists(&empty_got, &[]) };
+    let mut m_live = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut m_live);
+    let m_review = Model { battle: Some(fixture()), past: Some((Some(Outcome::Win), Some(1200.0))), review: Some(told()), ..Default::default() };
+
+    let open_friend = [Some("好友".to_string())];
+    for (tab, m, d, open) in [
+        (Tab::Roster, &m_12, &d_full, false),
+        (Tab::Focus, &Model::default(), &d_empty, false),
+        (Tab::Focus, &m_live, &d_full, false),
+        (Tab::Focus, &m_review, &d_full, false),
+        (Tab::Numbers, &m_live, &d_full, false),
+        (Tab::History, &Model::default(), &d_full, false),
+        (Tab::Stats, &Model::default(), &d_empty, false),
+        (Tab::Stats, &Model::default(), &d_full, false),
+        (Tab::Settings, &Model::default(), &d_full, false),
+        (Tab::Notebook, &Model::default(), &d_empty, false),
+        (Tab::Notebook, &Model::default(), &d_full, false),
+        (Tab::Notebook, &Model::default(), &d_full, true),
+        (Tab::Help, &Model::default(), &d_full, false),
+    ] {
+        let lists = Lists { book_open: if open { &open_friend } else { &[] }, ..*d };
+        let p = super::page(m, &lists, &View { tab, size: (1060.0, 440.0), ..view() }, &Flat);
+        assert_eq!(p.wanted, PAGE_H, "{tab:?} open={open}");
+    }
+    let replay = replayed();
+    let p = super::page(&replay.model(), &Lists { playback: Some(&replay), ..d_full }, &View { tab: Tab::Focus, from: Tab::Settings, size: (1060.0, 440.0), ..view() }, &Flat);
+    assert_eq!(p.wanted, PAGE_H + playback::STRIP);
 }
 
 #[test]
 fn a_division_part_is_marked_only_alone_and_a_super_unicum_over_a_unicum() {
-    let mut b = fixture();
-    let p = &mut b.allies.players[0];
+    let b = fixture();
+    let mut p = b.allies.players[0].clone();
     (p.flags, p.score) = (Flags { division_carried: true, ..Flags::default() }, Some(2200.0));
+    p.overall.as_mut().unwrap().solo_win_rate = Some(56.0);
     let account: i64 = p.account_id.clone().unwrap().parse().unwrap();
-    let p = p.clone();
     // no frame yet: who sails with whom is not known
     assert_eq!(super::roster::tags_in(&Model::default(), &p), ["大佬"]);
     let mut m = Model::default();
@@ -1351,9 +1526,29 @@ fn a_new_install_says_its_older_replays_wait_for_the_import() {
     let got = answer();
     let history = logged(&got);
     let fresh = Got { answer: recent::Answer { unread_before: Some("20261217_200000".into()), ..got.answer.clone() }, down: false };
-    let settings = |g: &Got| super::page(&Model::default(), &lists(g, &history), &View { tab: Tab::Settings, size: (840.0, 1100.0), ..view() }, &Flat);
+    let settings = |g: &Got| super::page(&Model::default(), &lists(g, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
     assert!(texts(&settings(&fresh)).contains(&settings::UNREAD));
     assert!(!texts(&settings(&got)).contains(&settings::UNREAD) && texts(&settings(&got)).contains(&"补近 30 天的历史 ›"));
+}
+
+/// Bug (2026-12-18): a first start jumps to 设置 to point at 导入录像, but with the window at its fixed height the row was
+/// below the fold, in the third card. It must be whole on show unscrolled, in every language and at either width.
+#[test]
+fn a_first_start_sees_import_unscrolled() {
+    let got = answer();
+    let history = logged(&got);
+    let fresh = Got { answer: recent::Answer { unread_before: Some("20261217_200000".into()), ..got.answer.clone() }, down: false };
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        for w in [840.0, 1060.0] {
+            let d = Lists { mod_in: true, friends: Some(radar_core::streamer::Link::Waiting), ..lists(&fresh, &history) };
+            let v = View { tab: Tab::Settings, size: (w, super::PAGE_H), prefs: Prefs { lang, streamer: true, ..Default::default() }, ..view() };
+            let p = super::page(&Model::default(), &d, &v, &Flat);
+            let r = p.hits.iter().find(|h| h.1 == Hit::Import).unwrap_or_else(|| panic!("no 导入录像 in {lang:?} at {w}")).0;
+            assert!(r.y >= super::NAV && r.y + r.h <= super::PAGE_H, "导入录像 at {r:?} is off the unscrolled page ({lang:?}, {w} wide)");
+            // the card's own title, not the 数据 tab's "Numbers"
+            assert!(lang != Lang::En || texts(&p).contains(&"Backup & Replays"), "{:?}", texts(&p));
+        }
+    }
 }
 
 #[test]
@@ -1384,10 +1579,10 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
     };
 
     // 设置: idle has Hit::Import + idle copy; importing has no Hit::Import + progress copy
-    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, size: (840.0, 1100.0), ..view() }, &Flat);
+    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
     assert_eq!(idle.hits.iter().filter(|h| h.1 == Hit::Import).count(), 1);
     assert!(["导入录像", "补近 30 天的历史 ›"].iter().all(|t| texts(&idle).contains(t)));
-    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, size: (840.0, 1100.0), ..view() }, &Flat);
+    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
     assert_eq!(busy.hits.iter().filter(|h| h.1 == Hit::Import).count(), 0);
     assert!(texts(&busy).contains(&"正在导入（3 / 42）") && !texts(&busy).contains(&"补近 30 天的历史 ›"));
 
@@ -1446,7 +1641,7 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
 fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     use crate::update::{BROKEN, DOWN, running};
     let r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": ["修了一个问题", "加了自动更新"], "sig": ""})).unwrap();
-    let at = |d: Lists, update: Update| super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 760.0), update, ..view() }, &Flat);
+    let at = |d: Lists, update: Update| super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1500.0), update, ..view() }, &Flat);
     let (none, found) = (Lists::default(), Lists { release: Some(&r), ..Lists::default() });
     let row = |d: Lists, update: Update| texts(&at(d, update)).iter().find_map(|t| t.strip_prefix(&format!("v{} · ", running()))).map(str::to_owned).unwrap();
     assert_eq!([row(none, Update::Idle), row(none, Update::Checking), row(none, Update::Latest), row(none, Update::Failed(DOWN))], ["点一下检查 ›", "正在检查 ›", "已是最新 ›", "连不上更新服务器 ›"]);
@@ -1463,6 +1658,13 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     let p = told(Update::Idle);
     assert!(["「个人修正」已默认打开", "知道了"].iter().all(|t| texts(&p).contains(t)) && p.hits.iter().map(|h| h.1).eq([Hit::Told]));
     assert!(!texts(&super::page(&Model::default(), &found, &View { told: true, update: Update::Asking, ..view() }, &Flat)).contains(&"知道了"));
+    // the old friends mod taken out: said in red, with 个人修正's lines under it when both are due, and one 知道了
+    let both = super::page(&Model::default(), &none, &View { told: true, purged: true, ..view() }, &Flat);
+    let said = ["修复了导入黑名单/主播模式导致的游戏卡顿bug", "「主播模式」已关闭，需要的请在 设置 里重新打开", "「个人修正」已默认打开", "知道了"];
+    assert!(said.iter().all(|t| texts(&both).contains(t)) && both.hits.iter().map(|h| h.1).eq([Hit::Told]));
+    let alone = super::page(&Model::default(), &none, &View { purged: true, ..view() }, &Flat);
+    assert!(texts(&alone).contains(&said[0]) && !texts(&alone).contains(&said[2]));
+    assert!(!texts(&super::page(&Model::default(), &none, &View { share_ask: true, purged: true, ..view() }, &Flat)).contains(&"确定"), "after it");
     // the one-time window about the author's server: the two tick boxes as they stand and 确定, after the one above
     assert!(!serde_json::from_str::<Prefs>("{}").unwrap().share_asked, "a settings file from before it: asked");
     let share = |told, relay| super::page(&Model::default(), &none, &View { share_ask: true, told, prefs: Prefs { relay, ..Prefs::default() }, ..view() }, &Flat);
@@ -1506,7 +1708,7 @@ fn roster_pull_dyes_one_pale_block_under_tier_ship_and_name() {
         PlayerPull { account: id(&b.enemies.players[0]), points: -2.5 },
         PlayerPull { account: id(&b.enemies.players[3]), points: 2.5 },
     ];
-    let mut weights: Vec<ShipWeight> = b.everyone().filter_map(|p| Some(ShipWeight { account: id(p), ally: true, hp: 1.0, seen: true, dp: 0.0 })).collect();
+    let mut weights: Vec<ShipWeight> = b.everyone().map(|p| ShipWeight { account: id(p), ally: true, hp: 1.0, seen: true, dp: 0.0 }).collect();
     let dead_id = id(&b.enemies.players[0]);
     weights.retain(|w| w.account != dead_id);
     m.frame = Some(Live {
@@ -1551,30 +1753,30 @@ fn traditional_ui_shows_chinese_ship_name_toggle_without_map_row() {
     let tw_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::Tw, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Tw, ..Default::default() }, ..view() },
         &Flat,
     );
     let en_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
         &Flat,
     );
     let ja_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1000.0), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
         &Flat,
     );
-    // Tw keeps 中文船名 and hides 地图名; check the Settings card bottom sits above 游戏目录
+    // Tw keeps 中文船名 and hides 地图名; check the 显示 card bottom sits above 游戏目录
     assert!(tw_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && texts(&tw_settings).contains(&"中文船名"));
     assert!(!tw_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
-    let check_bottom = tw_settings.hits.iter().find(|h| h.1 == Hit::Check).unwrap().0.bottom();
+    let streamer_bottom = tw_settings.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Streamer)).unwrap().0.bottom();
     let dir_y = tw_settings.scene.items.iter().find_map(|i| match &i.kind {
         Kind::Text { text, y, .. } if text == "遊戲目錄" => Some(*y),
         _ => None,
     }).unwrap();
-    assert!(dir_y > check_bottom);
+    assert!(dir_y > streamer_bottom);
 
     assert!(!en_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh) || matches!(h.1, Hit::Maps(_))));
     assert!(ja_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && ja_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
@@ -1703,4 +1905,747 @@ fn the_streamer_mode_draws_the_names_as_the_mod_shows_them() {
     // off: as they are
     let t = texts(&page(&m, &View { tab: Tab::Roster, ..view() })).into_iter().map(String::from).collect::<Vec<_>>();
     assert!(!t.iter().any(|x| x == "Player_???" || x == "Player_003") && t.contains(&others[1].0), "{t:?}");
+}
+
+#[test]
+fn review_settings_upload_modes_overlap_stats_row_when_wrapped() {
+    let p = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { tab: Tab::Settings, size: (720.0, PAGE_H), pane: down(450.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &Flat,
+    );
+    crate::lang::set(Lang::Zh);
+    let upload3 = p.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Upload(3))).map(|h| h.0).expect("Upload(3) hit missing");
+    let stats = p.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Stats)).map(|h| h.0).expect("Stats hit missing");
+    let click_on_stats = (upload3.x + 10.0, stats.y + stats.h / 2.0);
+    let winner = p.hits.iter().find(|h| h.0.contains(click_on_stats.0, click_on_stats.1)).map(|h| h.1);
+    assert!(
+        upload3.bottom() <= stats.y && winner == Some(Hit::Toggle(Toggle::Stats)),
+        "wrapped Upload(3) mode checkbox overlaps 匿名统计 row and steals its clicks: \
+         upload3={upload3:?}, stats={stats:?}, click_at={click_on_stats:?} hits {winner:?}"
+    );
+}
+
+#[test]
+fn review_pane_scroll_range_ignores_narrowed_second_pass_height() {
+    let mut notes = radar_core::notes::Notes::default();
+    for i in 1..=12 {
+        notes.toggle(&i.to_string(), &format!("Player{i}"), "黑名单", i);
+    }
+    for i in 1..=5 {
+        notes.custom.push(format!("t{i:02}"));
+    }
+    notes.custom.push("a".into());
+    let found: Vec<radar_core::notes::Group> = (0..25)
+        .map(|_| radar_core::notes::Group { tag: "a".repeat(18), people: vec![("1".into(), "Player1".into())] })
+        .collect();
+
+    let open_black = [Some("黑名单".to_string())];
+    let opened_one = (BookSec::Tag("黑名单".into()), 1);
+    let d = Lists { notes: Some(&notes), found: &found, book_open: &open_black, book: Some(&opened_one), ..Lists::default() };
+    let v = View { tab: Tab::Notebook, size: (1060.0, PAGE_H), pane: down(1e5), ..view() };
+    let p = super::page(&Model::default(), &d, &v, &Flat);
+    let pane = p.pane.expect("Notebook page should scroll");
+    assert!(
+        p.hits.iter().any(|h| h.1 == Hit::BookDropPerson),
+        "Pass 1 ignored the 10px scrollbar narrowing of Pass 2, making pane.content ({}) too short \
+         and clipping 从小本本删除 out of reach at max scroll",
+        pane.content
+    );
+}
+
+#[test]
+fn max_scroll_shows_last_hit_on_settings_and_notebook_at_every_width() {
+    let mut notes = radar_core::notes::Notes::default();
+    for i in 1..=12 {
+        notes.toggle(&i.to_string(), &format!("Player{i}"), "黑名单", i);
+    }
+    for i in 1..=10 {
+        notes.custom.push(format!("tag_{i:02}"));
+    }
+    let found: Vec<radar_core::notes::Group> = (0..25)
+        .map(|_| radar_core::notes::Group { tag: "a".repeat(18), people: vec![("1".into(), "Player1".into())] })
+        .collect();
+    let d = Lists { notes: Some(&notes), found: &found, ..Lists::default() };
+
+    for w in [720.0, 840.0, 1060.0] {
+        let vs = View { tab: Tab::Settings, size: (w, PAGE_H), pane: down(1e5), ..view() };
+        let ps = super::page(&Model::default(), &Lists::default(), &vs, &Flat);
+        let pane_s = ps.pane.expect("Settings should scroll at PAGE_H");
+        let (last_rect_s, last_hit_s) = ps.hits.iter().take_while(|h| h.1 != Hit::PaneBar).last().copied().expect("Settings should have body hits");
+        assert_eq!(last_hit_s, Hit::Replay, "Settings last hit at width {w}");
+        assert!(
+            last_rect_s.y >= NAV && last_rect_s.bottom() <= PAGE_H && (last_rect_s.h - 48.0).abs() < 0.01 && last_rect_s.x >= SIDE && last_rect_s.right() <= pane_s.track().x,
+            "Settings last hit {last_rect_s:?} not fully visible at max scroll (width {w}, pane {pane_s:?})"
+        );
+
+        // the first tag section open, and person 1 opened in it (merged onto the key-based fold state)
+        let first = super::notebook_sections(&notes)[0].clone();
+        let open = [first.clone()];
+        let opened = (first.map_or(BookSec::Untagged, BookSec::Tag), 1);
+        let vn = View { tab: Tab::Notebook, size: (w, PAGE_H), pane: down(1e5), ..view() };
+        let pn = super::page(&Model::default(), &Lists { book_open: &open, book: Some(&opened), ..d }, &vn, &Flat);
+        let pane_n = pn.pane.expect("Notebook should scroll at PAGE_H");
+        let (last_rect_n, last_hit_n) = pn.hits.iter().take_while(|h| h.1 != Hit::PaneBar).last().copied().expect("Notebook should have body hits");
+        assert_eq!(last_hit_n, Hit::BookDropPerson, "Notebook last hit at width {w}");
+        assert!(
+            last_rect_n.y >= NAV && last_rect_n.bottom() <= PAGE_H && (last_rect_n.h - 26.0).abs() < 0.01 && last_rect_n.x >= SIDE && last_rect_n.right() <= pane_n.track().x,
+            "Notebook last hit {last_rect_n:?} not fully visible at max scroll (width {w}, pane {pane_n:?})"
+        );
+    }
+}
+
+#[test]
+fn review_delete_confirm_title_fails_translation_for_long_cjk_tag_or_name() {
+    let mut notes = radar_core::notes::Notes::default();
+    notes.make("1", "戦艦大和の艦長さん", "亚服开黑车队分组", 10);
+    notes.make("2", "Bob", "排位", 20);
+    let d = Lists { notes: Some(&notes), ..Lists::default() };
+
+    for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+        let drop_tag = super::page(
+            &Model::default(),
+            &Lists { drop_tag: Some("亚服开黑车队分组"), ..d },
+            &View { tab: Tab::Notebook, size: (1060.0, PAGE_H), prefs: Prefs { lang, ..Default::default() }, mod_ask: Some(Ask::DropTag), ..view() },
+            &Flat,
+        );
+        let t_tag = texts(&drop_tag);
+        assert!(
+            !t_tag.iter().any(|s| s.contains("删掉「") || s.contains("」这组")),
+            "DropTag title remained in Simplified Chinese for {lang:?}: {t_tag:?}"
+        );
+
+        let drop_person = super::page(
+            &Model::default(),
+            &d,
+            &View { tab: Tab::Notebook, size: (1060.0, PAGE_H), prefs: Prefs { lang, ..Default::default() }, mod_ask: Some(Ask::DropPerson(1)), ..view() },
+            &Flat,
+        );
+        let t_person = texts(&drop_person);
+        assert!(
+            !t_person.iter().any(|s| s.contains("从小本本删除 ")),
+            "DropPerson title remained in Simplified Chinese for {lang:?}: {t_person:?}"
+        );
+    }
+
+    let custom_match = super::page(
+        &Model::default(),
+        &Lists { drop_tag: Some("排位"), ..d },
+        &View { tab: Tab::Notebook, size: (1060.0, PAGE_H), prefs: Prefs { lang: Lang::En, ..Default::default() }, mod_ask: Some(Ask::DropTag), ..view() },
+        &Flat,
+    );
+    let t_custom = texts(&custom_match);
+    crate::lang::set(Lang::Zh);
+    assert!(
+        t_custom.iter().any(|s| s.contains("排位")) && !t_custom.iter().any(|s| s.contains("Ranked")),
+        "custom tag \"排位\" was wrongly translated via lang.json in DropTag confirm title: {t_custom:?}"
+    );
+}
+
+#[test]
+fn review_settings_data_card_heading_translated_as_numbers_in_english() {
+    let p = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { tab: Tab::Settings, size: (1060.0, 1500.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &Flat,
+    );
+    crate::lang::set(Lang::Zh);
+    let pane_numbers: Vec<(&str, f32)> = p
+        .scene
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            Kind::Text { text, y, .. } if *y >= NAV && text == "Numbers" => Some((text.as_str(), *y)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        pane_numbers.is_empty(),
+        "Settings 数据 card heading was translated as \"Numbers\" (from Tab::Numbers) instead of \"Data\": {pane_numbers:?}"
+    );
+}
+
+fn roomy_boundary_roster() -> Model {
+    use radar_core::live::divisions as div;
+    let mut b = fixture();
+    b.allies.players.extend(b.allies.players.clone());
+    b.enemies.players.extend(b.enemies.players.clone());
+    let sample_overall = b.allies.players.iter().find_map(|p| p.overall.clone()).expect("fixture overall");
+    for (i, p) in b.allies.players.iter_mut().enumerate() {
+        p.account_id = Some(format!("{}", 1001 + i));
+        p.status = "ready".into();
+        p.pending.clear();
+        p.is_self = false;
+        p.flags = Flags::default();
+        p.score = Some(if i < 10 { 2000.0 } else { 1000.0 });
+        p.overall.get_or_insert_with(|| sample_overall.clone());
+    }
+    for (i, p) in b.enemies.players.iter_mut().enumerate() {
+        p.account_id = Some(format!("{}", 2001 + i));
+        p.status = "ready".into();
+        p.pending.clear();
+        p.is_self = false;
+        p.flags = Flags::default();
+        p.score = Some(1000.0);
+        p.overall.get_or_insert_with(|| sample_overall.clone());
+    }
+    let mut m = Model { battle: Some(b), ..Default::default() };
+    play(&mut m);
+    let frame = m.frame.as_mut().unwrap();
+    frame.pulls.clear();
+    frame.divisions = vec![
+        div::Division { ally: true, accounts: vec![1001, 1002], points: 2.0, record: None, kind: div::Kind::Plain, core: None },
+        div::Division { ally: true, accounts: vec![1003, 1004], points: 2.0, record: None, kind: div::Kind::Plain, core: None },
+        div::Division { ally: true, accounts: vec![1005, 1006], points: 2.0, record: None, kind: div::Kind::Plain, core: None },
+    ];
+    m
+}
+
+#[test]
+fn review2_narrowed_pass_shrinking_below_viewport_returns_unscrollable_overflow() {
+    let m = roomy_boundary_roster();
+    // At w=976: wide half=332 >= ROOMY(330) -> roomy header (+32px) -> bottom=724 > PAGE_H(720), content=693 > area.h(667).
+    // Narrowed by BAR=10: half=327 < ROOMY(330) -> compact header -> bottom=692, content=661 < area.h(667) -> pane flips to None.
+    let v = View { tab: Tab::Roster, size: (976.0, PAGE_H), ..view() };
+    let p = super::page(&m, &Lists::default(), &v, &Flat);
+    let card_bottom = p
+        .scene
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            Kind::Fill { rect, color, .. } if *color == WHITE && rect.x >= SIDE => Some(rect.bottom()),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        p.pane.is_some() || card_bottom <= PAGE_H,
+        "narrowed Pass 2 shrank Roster across ROOMY so pane flipped to None, leaving Pass 1's overflowing \
+         wide card (bottom={card_bottom:.1} > PAGE_H={PAGE_H}) unclipped and with no scrollbar (pane={:?})",
+        p.pane
+    );
+}
+
+#[test]
+fn page_scroll_pass_invariant_across_widths() {
+    let roster_m = roomy_boundary_roster();
+
+    let mut notes = radar_core::notes::Notes::default();
+    for i in 1..=12 {
+        notes.toggle(&i.to_string(), &format!("Player{i}"), "黑名单", i);
+    }
+    for i in 1..=10 {
+        notes.custom.push(format!("tag_{i:02}"));
+    }
+    let found: Vec<radar_core::notes::Group> = (0..25)
+        .map(|_| radar_core::notes::Group { tag: "a".repeat(18), people: vec![("1".into(), "Player1".into())] })
+        .collect();
+    let first = super::notebook_sections(&notes)[0].clone();
+    let open = [first.clone()];
+    let opened = (first.map_or(BookSec::Untagged, BookSec::Tag), 1);
+    let notebook_d = Lists { notes: Some(&notes), found: &found, book_open: &open, book: Some(&opened), ..Lists::default() };
+
+    let card_bottom = |p: &Page| {
+        p.scene
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                Kind::Fill { rect, color, .. } if *color == WHITE && rect.x >= SIDE => Some(rect.bottom()),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max)
+    };
+
+    let empty_m = Model::default();
+    let empty_d = Lists::default();
+    let cases: [(&str, &Model, &Lists, Tab); 3] = [
+        ("阵容", &roster_m, &empty_d, Tab::Roster),
+        ("设置", &empty_m, &empty_d, Tab::Settings),
+        ("小本本", &empty_m, &notebook_d, Tab::Notebook),
+    ];
+
+    let mut roster_saw_none = false;
+    let mut roster_saw_some = false;
+
+    for (name, m, d, tab) in cases {
+        let base_view = View { tab, ..view() };
+        for w_int in (crate::app::MIN.0 as usize..=1200).step_by(2) {
+            let w = w_int as f32;
+            let p0 = super::page(m, d, &View { size: (w, PAGE_H), ..base_view }, &Flat);
+            if let Some(bar) = p0.pane {
+                if tab == Tab::Roster {
+                    roster_saw_some = true;
+                }
+                let p_max = super::page(m, d, &View { size: (w, PAGE_H), pane: down(1e5), ..base_view }, &Flat);
+                assert_eq!(p_max.pane, Some(bar), "{name} width {w}: bar mismatch at max scroll");
+
+                let full = super::page(m, d, &View { size: (w - BAR, 4000.0), ..base_view }, &Flat);
+                assert!(full.pane.is_none(), "{name} width {w}: reference tall page should not scroll");
+
+                let (ref_rect, ref_hit) = full
+                    .hits
+                    .iter()
+                    .copied()
+                    .filter(|(r, _)| r.y >= NAV)
+                    .max_by(|(a, _), (b, _)| a.bottom().total_cmp(&b.bottom()))
+                    .unwrap_or_else(|| panic!("{name} width {w}: reference should have body hits"));
+
+                let max_body_hits: Vec<_> = p_max.hits.iter().copied().take_while(|h| h.1 != Hit::PaneBar).collect();
+                let (shown_rect, _) = max_body_hits
+                    .iter()
+                    .copied()
+                    .filter(|(_, h)| *h == ref_hit)
+                    .max_by(|(a, _), (b, _)| a.bottom().total_cmp(&b.bottom()))
+                    .unwrap_or_else(|| {
+                        panic!("{name} width {w}: bottom-most hit {ref_hit:?} missing at max scroll (bar={bar:?})")
+                    });
+                assert!(
+                    shown_rect.y >= NAV
+                        && shown_rect.bottom() <= PAGE_H
+                        && (shown_rect.h - ref_rect.h).abs() < 0.01
+                        && shown_rect.x >= SIDE
+                        && shown_rect.right() <= bar.track().x,
+                    "{name} width {w}: bottom-most hit {ref_hit:?} ({shown_rect:?}, expected h={}) not fully visible at max scroll (bar={bar:?})",
+                    ref_rect.h
+                );
+
+                let (last_rect, last_hit) = max_body_hits
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| panic!("{name} width {w}: max scroll should have body hits"));
+                assert!(
+                    last_rect.y >= NAV && last_rect.bottom() <= PAGE_H,
+                    "{name} width {w}: last body hit {last_hit:?} ({last_rect:?}) out of viewport at max scroll"
+                );
+            } else {
+                if tab == Tab::Roster {
+                    roster_saw_none = true;
+                }
+                for (r, hit) in &p0.hits {
+                    assert!(
+                        r.bottom() <= PAGE_H,
+                        "{name} width {w}: unclipped hit {hit:?} ({r:?}) overflows PAGE_H={PAGE_H}"
+                    );
+                }
+                let bottom = card_bottom(&p0);
+                assert!(
+                    bottom <= PAGE_H,
+                    "{name} width {w}: unclipped card bottom ({bottom:.1}) > PAGE_H={PAGE_H}"
+                );
+
+                let p_down = super::page(m, d, &View { size: (w, PAGE_H), pane: down(1e5), ..base_view }, &Flat);
+                assert!(
+                    p_down.pane.is_none(),
+                    "{name} width {w}: pane should stay None when already scrolled"
+                );
+                for (r, hit) in &p_down.hits {
+                    assert!(
+                        r.bottom() <= PAGE_H,
+                        "{name} width {w}: scrolled-to-fit hit {hit:?} ({r:?}) overflows PAGE_H={PAGE_H}"
+                    );
+                }
+                let down_bottom = card_bottom(&p_down);
+                assert!(
+                    down_bottom <= PAGE_H,
+                    "{name} width {w}: scrolled-to-fit card bottom ({down_bottom:.1}) > PAGE_H={PAGE_H}"
+                );
+            }
+        }
+    }
+
+    assert!(
+        roster_saw_none && roster_saw_some,
+        "Roster width sweep should cover both unclipped and scrolled states (none={roster_saw_none}, some={roster_saw_some})"
+    );
+}
+
+#[test]
+fn review2_share_dialog_upload_modes_overlap_stats_and_relay() {
+    let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+    let card_of = |p: &Page| {
+        p.scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Fill { rect, color, .. } if i.id.0 == "share" && *color == WHITE => Some(*rect),
+                _ => None,
+            })
+            .expect("share white card")
+    };
+
+    // 1. Even on a single strip with Flat, 34px row step vs 40px hit rects causes 6px overlaps with both Relay and Stats.
+    let p1 = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { share_ask: true, size: (720.0, PAGE_H), ..view() },
+        &Flat,
+    );
+    let relay = p1.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Relay)).map(|h| h.0).expect("Relay hit");
+    let up0 = p1.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Upload(0))).map(|h| h.0).expect("Upload(0) hit");
+    let stats1 = p1.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Stats)).map(|h| h.0).expect("Stats hit");
+    let shared1 = p1.hits.iter().find(|h| h.1 == Hit::Shared).map(|h| h.0).expect("Shared hit");
+    let card1 = card_of(&p1);
+    for (i, &(ra, ha)) in p1.hits.iter().enumerate() {
+        for &(rb, hb) in &p1.hits[i + 1..] {
+            assert!(!overlaps(ra, rb), "single-strip share hits overlap: {ha:?} ({ra:?}) vs {hb:?} ({rb:?})");
+        }
+    }
+    assert!(shared1.bottom() + 24.0 <= card1.bottom() + 0.5, "shared1={shared1:?} card1={card1:?}");
+
+    // 2. When mode labels wrap to 2 strips (e.g. Japanese font 1.1x wider than Flat), settings::modes steps by 40px
+    // while share() only advances by 34px * strips, so strip 1 overlaps 匿名统计 by 12px and steals clicks on its box.
+    struct WideJa;
+    impl TextMeasure for WideJa {
+        fn width(&self, text: &str, face: Face, size: f32, weight: u16) -> f32 {
+            Flat.width(text, face, size, weight) * 1.1
+        }
+    }
+    let p2 = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { share_ask: true, size: (720.0, PAGE_H), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
+        &WideJa,
+    );
+    crate::lang::set(Lang::Zh);
+    let up3 = p2.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Upload(3))).map(|h| h.0).expect("Upload(3) hit");
+    let stats2 = p2.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Stats)).map(|h| h.0).expect("Stats hit");
+    let shared2 = p2.hits.iter().find(|h| h.1 == Hit::Shared).map(|h| h.0).expect("Shared hit");
+    let card2 = card_of(&p2);
+    let click_stats_box_top = (up3.x + 10.0, stats2.y + 10.0);
+    let winner = p2.hits.iter().find(|h| h.0.contains(click_stats_box_top.0, click_stats_box_top.1)).map(|h| h.1);
+    for (i, &(ra, ha)) in p2.hits.iter().enumerate() {
+        for &(rb, hb) in &p2.hits[i + 1..] {
+            assert!(!overlaps(ra, rb), "wrapped 2-strip share hits overlap: {ha:?} ({ra:?}) vs {hb:?} ({rb:?})");
+        }
+    }
+    assert!(card2.h > card1.h && shared2.bottom() + 24.0 <= card2.bottom() + 0.5, "card1={card1:?} card2={card2:?} shared2={shared2:?}");
+
+    assert!(
+        relay.bottom() <= up0.y && up0.bottom() <= stats1.y && up3.bottom() <= stats2.y && winner == Some(Hit::Toggle(Toggle::Stats)),
+        "first-start share() dialog sizes mode strips by 34px instead of 40px: single-strip relay={relay:?} \
+         upload0={up0:?} stats={stats1:?}; wrapped 2-strip upload3={up3:?} stats={stats2:?} click@{click_stats_box_top:?} -> {winner:?}"
+    );
+}
+
+#[test]
+fn review2_settings_import_row_unread_text_overlaps_label() {
+    let got = answer();
+    let history = logged(&got);
+    let fresh = Got { answer: recent::Answer { unread_before: Some("20261217_200000".into()), ..got.answer.clone() }, down: false };
+    let d = lists(&fresh, &history);
+    let find_row = |p: &Page, label_text: &str, full_text: &str| {
+        let (lx, ly, lsize, lweight) = p
+            .scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Text { text, x, y, size, weight, .. } if text == label_text => Some((*x, *y, *size, *weight)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing label {label_text:?}"));
+        let (drawn, rx, rsize, rweight) = p
+            .scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Text { text, x, y, align, size, weight, .. }
+                    if (*y - ly).abs() < 6.0
+                        && *align == Align::Right
+                        && (text == full_text
+                            || text.strip_suffix('…').is_some_and(|head| !head.is_empty() && full_text.starts_with(head))) =>
+                {
+                    Some((text.as_str(), *x, *size, *weight))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing right-aligned text for {full_text:?}"));
+        let label_right = lx + Flat.width(label_text, Style::face(()), lsize, lweight);
+        let say_left = rx - Flat.width(drawn, Style::face(()), rsize, rweight);
+        (drawn.to_owned(), label_right, say_left, rweight)
+    };
+
+    for (lang, w, label_text, unread_text) in [
+        (Lang::Ja, 840.0, "リプレイ取込", "古いリプレイは読み込みません。ここで直近 30 日分を補完 ›"),
+        (Lang::Ja, 720.0, "リプレイ取込", "古いリプレイは読み込みません。ここで直近 30 日分を補完 ›"),
+        (Lang::En, 720.0, "Import Replays", "Older replays are not read; tap to fill 30 days ›"),
+    ] {
+        let v = View { tab: Tab::Settings, size: (w, PAGE_H), prefs: Prefs { lang, ..Default::default() }, ..view() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        crate::lang::set(Lang::Zh);
+        let (_drawn, label_right, say_left, _) = find_row(&p, label_text, unread_text);
+        assert!(
+            say_left >= label_right + 8.0 && say_left >= SIDE + 26.0,
+            "导入录像 row right-aligned UNREAD text uses pen.text without ellipsis and overlaps the left label \
+             in {lang:?} at width {w}: label_right={label_right:.1}, say_left={say_left:.1}, card_left={:.1}",
+            SIDE + 26.0
+        );
+    }
+
+    // At 1060 wide in Chinese, the bold first-start UNREAD text must still fit uncut and remain readable.
+    let v_zh = View { tab: Tab::Settings, size: (1060.0, PAGE_H), prefs: Prefs { lang: Lang::Zh, ..Default::default() }, ..view() };
+    let p_zh = super::page(&Model::default(), &d, &v_zh, &Flat);
+    let (drawn_zh, label_right_zh, say_left_zh, weight_zh) = find_row(&p_zh, "导入录像", settings::UNREAD);
+    assert_eq!(drawn_zh, settings::UNREAD);
+    assert_eq!(weight_zh, 600);
+    assert!(say_left_zh >= label_right_zh + 8.0, "zh 1060: label_right={label_right_zh:.1} say_left={say_left_zh:.1}");
+
+    // At 720 wide in Japanese, progress and last-import result texts must also stay clear of the label.
+    let importing = Got {
+        answer: recent::Answer { import: Some(recent::Import { phase: "fill".into(), done: 123, total: 1024, waiting: vec![] }), ..got.answer.clone() },
+        down: false,
+    };
+    let done_got = Got {
+        answer: recent::Answer { import_last: Some(recent::ImportLast { filled: 12, skipped: 0, left: 3 }), ..got.answer.clone() },
+        down: false,
+    };
+    for (g, full_zh) in [(&importing, "正在导入（123 / 1 024）"), (&done_got, "补了 12 局，3 局没查到 · 再补 ›")] {
+        crate::lang::set(Lang::Ja);
+        let full_ja = crate::lang::t(full_zh);
+        crate::lang::set(Lang::Zh);
+        let v_ja = View { tab: Tab::Settings, size: (720.0, PAGE_H), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() };
+        let p_ja = super::page(&Model::default(), &lists(g, &history), &v_ja, &Flat);
+        crate::lang::set(Lang::Zh);
+        let (_drawn, label_right, say_left, _) = find_row(&p_ja, "リプレイ取込", &full_ja);
+        assert!(say_left >= label_right + 8.0 && say_left >= SIDE + 26.0, "ja 720 {full_ja:?}: label_right={label_right:.1} say_left={say_left:.1}");
+    }
+}
+
+#[test]
+fn audit_u18_2_unicum_mark_requires_solo_win_rate() {
+    let b = fixture();
+    let base = b.allies.players[1].clone();
+    let player = |score: f64, wr: f64, solo: Option<f64>, super_boss: bool| {
+        let mut p = base.clone();
+        p.flags = Flags { super_boss, ..Flags::default() };
+        p.score = Some(score);
+        let o = p.overall.as_mut().unwrap();
+        o.win_rate = wr;
+        o.solo_win_rate = solo;
+        p
+    };
+    // reported bug: score 2,177 with 51.1% overall and solo win rate must not get 大佬
+    assert!(!super::roster::tags_of(&player(2177.0, 51.1, Some(51.1), false)).contains(&"大佬"));
+    // high overall from divisions with low solo win rate still gets no 大佬
+    assert!(!super::roster::tags_of(&player(2177.0, 60.0, Some(51.1), false)).contains(&"大佬"));
+    // meets both score and solo win rate
+    assert_eq!(super::roster::tags_of(&player(2177.0, 56.0, Some(56.0), false)), ["大佬"]);
+    // exact 52% boundary
+    assert_eq!(super::roster::tags_of(&player(2100.0, 52.0, Some(52.0), false)), ["大佬"]);
+    assert!(!super::roster::tags_of(&player(2100.0, 52.0, Some(51.99), false)).contains(&"大佬"));
+    // no solo battles: falls back to overall win rate
+    assert_eq!(super::roster::tags_of(&player(2177.0, 54.0, None, false)), ["大佬"]);
+    assert!(!super::roster::tags_of(&player(2177.0, 51.0, None, false)).contains(&"大佬"));
+    // 超级大佬 whitelist stays independent of solo win rate
+    assert_eq!(super::roster::tags_of(&player(2177.0, 51.1, Some(51.1), true)), ["超级大佬"]);
+    // updated tag_boss tip translates in every language without leaving Chinese in English
+    let tip = super::TIPS["tag_boss"].as_str();
+    for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+        crate::lang::set(lang);
+        let t = crate::lang::t(tip);
+        assert_ne!(t, tip, "{lang:?}");
+        if lang == Lang::En {
+            assert!(!t.chars().any(|c| c >= '\u{2e80}'), "{t}");
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn audit_u18_3_ship_win_and_damage_coloured_by_what_they_show() {
+    let mut b = fixture();
+    let render = |b: &Battle| {
+        let m = Model { battle: Some(b.clone()), ..Default::default() };
+        page(&m, &View { tab: Tab::Roster, size: (1060.0, 1200.0), open: Some((false, 1)), ..view() })
+    };
+    let color_of = |p: &Page, text: &str, size: f32| {
+        p.scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Text { text: t, size: s, color, .. } if i.id.0 == "a1" && t == text && (*s - size).abs() < 0.1 => Some(*color),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text:?} at size {size} in section a1"))
+    };
+    let red = Color::hex(0xcd3333, 1.0);
+    // 1 battle, 100% WR, 8,000 dmg (shrunk ratio 1.05): ungraded (INK) in both roster (14) and card (17); battles still red
+    for battles in [1.0, 19.0] {
+        b.allies.players[1].ship_stats = Some(crate::battle::ShipStats {
+            battles,
+            win_rate: Some(100.0),
+            avg_damage: Some(8000.0),
+            damage_ratio: Some(0.1),
+            damage_ratio_adj: Some(1.05),
+        });
+        let p = render(&b);
+        let n = format!("{battles:.0}");
+        assert_eq!(color_of(&p, &n, 14.0), red);
+        assert_eq!(color_of(&p, &n, 17.0), red);
+        assert_eq!(color_of(&p, "100.0%", 14.0), INK, "roster ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "100.0%", 17.0), INK, "card ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "0.8万", 14.0), INK, "roster ship damage at {battles} battles");
+        assert_eq!(color_of(&p, "0.8万", 17.0), INK, "card ship damage at {battles} battles");
+    }
+    // 20 and 30 battles: graded by the eight-level scale in both roster and card, the damage by the raw ratio it
+    // shows (0.70 red although shrunk 1.45), the shrunk one only for a log without the raw ratio
+    let cyan = Color::hex(0x177a93, 1.0);
+    let purple = Color::hex(0x793db6, 1.0);
+    for (battles, raw, dmg) in [(20.0, Some(0.70), red), (30.0, None, purple)] {
+        b.allies.players[1].ship_stats = Some(crate::battle::ShipStats {
+            battles,
+            win_rate: Some(57.0),
+            avg_damage: Some(110000.0),
+            damage_ratio: raw,
+            damage_ratio_adj: Some(1.45),
+        });
+        let p = render(&b);
+        let n = format!("{battles:.0}");
+        assert_eq!(color_of(&p, &n, 14.0), INK);
+        assert_eq!(color_of(&p, &n, 17.0), INK);
+        assert_eq!(color_of(&p, "57.0%", 14.0), cyan, "roster ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "57.0%", 17.0), cyan, "card ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "11.0万", 14.0), dmg, "roster ship damage at {battles} battles");
+        assert_eq!(color_of(&p, "11.0万", 17.0), dmg, "card ship damage at {battles} battles");
+    }
+}
+
+#[test]
+fn ranked_unicum_mark_uses_equated_win_rate() {
+    let b = fixture();
+    let base = b.allies.players[1].clone();
+    let player = |score: f64, wr: f64, solo: Option<f64>, eq_wr: Option<f64>| {
+        let mut p = base.clone();
+        p.flags = Flags::default();
+        p.score = Some(score);
+        let o = p.overall.as_mut().unwrap();
+        o.battles = if wr == 0.0 && solo.is_none() { 0.0 } else { 500.0 };
+        o.win_rate = wr;
+        o.solo_win_rate = solo;
+        p.ranked = Some(Ranked {
+            eq: Some(RankEquiv { win_rate: eq_wr, score: Some(score), ..Default::default() }),
+            ..Default::default()
+        });
+        p
+    };
+    // ranked-only player with equated WR >= 52% and score >= 2100 must get 大佬 even with 0 random battles
+    assert_eq!(super::roster::tags_of(&player(2200.0, 0.0, None, Some(58.0))), ["大佬"]);
+    // strong in random solo (56%) but equated ranked WR < 52% (49.5%) must not get 大佬 in ranked
+    assert!(!super::roster::tags_of(&player(2150.0, 56.0, Some(56.0), Some(49.5))).contains(&"大佬"));
+    // exact 52% boundary on eq.win_rate
+    assert_eq!(super::roster::tags_of(&player(2100.0, 48.0, Some(48.0), Some(52.0))), ["大佬"]);
+    assert!(!super::roster::tags_of(&player(2100.0, 60.0, Some(60.0), Some(51.99))).contains(&"大佬"));
+    // no equated ranked WR (0 ranked battles): falls back to random solo / overall win rate
+    assert_eq!(super::roster::tags_of(&player(2150.0, 56.0, Some(56.0), None)), ["大佬"]);
+    assert!(!super::roster::tags_of(&player(2150.0, 51.0, Some(51.0), None)).contains(&"大佬"));
+}
+
+#[test]
+fn review3_share_dialog_overflows_min_window_and_clips_ok_button() {
+    struct WideJa;
+    impl TextMeasure for WideJa {
+        fn width(&self, text: &str, face: Face, size: f32, weight: u16) -> f32 {
+            Flat.width(text, face, size, weight) * 1.1
+        }
+    }
+    struct VeryWideJa;
+    impl TextMeasure for VeryWideJa {
+        fn width(&self, text: &str, face: Face, size: f32, weight: u16) -> f32 {
+            Flat.width(text, face, size, weight) * 2.0
+        }
+    }
+
+    let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+    let card_of = |p: &Page| {
+        p.scene
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                Kind::Fill { rect, color, .. } if i.id.0 == "share" && *color == WHITE => Some(*rect),
+                _ => None,
+            })
+            .expect("share white card")
+    };
+
+    let min = crate::app::MIN;
+    let check = |label: &str, lang: Lang, measure: &dyn TextMeasure| -> Option<(Page, String)> {
+        let p = super::page(
+            &Model::default(),
+            &Lists::default(),
+            &View { share_ask: true, size: min, prefs: Prefs { lang, ..Default::default() }, ..view() },
+            measure,
+        );
+        crate::lang::set(Lang::Zh);
+        let card = card_of(&p);
+        let shared = p.hits.iter().find(|h| h.1 == Hit::Shared).map(|h| h.0);
+        let ok_fits = shared.is_some_and(|r| r.h >= 35.5 && r.bottom() <= min.1 + 0.5);
+        let fits_bounds = card.x >= 0.0 && card.right() <= min.0 + 0.5 && card.y >= 0.0 && card.bottom() <= min.1 + 0.5;
+        let mut overlap_msg = None;
+        for (i, &(ra, ha)) in p.hits.iter().enumerate() {
+            for &(rb, hb) in &p.hits[i + 1..] {
+                if overlaps(ra, rb) {
+                    overlap_msg = Some(format!("{label}: hits overlap {ha:?} ({ra:?}) vs {hb:?} ({rb:?})"));
+                    break;
+                }
+            }
+            if overlap_msg.is_some() {
+                break;
+            }
+        }
+        if let Some(msg) = overlap_msg {
+            Some((p, msg))
+        } else if !fits_bounds || !ok_fits {
+            Some((
+                p,
+                format!(
+                    "{label}: card={card:?} (bottom={:.1}, min={min:?}), Hit::Shared={shared:?}",
+                    card.bottom(),
+                ),
+            ))
+        } else {
+            None
+        }
+    };
+
+    let mut bad = Vec::new();
+    for (label, lang) in [("Zh", Lang::Zh), ("Tw", Lang::Tw), ("En", Lang::En), ("Ja(Flat)", Lang::Ja)] {
+        if let Some((_, msg)) = check(label, lang, &Flat) {
+            bad.push(msg);
+        }
+    }
+    if let Some((_, msg)) = check("Ja(WideJa)", Lang::Ja, &WideJa) {
+        bad.push(msg);
+    }
+    if let Some((_, msg)) = check("Ja(VeryWideJa 2-strip)", Lang::Ja, &VeryWideJa) {
+        bad.push(msg);
+    }
+
+    assert!(
+        bad.is_empty(),
+        "first-start share() dialog overflows app::MIN ({}x{}) or overlaps hits, clipping/hiding 确定/OK (Hit::Shared): {}",
+        min.0,
+        min.1,
+        bad.join("; ")
+    );
+
+    // Forced 2-strip check at app::MIN: verify modes actually wrapped onto 2 strips without overflow or overlap.
+    let p_wrap = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { share_ask: true, size: min, prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
+        &VeryWideJa,
+    );
+    crate::lang::set(Lang::Zh);
+    let up0 = p_wrap.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Upload(0))).map(|h| h.0).expect("Upload(0) hit");
+    let up3 = p_wrap.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Upload(3))).map(|h| h.0).expect("Upload(3) hit");
+    assert!(up3.y >= up0.bottom(), "expected Upload(3) on a second strip: up0={up0:?} up3={up3:?}");
+
+    // Normal 720-high window keeps the default 560-wide card.
+    let p_norm = super::page(
+        &Model::default(),
+        &Lists::default(),
+        &View { share_ask: true, size: (720.0, PAGE_H), ..view() },
+        &Flat,
+    );
+    assert!((card_of(&p_norm).w - 560.0).abs() < 0.5, "normal height card width changed: {:?}", card_of(&p_norm));
 }

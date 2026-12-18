@@ -596,6 +596,8 @@ pub struct SeatPlayer {
     pub band_wr: Option<f64>,
     pub solo_wr: Option<f64>,
     pub div_wr: Option<f64>,
+    /// Division battles behind `div_wr` (all battles minus solo): 0 means `div_wr` is the pad alone.
+    pub div_battles: Option<u64>,
     pub ship_str: Option<f64>,
     pub wr_raw: Option<f64>,
     pub survival_rate: Option<f64>,
@@ -610,7 +612,7 @@ pub struct SeatPlayer {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub spec: Option<ShipSpec>,
 }
-wire!(SeatPlayer { ally, name, account_id, is_self, ship_id, tier, kind, status, afk_account, overall, score, ship_stats, wr, level, band_wr, solo_wr, div_wr, ship_str, wr_raw, survival_rate, dmg_ratio, frags_ratio, clan, deep, shiptool, spec });
+wire!(SeatPlayer { ally, name, account_id, is_self, ship_id, tier, kind, status, afk_account, overall, score, ship_stats, wr, level, band_wr, solo_wr, div_wr, div_battles, ship_str, wr_raw, survival_rate, dmg_ratio, frags_ratio, clan, deep, shiptool, spec });
 
 /// The players and the session stats of everyone in them.
 #[derive(Clone, Default)]

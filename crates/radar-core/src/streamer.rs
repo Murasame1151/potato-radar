@@ -1,13 +1,13 @@
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The schema id the StreamerMode mod's settings are stored under: `<game>/ModPrefs/<id>.json`.
 const ID: &str = "cmtkswuwn0007v014temsafnt";
 const KEY: &str = "streamerMode.anonymous";
-/// The radar's own mod, in `res_mods/PnFMods/`: it writes the user's friends to `friends.json` beside itself.
-const FRIENDS_MOD: &str = "PotatoRadarFriends";
-const FRIENDS_SOURCE: &str = include_str!("streamer_friends.py");
+/// The radar's own mod, kept by `contacts.rs` (小本本 puts in the same one): it writes the user's friends to
+/// `friends.json` beside itself.
+use crate::contacts::{self, newest_build, MOD as FRIENDS_MOD, SOURCE as FRIENDS_SOURCE};
 
 /// Who the mod leaves by his name, and what it calls the rest: everyone else is `prefix` + his place in the roster.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,18 +68,31 @@ fn settings(res: Option<&Path>) -> Rule {
 /// load any mod, when there is none); unticked: the mod taken out of every build. Nothing else is touched.
 pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
     if !on {
-        for build in fs::read_dir(game.join("bin"))?.flatten() {
-            let dir = build.path().join("res_mods").join("PnFMods").join(FRIENDS_MOD);
-            // 小本本's 导入好友分组 put it in too: it stays
-            if dir.is_dir() && !dir.join(crate::contacts::KEPT).exists() {
-                fs::remove_dir_all(dir)?;
-            }
+        // a build that would not let go does not keep the newest one's from being brought up to date
+        let dropped = drop_mod(game, false);
+        // 小本本's, left in, brought up to this version: v0.1.12's piled up timers and lagged the game (2026-12-18)
+        // shortcut: an upgrade that cannot be written is not said (it is no failure to take the mod out, which the red
+        // text of 设置 is about); the first start's purge took every v0.1.12 copy out, so none should be left to upgrade
+        let kept = contacts::dir(game).map(|d| d.join("Main.py"));
+        if let Some(main) = kept.filter(|m| m.is_file() && fs::read_to_string(m).ok().as_deref() != Some(FRIENDS_SOURCE)) {
+            let _ = fs::write(main, FRIENDS_SOURCE);
         }
-        return Ok(());
+        return dropped;
     }
-    let Some(res) = newest_build(game).map(|b| b.join("res_mods")) else { return Ok(()) };
-    let dir = res.join("PnFMods").join(FRIENDS_MOD);
+    // not through or at a link: what goes in there could not be taken out again
+    let Some(dir) = contacts::dir(game) else { return Ok(()) };
+    let Some(res) = dir.parent().and_then(Path::parent).map(Path::to_path_buf) else { return Ok(()) };
+    // put into a build that had none (the game updated) while 小本本's import is still to come in an older one: its
+    // mark comes along, or 主播模式 off would take the one the game now runs (audit c03-12). Only then: a mark left
+    // in an older build that would not go is not carried into a copy already there (Gemini's second review), and only
+    // the latest copy's mark counts: one stuck in a build before it is no import still to come (third review)
+    let fresh = !dir.exists();
+    let latest = contacts::mod_dirs(game).0.into_iter().max_by_key(|(n, _)| *n);
+    let pending = fresh && latest.is_some_and(|(_, d)| d.join(contacts::KEPT).is_file());
     fs::create_dir_all(&dir)?;
+    if pending {
+        fs::write(dir.join(contacts::KEPT), "")?;
+    }
     let main = dir.join("Main.py");
     if fs::read_to_string(&main).ok().as_deref() != Some(FRIENDS_SOURCE) {
         fs::write(main, FRIENDS_SOURCE)?;
@@ -89,6 +102,39 @@ pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
         fs::write(loader, "")?;
     }
     Ok(())
+}
+
+/// The friends mod taken out of every build of `game` (as `contacts::mod_dirs` reaches them: never through a link);
+/// `all` takes the one 小本本's 导入好友分组 put in too (设置's 删除 mod button), else that one stays in the build the
+/// game runs. One left in an older build is never loaded again, and goes (Gemini's review, 2026-12-18).
+pub fn drop_mod(game: &Path, all: bool) -> std::io::Result<()> {
+    // every build tried, one that will not go not stopping the rest; the first error said
+    // the builds and the newest of them from one look, so a hiccup between two cannot make the newest seem older
+    let (dirs, newest, mut first) = contacts::mod_dirs(game);
+    // with `bin` not read whole, which build the game runs is not sure: every marked copy kept
+    let unsure = first.is_err();
+    for (n, dir) in dirs {
+        // 小本本's stays in the build the game runs (none with `all`); a mark that cannot be looked at is taken as
+        // there: kept rather than taken
+        let kept = !all && (unsure || Some(n) == newest) && !matches!(dir.join(contacts::KEPT).try_exists(), Ok(false));
+        if !kept {
+            if let Err(e) = fs::remove_dir_all(dir) {
+                first = first.and(Err(e));
+            }
+        }
+    }
+    first
+}
+
+/// Whether any build of `game` holds the friends mod, whoever put it in.
+pub fn mod_in(game: &Path) -> bool {
+    !contacts::mod_dirs(game).0.is_empty()
+}
+
+/// As `mod_in`, but a folder that could not be looked into counts as holding it: whether to keep saying it did not go.
+pub fn mod_maybe_in(game: &Path) -> bool {
+    let (dirs, _, looked) = contacts::mod_dirs(game);
+    !dirs.is_empty() || looked.is_err()
 }
 
 /// Where the friends mod in `game`'s newest build stands, for 设置.
@@ -105,7 +151,7 @@ pub enum Link {
 }
 
 pub fn link(game: &Path) -> Link {
-    let Some(dir) = newest_build(game).map(|b| b.join("res_mods").join("PnFMods").join(FRIENDS_MOD)) else { return Link::Missing };
+    let Some(dir) = contacts::dir(game) else { return Link::Missing };
     if !dir.join("Main.py").is_file() {
         return Link::Missing;
     }
@@ -120,12 +166,6 @@ pub fn link(game: &Path) -> Link {
 /// with a `bin`.
 pub fn game_of(file: &Path) -> Option<&Path> {
     file.ancestors().skip(1).find(|d| d.join("bin").is_dir())
-}
-
-/// `bin/<build>` with the highest build number.
-fn newest_build(game: &Path) -> Option<PathBuf> {
-    let builds = fs::read_dir(game.join("bin")).ok()?.flatten();
-    builds.filter_map(|e| Some((e.file_name().to_str()?.parse::<u64>().ok()?, e.path()))).max_by_key(|(n, _)| *n).map(|(_, p)| p)
 }
 
 fn json(path: &Path) -> Option<Value> {
@@ -154,6 +194,7 @@ fn schema_defaults(schema: &Value) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A game folder with the mod, its framework, its schema and `stored` as its settings (none for None).
     fn game(utils: bool, stored: Option<&str>) -> PathBuf {
@@ -233,7 +274,85 @@ mod tests {
         // one 小本本 put in stays when the switch goes off
         crate::contacts::install(&g).unwrap();
         keep_mod(&g, false).unwrap();
-        assert!(ours(&new).join("Main.py").exists());
+        assert!(ours(&new).join("Main.py").exists() && mod_in(&g));
+        // and an older version of it is brought up to this one
+        fs::write(ours(&new).join("Main.py"), "an older one").unwrap();
+        keep_mod(&g, false).unwrap();
+        assert_eq!(fs::read_to_string(ours(&new).join("Main.py")).unwrap(), FRIENDS_SOURCE);
+        // even while an older build's copy will not go (a file of it held open); and a file named as a later build is
+        // no build (Gemini's review, 2026-12-18)
+        fs::write(ours(&new).join("Main.py"), "an older one").unwrap();
+        fs::write(g.join("bin").join("99999999"), "").unwrap();
+        fs::create_dir_all(ours(&old)).unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(ours(&old).join("friends.json")).unwrap()
+        };
+        assert!(keep_mod(&g, false).is_err());
+        assert_eq!(fs::read_to_string(ours(&new).join("Main.py")).unwrap(), FRIENDS_SOURCE);
+        drop(held);
+        fs::remove_file(g.join("bin").join("99999999")).unwrap();
+        keep_mod(&g, false).unwrap();
+        assert!(!ours(&old).exists());
+        // 设置's 删除 mod takes that one too, and only ours
+        drop_mod(&g, true).unwrap();
+        assert!(!ours(&new).exists() && !mod_in(&g) && new.join("PnFMods").join("StreamerMode").is_dir());
+        // never through a link (Gemini's review, 2026-12-18): a build whose res_mods is a junction into another folder,
+        // and a folder in bin not named by a number, are neither looked into, put into nor taken from
+        let elsewhere = std::env::temp_dir().join(format!("potato-radar-streamer-elsewhere-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&elsewhere);
+        fs::create_dir_all(ours(&elsewhere)).unwrap();
+        fs::write(ours(&elsewhere).join("Main.py"), "theirs").unwrap();
+        let linked = g.join("bin").join("99999999");
+        fs::create_dir_all(&linked).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(linked.join("res_mods")).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        fs::create_dir_all(ours(&g.join("bin").join("backup").join("res_mods"))).unwrap();
+        assert!(!mod_in(&g) && link(&g) == Link::Missing && crate::contacts::dir(&g).is_none());
+        keep_mod(&g, true).unwrap();
+        drop_mod(&g, true).unwrap();
+        crate::contacts::used(&g, true).unwrap();
+        assert!(crate::contacts::install(&g).is_err());
+        assert_eq!(fs::read_dir(ours(&elsewhere)).unwrap().count(), 1);
+        assert!(ours(&g.join("bin").join("backup").join("res_mods")).is_dir());
+        fs::remove_dir(linked.join("res_mods")).unwrap();
+        // nothing written through it
+        fs::create_dir_all(linked.join("res_mods").join("PnFMods")).unwrap();
+        fs::write(ours(&elsewhere).join(contacts::KEPT), "").unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(ours(&linked.join("res_mods"))).arg(ours(&elsewhere)).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(!mod_in(&g) && link(&g) == Link::Missing && contacts::dir(&g).is_none());
+        keep_mod(&g, true).unwrap();
+        keep_mod(&g, false).unwrap();
+        contacts::used(&g, true).unwrap();
+        drop_mod(&g, true).unwrap();
+        assert!(contacts::install(&g).is_err() && ours(&linked.join("res_mods")).exists());
+        assert_eq!(fs::read_to_string(ours(&elsewhere).join("Main.py")).unwrap(), "theirs");
+        assert!(ours(&elsewhere).join(contacts::KEPT).is_file());
+        fs::remove_dir(ours(&linked.join("res_mods"))).unwrap();
+        fs::remove_dir_all(&linked).unwrap();
+        fs::remove_dir_all(&elsewhere).unwrap();
+        // a mark in an older build that would not go is not carried into a copy already in the newest (Gemini's second
+        // review): only into one put in fresh
+        drop_mod(&g, true).unwrap();
+        keep_mod(&g, true).unwrap();
+        assert!(!ours(&new).join(contacts::KEPT).exists(), "no older mark: none carried");
+        fs::create_dir_all(ours(&old)).unwrap();
+        fs::write(ours(&old).join(contacts::KEPT), "").unwrap();
+        keep_mod(&g, true).unwrap();
+        assert!(!ours(&new).join(contacts::KEPT).exists(), "already there: not carried");
+        fs::remove_dir_all(ours(&new)).unwrap();
+        keep_mod(&g, true).unwrap();
+        assert!(ours(&new).join(contacts::KEPT).is_file(), "put in fresh: carried");
+        // the game updated again, the import done in the build between (its mark gone) and one stuck in the oldest:
+        // not carried (Gemini's third review)
+        fs::remove_file(ours(&new).join(contacts::KEPT)).unwrap();
+        let newer = g.join("bin").join("13800000");
+        fs::create_dir_all(&newer).unwrap();
+        keep_mod(&g, true).unwrap();
+        assert!(ours(&newer.join("res_mods")).join("Main.py").is_file() && !ours(&newer.join("res_mods")).join(contacts::KEPT).exists());
+        fs::remove_dir_all(&newer).unwrap();
+        drop_mod(&g, true).unwrap();
         // a game without res_mods yet gets the loader the game needs
         let bare = std::env::temp_dir().join(format!("potato-radar-streamer-bare-{}", std::process::id()));
         let _ = fs::remove_dir_all(&bare);

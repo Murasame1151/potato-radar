@@ -290,8 +290,8 @@ function value(p, key, live) {
   const band = b => ({ c: BT[Math.min(b, 6)], end: b === 0 || b >= 6 });
   switch (key) {
     case 'ShipBattles': return [int(p.sb), p.sb < 20 ? { c: LT[0], end: true, bold: true } : {}];
-    case 'ShipWin': return [pct(p.sw), level(p.sw, WIN)];
-    case 'ShipDamage': return [wan(p.sd), level(p.sr, DMG)];
+    case 'ShipWin': return [pct(p.sw), p.sb < 20 ? {} : level(p.sw, WIN)];
+    case 'ShipDamage': return [wan(p.sd), p.sb < 20 ? {} : level(p.sr, DMG)];
     case 'Battles': return [int(p.b), {}];
     case 'Win': return [pct(p.w), level(p.w, WIN)];
     case 'Xp': return [int(p.xp), {}];

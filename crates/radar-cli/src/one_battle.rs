@@ -29,9 +29,40 @@ const SHIP_RETRY_SECS: [u64; 3] = [5, 15, 45];
 ///   4. beside the live feed, everyone who came from the cache is asked for again (`fetch::Plan::refresh`; nothing
 ///      shows it), and so are players whose lookup failed (`fetch::Refetch`, or the refresh button): as they land
 ///      the averages, the win rate and what the live model starts from are recomputed.
+///
 /// Returns when the live feed is over and nothing is being fetched; while players are still missing it stays
 /// for the refresh button until `next_battle`.
-pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, relay: Option<&Arc<Relay>>, uploads: &[String], state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, mut next_battle: impl FnMut() -> bool) -> Result<()> {
+pub(crate) trait UrgentSender: Send + Sync + 'static {
+    fn can_send(&self) -> bool;
+    fn send_urgent(&self, region: game::Region, players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>>;
+}
+
+impl UrgentSender for Relay {
+    fn can_send(&self) -> bool {
+        !self.resting() && self.urgent_wait() == 0
+    }
+
+    fn send_urgent(&self, region: game::Region, players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
+        Box::pin(self.urgent(region, players))
+    }
+}
+
+pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, relay: Option<&Arc<Relay>>, uploads: &[String], state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, next_battle: impl FnMut() -> bool) -> Result<()> {
+    let clients = fetch::Clients::new()?;
+    let urgent = relay.map(|r| Arc::clone(r) as Arc<dyn UrgentSender>);
+    one_battle_with(file, arena, region, data, opts, personal, plans, relay, urgent, uploads, state, log_dir, settle, next_battle, clients, |clients, region, plan, opts, tx, refresh| async move {
+        let report = |i, update| drop(tx.send((i, update, refresh)));
+        fetch::fetch_progressive(&clients, region, &plan, opts, report).await;
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn one_battle_with<F, Fut>(file: &Path, arena: arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, personal: bool, plans: Option<&Plans>, relay: Option<&Arc<Relay>>, urgent: Option<Arc<dyn UrgentSender>>, uploads: &[String], state: &Arc<Mutex<Served>>, log_dir: &Path, settle: &mut Settle, mut next_battle: impl FnMut() -> bool, mut clients: fetch::Clients, mut fetch_fn: F) -> Result<()>
+where
+    F: FnMut(fetch::Clients, game::Region, Arc<fetch::Plan>, fetch::Options, UnboundedSender<(usize, fetch::Update, bool)>, bool) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let started = Instant::now();
     let secs = || started.elapsed().as_secs_f64();
     let opts = opts.of(&arena);
@@ -68,7 +99,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     for (i, ..) in &shared.fresh {
         fetch_plan.need_stats[*i] = false;
     }
-    let aged: Vec<(String, u64)> = shared.fresh.iter().map(|(i, _, age)| (plan.players[*i].name.clone(), *age)).collect();
+    let mut aged: Vec<(String, u64)> = shared.fresh.iter().map(|(i, _, age)| (plan.players[*i].name.clone(), *age)).collect();
     let mut ticket = answer.and_then(|a| a.ticket);
     if !shared.fresh.is_empty() {
         eprintln!("共享缓存给了 {} 人 | {:.1}s", shared.fresh.len(), secs());
@@ -122,15 +153,11 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
     // rest of this function waits for other things, and seven-day stats keep arriving after the live feed has started.
     // Both end with this function, so nothing can reach the next battle or take request slots beside it.
     let sink = relay.map(|_| Arc::new(Mutex::new(relay::Sink::default())));
-    let clients = fetch::Clients { sink: sink.clone(), ..fetch::Clients::new()? };
+    clients.sink = sink.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut lookups = tokio::task::JoinSet::new();
     let mut start = |plan: Arc<fetch::Plan>, refresh: bool| {
-        let (clients, tx) = (clients.clone(), tx.clone());
-        lookups.spawn(async move {
-            let report = |i, update| drop(tx.send((i, update, refresh)));
-            fetch::fetch_progressive(&clients, region, &plan, opts, report).await
-        });
+        lookups.spawn(fetch_fn(clients.clone(), region, plan, opts, tx.clone(), refresh));
     };
     start(Arc::new(fetch_plan), false);
     for (i, row, _) in shared.fresh {
@@ -213,18 +240,45 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             tokio::spawn(async move { r.register(told).await });
         }
     }
-    let keep = |cache: &mut cache::PlayerCache, players: &[fetch::RawPlayer], extras_done: bool| {
+    let keep = |cache: &mut cache::PlayerCache, players: &[fetch::RawPlayer], aged: &[(String, u64)], extras_done: bool| {
         cache.store(region, &plan, players, opts, extras_done);
-        for (name, age) in &aged {
+        for (name, age) in aged {
             cache.backdate(region, name, *age);
         }
         if let Err(e) = cache.save() {
             eprintln!("玩家缓存保存失败: {e:#}");
         }
     };
-    keep(&mut cache, &players, false);
+    keep(&mut cache, &players, &aged, false);
     send_up(relay, &mut ticket, &mut late, &sink).await;
     eprintln!("战绩和赛前 {win:?} | 第一行 {:.1}s，全部 {:.1}s，没拉到 {} 人", first_stats.unwrap_or_default(), secs(), failed(&players));
+
+    // One urgent request per battle if the normal path (including retries & proxy fallback) left any player failed or not found.
+    let mut urgent_asked: Vec<(usize, relay::UrgentPlayer)> = Vec::new();
+    let mut urgent_saved_err: Vec<(usize, Option<String>)> = Vec::new();
+    let (urgent_tx, mut urgent_rx) = tokio::sync::oneshot::channel::<relay::UrgentOutcome>();
+    let mut urgent_job = tokio::task::JoinSet::new();
+    if let Some(u) = urgent.filter(|u| u.can_send()) {
+        urgent_asked = relay::urgent_players(&players);
+        if !urgent_asked.is_empty() {
+            for (i, _) in &urgent_asked {
+                let p = &mut players[*i];
+                urgent_saved_err.push((*i, p.error.clone()));
+                for what in ["stats", "urgent"] {
+                    if !p.waits(what) {
+                        p.pending.push(what.into());
+                    }
+                }
+                p.error = Some("服务器代查中".into());
+            }
+            let mut view = render(&players, &win);
+            view.pending.retain(|what| what != "stats");
+            battle = publish(&view)?;
+            let req_players: Vec<relay::UrgentPlayer> = urgent_asked.iter().map(|(_, u)| u.clone()).collect();
+            eprintln!("发起紧急代查 {} 人 | {:.1}s", req_players.len(), secs());
+            urgent_job.spawn(async move { drop(urgent_tx.send(u.send_urgent(region, req_players).await)) });
+        }
+    }
 
     // who came from the cache is brought up to date now that nobody is waiting; `refreshing` = answers still to come
     let mut refreshing = 0;
@@ -260,6 +314,14 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         eprintln!("船表里缺 {lacking} 条船，过 {} 秒再查", SHIP_RETRY_SECS[0]);
         ship_lookup.spawn(retry_ships(catalog.borrow().clone(), clients.wg.clone(), region, ids.clone(), lacking, ship_tx));
     }
+    let restore_urgent = |players: &mut [fetch::RawPlayer], saved: &mut Vec<(usize, Option<String>)>| {
+        for (i, saved_err) in saved.drain(..) {
+            players[i].pending.retain(|w| w != "stats" && w != "urgent");
+            if matches!(players[i].status, fetch::Status::Unavailable | fetch::Status::NotFound) {
+                players[i].error = saved_err;
+            }
+        }
+    };
     let mut fetching = true; // something was on its way at the last look
     loop {
         let (mut dirty, mut rescore, mut round, was_refreshing) = (false, false, false, refreshing > 0);
@@ -284,6 +346,36 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
                 feed.full(full.inputs, full.missing);
             }
             (dirty, rescore) = (true, true);
+        }
+        match urgent_rx.try_recv() {
+            Ok(outcome) => {
+                restore_urgent(&mut players, &mut urgent_saved_err);
+                match outcome {
+                    relay::UrgentOutcome::Answer(ans) => {
+                        let filled = relay::apply_urgent(&ans, &urgent_asked, &mut players, opts);
+                        if !filled.is_empty() {
+                            eprintln!("紧急代查补上 {} 人 | {:.1}s", filled.len(), secs());
+                            for (i, age) in filled {
+                                aged.push((players[i].name.clone(), age));
+                            }
+                            rescore = true;
+                            round = true;
+                        }
+                    }
+                    relay::UrgentOutcome::Limited(wait) => {
+                        eprintln!("紧急代查冷却中，还需等 {wait}s | {:.1}s", secs());
+                    }
+                    relay::UrgentOutcome::Failed => {
+                        eprintln!("紧急代查没拿到结果 | {:.1}s", secs());
+                    }
+                }
+                dirty = true;
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) if !urgent_saved_err.is_empty() => {
+                restore_urgent(&mut players, &mut urgent_saved_err);
+                dirty = true;
+            }
+            _ => {}
         }
         while let Ok((i, update, refresh)) = rx.try_recv() {
             let stats = matches!(update, fetch::Update::Stats(_));
@@ -328,7 +420,7 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
         let complete = fetching && players.iter().all(|p| p.pending.is_empty());
         let refreshed = was_refreshing && refreshing == 0;
         if complete || refreshed || ships_found || round && waits(&players, "stats") == 0 {
-            keep(&mut cache, &players, complete || !fetching);
+            keep(&mut cache, &players, &aged, complete || !fetching);
             send_up(relay, &mut ticket, &mut late, &sink).await;
             match write_log(&log_file, &battle, &seats, &[state.lock().unwrap().live.as_slice(), tail.as_slice()].concat()) {
                 Ok(file) => log = file,
@@ -374,8 +466,15 @@ pub(crate) async fn one_battle(file: &Path, arena: arena::Arena, region: game::R
             // A renamed replay can stay open at EOF forever without being truncated.
             Some(Ok(Poll::Idle)) | None if next_battle() => {
                 close(feed.take(), &mut log, &mut tail)?;
+                if !urgent_saved_err.is_empty() {
+                    restore_urgent(&mut players, &mut urgent_saved_err);
+                    let mut view = render(&players, &win);
+                    view.pending.retain(|what| what != "stats");
+                    battle = publish(&view)?;
+                    write_log(&log_file, &battle, &seats, &[state.lock().unwrap().live.as_slice(), tail.as_slice()].concat())?;
+                }
                 if fetching || refreshing > 0 {
-                    keep(&mut cache, &players, !fetching); // what had landed by now
+                    keep(&mut cache, &players, &aged, !fetching); // what had landed by now
                     write_log(&log_file, &battle, &seats, &[state.lock().unwrap().live.as_slice(), tail.as_slice()].concat())?;
                 }
                 send_up(relay, &mut ticket, &mut late, &sink).await;
@@ -465,7 +564,10 @@ async fn roster_ids(arena: &arena::Arena, data: &Path, file: &Path, region: game
     let humans = arena.vehicles.iter().filter(|v| !v.name.starts_with(':')).count();
     let until = Instant::now() + if region == game::Region::Cn { CN_ROSTER_WAIT } else { Duration::ZERO };
     loop {
-        let stream = std::fs::read(game::live_replay(file)).ok().filter(|b| !b.is_empty());
+        let mut stream = std::fs::read(game::live_replay(file)).ok().filter(|b| !b.is_empty());
+        if let Some(b) = stream.as_mut().filter(|_| live::lesta::is_client(version)) {
+            live::lesta::renumber_all(b);
+        }
         let ids = stream.and_then(|b| Some(live::replay::accounts(live::Defs::load(&models_dir(data).join("defs"), version).ok()?, &b))).unwrap_or_default();
         if ids.len() >= humans || Instant::now() >= until {
             return ids;
@@ -722,5 +824,293 @@ mod tests {
         assert!(line["live"]["own"].is_null());
         assert!(line["live"]["risk"].is_null());
         assert_eq!(line["live"]["ship_weights"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn urgent_fallback_fills_failed_players_once_and_respects_window() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockUrgent {
+            hits: AtomicUsize,
+            blocked: AtomicBool,
+            fail: bool,
+        }
+
+        impl UrgentSender for MockUrgent {
+            fn can_send(&self) -> bool {
+                !self.blocked.load(Ordering::Relaxed)
+            }
+
+            fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
+                Box::pin(async move {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    if self.fail {
+                        return relay::UrgentOutcome::Failed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    self.blocked.store(true, Ordering::Relaxed);
+                    let ans: relay::UrgentAnswer = serde_json::from_value(serde_json::json!({
+                        "unsupported": false,
+                        "accounts": [{
+                            "id": 2002,
+                            "age": 0,
+                            "trusted": true,
+                            "data": {
+                                "account": {
+                                    "hidden": false,
+                                    "pvp": {"battles": 500, "wins": 300, "damage": 30_000_000, "frags": 500, "survived": 200},
+                                    "solo": {"battles": 400, "wins": 240, "damage": 24_000_000, "frags": 400, "survived": 160},
+                                    "karma": null,
+                                    "base_xp": null,
+                                    "deep": null
+                                },
+                                "ships": {
+                                    "3248404240": {"battles": 100, "wins": 65, "damage": 7_000_000, "frags": 120, "survived": 45}
+                                }
+                            }
+                        }],
+                        "names": {"enemy1": 2002}
+                    }))
+                    .unwrap();
+                    relay::UrgentOutcome::Answer(ans)
+                })
+            }
+        }
+
+        let data = std::env::temp_dir().join(format!("potato-radar-urgent-ob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("expected.json"), r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+
+        let file = data.join("tempArenaInfo.json");
+        std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy1","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 04:00:00"}"#).unwrap();
+        let fought = fetch::Combat { battles: 500, wins: 250, damage: 25_000_000, frags: 400, survived: 180 };
+        let ally = fetch::RawPlayer { account_id: Some("1001".into()), status: fetch::Status::Ready, overall: fought, solo: fought, ships: HashMap::from([("3248404240".into(), fought)]), ..fetch::RawPlayer::new("Ally1") };
+        let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
+        let plan = cache.plan(game::Region::Asia, &["Ally1".into()], fetch::Options::default(), cache::KEEP_SECS);
+        cache.store(game::Region::Asia, &plan, &[ally], fetch::Options::default(), true);
+        cache.save().unwrap();
+
+        let mock = Arc::new(MockUrgent { hits: AtomicUsize::new(0), blocked: AtomicBool::new(false), fail: false });
+        let urgent: Arc<dyn UrgentSender> = mock.clone();
+        let state = Arc::new(Mutex::new(Served::default()));
+        let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+        let opts = fetch::Options::default();
+
+        // First battle: Enemy1 fails normal fetch -> shows pending "stats"+"urgent" & "服务器代查中" -> urgent fills Enemy1
+        let mut ticks = 0usize;
+        let saw_pending = Arc::new(AtomicUsize::new(0));
+        let saw_pending_chk = saw_pending.clone();
+        let state_check = state.clone();
+        one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia,
+            &data,
+            opts,
+            false,
+            None,
+            None,
+            Some(urgent.clone()),
+            &[],
+            &state,
+            &data,
+            &mut settle,
+            move || {
+                ticks += 1;
+                let guard = state_check.lock().unwrap();
+                let parsed = guard.battle.as_ref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+                if let Some(v) = &parsed {
+                    let e = &v["enemies"]["players"][0];
+                    if e["error"] == "服务器代查中" && e["pending"] == serde_json::json!(["stats", "urgent"]) {
+                        saw_pending_chk.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let ready = parsed.is_some_and(|v| v["enemies"]["players"][0]["status"] == "ready");
+                ready || ticks > 20
+            },
+            fetch::Clients::new().unwrap(),
+            |_clients, _region, plan, _opts, tx, refresh| async move {
+                for (i, need) in plan.need_stats.iter().enumerate() {
+                    if *need {
+                        let mut p = plan.players[i].clone();
+                        p.status = fetch::Status::Unavailable;
+                        p.error = Some("战绩服务连接失败：Vortex 超时".into());
+                        p.transient = false;
+                        drop(tx.send((i, fetch::Update::Stats(p), refresh)));
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let battle_json: serde_json::Value = serde_json::from_str(state.lock().unwrap().battle.as_deref().unwrap()).unwrap();
+        assert!(saw_pending.load(Ordering::Relaxed) >= 1, "pending state with 服务器代查中 must be published while urgent runs");
+        assert_eq!(battle_json["enemies"]["players"][0]["status"], "ready", "{battle_json}");
+        assert_eq!(battle_json["enemies"]["players"][0]["account_id"], "2002");
+        assert!(battle_json["enemies"]["players"][0]["pending"].as_array().unwrap().is_empty());
+        assert_eq!(mock.hits.load(Ordering::Relaxed), 1);
+        assert!(!urgent.can_send());
+
+        // Second battle with another uncached player inside the 15-minute window: urgent must NOT fire again
+        std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy2","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 04:05:00"}"#).unwrap();
+        let mut ticks2 = 0usize;
+        one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia,
+            &data,
+            opts,
+            false,
+            None,
+            None,
+            Some(urgent),
+            &[],
+            &state,
+            &data,
+            &mut settle,
+            move || {
+                ticks2 += 1;
+                ticks2 > 2
+            },
+            fetch::Clients::new().unwrap(),
+            |_clients, _region, plan, _opts, tx, refresh| async move {
+                for (i, need) in plan.need_stats.iter().enumerate() {
+                    if *need {
+                        let mut p = plan.players[i].clone();
+                        p.status = fetch::Status::Unavailable;
+                        p.error = Some("战绩服务连接失败：Vortex 超时".into());
+                        p.transient = false;
+                        drop(tx.send((i, fetch::Update::Stats(p), refresh)));
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let battle2: serde_json::Value = serde_json::from_str(state.lock().unwrap().battle.as_deref().unwrap()).unwrap();
+        assert_eq!(battle2["enemies"]["players"][0]["status"], "unavailable");
+        assert_eq!(battle2["enemies"]["players"][0]["error"], "战绩服务连接失败：Vortex 超时");
+        assert!(battle2["enemies"]["players"][0]["pending"].as_array().unwrap().is_empty());
+        assert_eq!(mock.hits.load(Ordering::Relaxed), 1);
+
+        // Third battle with a fresh urgent sender that returns Failed: pending clears and original error returns
+        let mock_fail = Arc::new(MockUrgent { hits: AtomicUsize::new(0), blocked: AtomicBool::new(false), fail: true });
+        std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy3","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 04:10:00"}"#).unwrap();
+        let mut ticks3 = 0usize;
+        let state_fail = state.clone();
+        one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia,
+            &data,
+            opts,
+            false,
+            None,
+            None,
+            Some(mock_fail.clone() as Arc<dyn UrgentSender>),
+            &[],
+            &state,
+            &data,
+            &mut settle,
+            move || {
+                ticks3 += 1;
+                let cleared = state_fail
+                    .lock()
+                    .unwrap()
+                    .battle
+                    .as_ref()
+                    .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+                    .is_some_and(|v| v["enemies"]["players"][0]["pending"] == serde_json::json!([]));
+                (ticks3 >= 2 && cleared) || ticks3 > 20
+            },
+            fetch::Clients::new().unwrap(),
+            |_clients, _region, plan, _opts, tx, refresh| async move {
+                for (i, need) in plan.need_stats.iter().enumerate() {
+                    if *need {
+                        let mut p = plan.players[i].clone();
+                        p.status = fetch::Status::Unavailable;
+                        p.error = Some("战绩服务连接失败：Vortex 超时".into());
+                        p.transient = false;
+                        drop(tx.send((i, fetch::Update::Stats(p), refresh)));
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let battle3: serde_json::Value = serde_json::from_str(state.lock().unwrap().battle.as_deref().unwrap()).unwrap();
+        assert_eq!(battle3["enemies"]["players"][0]["status"], "unavailable");
+        assert_eq!(battle3["enemies"]["players"][0]["error"], "战绩服务连接失败：Vortex 超时");
+        assert!(battle3["enemies"]["players"][0]["pending"].as_array().unwrap().is_empty());
+        assert_eq!(mock_fail.hits.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn next_battle_during_urgent_does_not_persist_pending_error_to_log() {
+        struct SlowUrgent;
+        impl UrgentSender for SlowUrgent {
+            fn can_send(&self) -> bool {
+                true
+            }
+            fn send_urgent(&self, _region: game::Region, _players: Vec<relay::UrgentPlayer>) -> std::pin::Pin<Box<dyn std::future::Future<Output = relay::UrgentOutcome> + Send + '_>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    relay::UrgentOutcome::Failed
+                })
+            }
+        }
+
+        let data = std::env::temp_dir().join(format!("potato-radar-urgent-early-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("expected.json"), r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+        let file = data.join("tempArenaInfo.json");
+        std::fs::write(&file, r#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy1","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 04:00:00"}"#).unwrap();
+
+        let state = Arc::new(Mutex::new(Served::default()));
+        let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+        let mut ticks = 0usize;
+        one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia,
+            &data,
+            fetch::Options::default(),
+            false,
+            None,
+            None,
+            Some(Arc::new(SlowUrgent)),
+            &[],
+            &state,
+            &data,
+            &mut settle,
+            move || {
+                ticks += 1;
+                ticks >= 2
+            },
+            fetch::Clients::new().unwrap(),
+            |_clients, _region, plan, _opts, tx, refresh| async move {
+                for (i, need) in plan.need_stats.iter().enumerate() {
+                    if *need {
+                        let mut p = plan.players[i].clone();
+                        p.status = fetch::Status::Unavailable;
+                        p.error = Some("战绩服务连接失败：Vortex 超时".into());
+                        p.transient = false;
+                        drop(tx.send((i, fetch::Update::Stats(p), refresh)));
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let log_text = std::fs::read_to_string(data.join("20261218_040000.jsonl")).unwrap();
+        let first_line: serde_json::Value = serde_json::from_str(log_text.lines().next().unwrap()).unwrap();
+        assert_eq!(first_line["battle"]["enemies"]["players"][0]["error"], "战绩服务连接失败：Vortex 超时");
+        assert_eq!(first_line["battle"]["enemies"]["players"][0]["pending"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

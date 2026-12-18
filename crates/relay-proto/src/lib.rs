@@ -37,9 +37,10 @@ pub struct Stats {
     pub ships: Ships,
 }
 
-/// How long a record counts as up to date, in seconds (user, 2026-12-17: vortex 20 minutes; clans 3 days). The deep
-/// stats come in the same vortex answer as the account, so they are as fresh as it is.
-pub const STATS_FRESH: u64 = 20 * 60;
+/// How long a record counts as up to date, in seconds (user, 2026-12-17: vortex 20 minutes, 2026-12-18 an hour: "vortex的
+/// 鲜活度增加一些"; clans 3 days). The deep stats come in the same vortex answer as the account, so they are as fresh as
+/// it is. The client has its own copy of this in its build: a client from before takes 20–60 minute rows as shown only.
+pub const STATS_FRESH: u64 = 60 * 60;
 pub const CLAN_FRESH: u64 = 3 * 86_400;
 pub const LADDER_FRESH: u64 = 3 * 86_400;
 /// Older than fresh but younger than this: shown at once while the client fetches the player itself (the local
@@ -50,6 +51,10 @@ pub const MOST_IDS: usize = 64;
 pub const HEDGE_MS: u64 = 300;
 /// At most one verification task per client per this many seconds.
 pub const TASK_GAP: u64 = 60;
+/// Minimum interval between urgent requests from the same key: 15 minutes (4 an hour at most).
+pub const URGENT_WINDOW: u64 = 15 * 60;
+/// How long `POST /v1/urgent` waits for a worker (or the server itself) to answer before returning what arrived.
+pub const URGENT_WAIT_SECS: u64 = 20;
 
 /// `POST /v1/lookup`: what one battle needs. Ids not asked for get no answer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -246,6 +251,45 @@ pub struct Place {
     pub public: bool,
 }
 
+/// One player whose local lookup failed (`POST /v1/urgent`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrgentPlayer {
+    /// Known account id; None when the client only has the player name (e.g. `Status::NotFound`).
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Player name when `id` is unknown (or for resolving `NotFound`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Short failure reason from the client (`timeout`, `connect`, `not_found`, `http_502`, ...).
+    pub reason: String,
+}
+
+/// `POST /v1/urgent`: ask the shared cache (or a worker) to fetch players the client could not reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrgentRequest {
+    pub region: String,
+    pub players: Vec<UrgentPlayer>,
+}
+
+/// `POST /v1/urgent` 200 answer: records found in the cache or fetched by a worker, plus resolved `name -> id` pairs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UrgentAnswer {
+    /// True when the region is not served by the cache today (request still logged, nothing fetched).
+    #[serde(default)]
+    pub unsupported: bool,
+    #[serde(default)]
+    pub accounts: Vec<Hit<Stats>>,
+    /// Lower-cased player names resolved server-side to account ids (when the request carried names without ids).
+    #[serde(default)]
+    pub names: HashMap<String, u64>,
+}
+
+/// `POST /v1/urgent` 429 answer: caller is inside the 15-minute window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrgentLimit {
+    pub retry_after: u64,
+}
+
 /// Leading zero bits of `sha256(seed ":" nonce)` a registration has to reach.
 pub fn pow_ok(seed: &str, nonce: u64, bits: u32) -> bool {
     let digest = ring::digest::digest(&ring::digest::SHA256, format!("{seed}:{nonce}").as_bytes());
@@ -287,5 +331,27 @@ mod tests {
         assert!(hit(60, true).fresh(STATS_FRESH));
         assert!(!hit(60, false).fresh(STATS_FRESH));
         assert!(!hit(STATS_FRESH + 1, true).fresh(STATS_FRESH));
+    }
+
+    #[test]
+    fn urgent_messages_round_trip() {
+        let req = UrgentRequest {
+            region: "asia".into(),
+            players: vec![
+                UrgentPlayer { id: Some(123), name: None, reason: "timeout".into() },
+                UrgentPlayer { id: None, name: Some("Alice".into()), reason: "not_found".into() },
+            ],
+        };
+        let req2: UrgentRequest = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+        assert_eq!(req, req2);
+        let ans = UrgentAnswer {
+            unsupported: false,
+            accounts: vec![Hit { id: 123, age: 5, trusted: true, data: Stats::default() }],
+            names: HashMap::from([("alice".into(), 456)]),
+        };
+        let ans2: UrgentAnswer = serde_json::from_slice(&serde_json::to_vec(&ans).unwrap()).unwrap();
+        assert!(!ans2.unsupported && ans2.accounts.len() == 1 && ans2.names.get("alice") == Some(&456));
+        let lim: UrgentLimit = serde_json::from_slice(&serde_json::to_vec(&UrgentLimit { retry_after: 42 }).unwrap()).unwrap();
+        assert_eq!(lim.retry_after, 42);
     }
 }

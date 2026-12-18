@@ -278,7 +278,6 @@ fn recent_folding() {
     assert_eq!([5, 6, 7].map(|n| long(Ships, n, None)), [false, false, true]);
     assert_eq!([4, 5].map(|n| long(Ships, n, Some(440.0))), [false, true]);
     assert_eq!((more(Ships, 12, false), more(Rows, 26, false), more(Rows, 26, true)), ("展开全部 12 条 ▾".into(), "展开全部 26 局 ▾".into(), "收起 ▴".into()));
-    assert_eq!((hist_height(None, false), hist_height(Some(600.0), true), hist_height(Some(300.0), false)), (489.0, 400.0, 180.0));
 }
 
 #[test]

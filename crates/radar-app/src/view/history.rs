@@ -112,7 +112,12 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         nights.push(midnight);
     }
     let content = at;
-    let area = Rect::new(left, top + 32.0, right - left, content.min(recent::hist_height(low(v), noticed) as f32));
+    // down to the pane's bottom margin of 22 (see page), from where the list stands in the page so a scrolled pane keeps it
+    let floor = v.size.1 - d.playback.map_or(0.0, |_| playback::STRIP) - 22.0;
+    let fill = (floor - (top + 32.0 - y + NAV)).max(180.0);
+    // the window height is fixed (`PAGE_H`), so the list fills what it has (at least 489 unless the window is very low)
+    let room = if low(v).is_some() { fill } else { fill.max(489.0) };
+    let area = Rect::new(left, top + 32.0, right - left, content.min(room));
     let mut scroll = v.list;
     pen.list = Bar::new(area, content, &mut scroll);
     let whole = pen.clip;

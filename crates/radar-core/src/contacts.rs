@@ -2,10 +2,12 @@
 use crate::notes::Group;
 use serde::Deserialize;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+/// The radar's own mod, in `res_mods/PnFMods/`, and its source; 主播模式 (`streamer.rs`) puts in and reads the same one.
 pub const MOD: &str = "PotatoRadarFriends";
-const SOURCE: &str = include_str!("streamer_friends.py");
+pub(crate) const SOURCE: &str = include_str!("streamer_friends.py");
 const FRIENDS: &str = "group_IDS_CHAT_GROUP_FRIENDS";
 
 /// What the mod wrote last: the friends, and every other group it found, by the client's name for it.
@@ -28,15 +30,77 @@ pub struct Read {
     pub people: Vec<(u64, String)>,
 }
 
-/// `bin/<build>` with the highest build number: the one the game runs.
-fn newest_build(game: &Path) -> Option<PathBuf> {
-    let builds = fs::read_dir(game.join("bin")).ok()?.flatten();
-    builds.filter_map(|e| Some((e.file_name().to_str()?.parse::<u64>().ok()?, e.path()))).max_by_key(|(n, _)| *n).map(|(_, p)| p)
+/// `p` is a folder of its own, or not there yet: not a junction, a link or a file. The radar puts its mod in and takes
+/// it out only through such folders, so it never reaches into another install or a folder shared by links (Gemini's
+/// review, 2026-12-18). Errors other than "not there" are passed on.
+fn own(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        // a junction or a link to a folder reads as a link, not a folder
+        Ok(m) => Ok(m.file_type().is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
-/// Where the mod goes in the build the game runs; None without one.
+/// The builds in `game`'s `bin`: folders of their own named by their number. Anything else in it is not one.
+fn builds(game: &Path) -> (Vec<(u64, PathBuf)>, io::Result<()>) {
+    let bin = game.join("bin");
+    // a bin that is a link holds no build of ours, as a build that is one does not: nothing, not an error that would
+    // have the first start's purge tried again forever (Gemini's second review)
+    let entries = match own(&bin).and_then(|o| if o { fs::read_dir(&bin).map(Some) } else { Ok(None) }) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return (Vec::new(), Ok(())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), Ok(())),
+        Err(e) => return (Vec::new(), Err(e)),
+    };
+    let (mut found, mut first) = (Vec::new(), Ok(()));
+    for entry in entries {
+        match entry {
+            Err(e) => first = first.and(Err(e)),
+            // DirEntry's file type does not follow a junction or link
+            Ok(e) => match (e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()), e.file_type()) {
+                (Some(n), Ok(t)) if t.is_dir() => found.push((n, e.path())),
+                (Some(_), Err(err)) => first = first.and(Err(err)),
+                _ => {}
+            },
+        }
+    }
+    (found, first)
+}
+
+/// `bin/<build>` with the highest build number: the one the game runs.
+pub(crate) fn newest_build(game: &Path) -> Option<PathBuf> {
+    builds(game).0.into_iter().max_by_key(|(n, _)| *n).map(|(_, p)| p)
+}
+
+/// The mod's folder in `build`, when it, its `res_mods` and its `PnFMods` are each a folder of their own or not there
+/// yet; None when any is a junction, a link or a file: what it leads to is not the radar's to write in or take from
+/// (Gemini's second review, 2026-12-18: a link of the mod's own name led writes and the mark's removal into its target).
+fn mod_dir(build: &Path) -> io::Result<Option<PathBuf>> {
+    let pnf = build.join("res_mods").join("PnFMods");
+    Ok((own(&build.join("res_mods"))? && own(&pnf)? && own(&pnf.join(MOD))?).then(|| pnf.join(MOD)))
+}
+
+/// Where the mod goes in the build the game runs; None without one, or with any of its folders a link.
 pub fn dir(game: &Path) -> Option<PathBuf> {
-    Some(newest_build(game)?.join("res_mods").join("PnFMods").join(MOD))
+    mod_dir(&newest_build(game)?).ok().flatten()
+}
+
+/// Every build holding the mod as a folder of its own (`mod_dir`, never through or at a link) as (build number, the
+/// mod's folder); the highest build number of all, from the same look; the first error met on the way, the rest looked
+/// at all the same.
+pub(crate) fn mod_dirs(game: &Path) -> (Vec<(u64, PathBuf)>, Option<u64>, io::Result<()>) {
+    let (builds, mut first) = builds(game);
+    let newest = builds.iter().map(|(n, _)| *n).max();
+    let mut found = Vec::new();
+    for (n, build) in builds {
+        match mod_dir(&build) {
+            Err(e) => first = first.and(Err(e)),
+            Ok(Some(dir)) if dir.is_dir() => found.push((n, dir)),
+            Ok(_) => {}
+        }
+    }
+    (found, newest, first)
 }
 
 /// This version of the mod is in the build the game runs (an older one, or none, is not).
@@ -49,7 +113,7 @@ pub const KEPT: &str = "kept-for-notes";
 
 /// is none. Nothing else is touched.
 pub fn install(game: &Path) -> std::io::Result<PathBuf> {
-    let dir = dir(game).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no bin/<build> in the game folder"))?;
+    let dir = dir(game).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no bin/<build> in the game folder, or its res_mods reached by a link"))?;
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("Main.py"), SOURCE)?;
     fs::write(dir.join(KEPT), "")?;
@@ -58,6 +122,25 @@ pub fn install(game: &Path) -> std::io::Result<PathBuf> {
         fs::write(loader, "")?;
     }
     Ok(dir)
+}
+
+/// Once its groups are read, the mod has done its work (user, 2026-12-18: "那个mod应该用完一次就直接删掉…除非你开着主播
+/// 模式才会留着"). 主播模式 off: out of every build, as 设置's 删除 mod takes it (`streamer::drop_mod`). On: it stays
+/// for 主播模式, only no longer marked as 小本本's in any build, so unticking 主播模式 takes it out. A game running it
+pub fn used(game: &Path, streamer: bool) -> io::Result<()> {
+    if !streamer {
+        return crate::streamer::drop_mod(game, true);
+    }
+    let (dirs, _, mut first) = mod_dirs(game);
+    for (_, dir) in dirs {
+        // a mark that is a folder or a link will not go as a file, and is said
+        if let Err(e) = fs::remove_file(dir.join(KEPT)) {
+            if e.kind() != io::ErrorKind::NotFound {
+                first = first.and(Err(e));
+            }
+        }
+    }
+    first
 }
 
 /// What the mod in the build the game runs wrote; None before it has written.
@@ -75,7 +158,8 @@ impl Contacts {
         let mut all = vec![Group { tag: friends.into(), people: named(&self.friends, &self.names) }];
         for g in &self.groups {
             let key = g.key.strip_prefix("group_").unwrap_or(&g.key);
-            let tag = if ["IGNOR", "BLACK"].iter().any(|k| key.to_uppercase().contains(k)) {
+            // the client's own 黑名单 only: a group of the user's named BlackPearl is his
+            let tag = if key.starts_with("IDS_") && ["IGNOR", "BLACK"].iter().any(|k| key.contains(k)) {
                 black.to_string()
             } else if g.key == FRIENDS || key.starts_with("IDS_") {
                 continue;
@@ -109,11 +193,11 @@ mod tests {
         assert!(!installed(&game));
         fs::write(at.join("friends.json"), r#"{"time": 5, "friends": [2, 1], "names": [[1, "小明"]], "how": "hub", "error": "",
             "groups": [{"key": "group_IDS_GROUP_TITLE_IGNOR_LIST", "people": [[9, "bad"]]}, {"key": "group_IDS_CHAT_GROUP_REFERRALS", "people": [[3, "x"]]},
-                       {"key": "group_队友", "people": [[1, "小明"]]}, {"key": "group_空的", "people": []}]}"#).unwrap();
+                       {"key": "group_队友", "people": [[1, "小明"]]}, {"key": "group_空的", "people": []}, {"key": "group_BlackPearl", "people": [[4, "y"]]}]}"#).unwrap();
         let c = read(&game).unwrap();
         let got: Vec<(String, Vec<(String, String)>)> = c.groups("好友", "黑名单").into_iter().map(|g| (g.tag, g.people)).collect();
         let p = |i: &str, n: &str| (i.to_string(), n.to_string());
-        assert_eq!(got, [("好友".into(), vec![p("2", ""), p("1", "小明")]), ("黑名单".into(), vec![p("9", "bad")]), ("队友".into(), vec![p("1", "小明")])]);
+        assert_eq!(got, [("好友".into(), vec![p("2", ""), p("1", "小明")]), ("黑名单".into(), vec![p("9", "bad")]), ("队友".into(), vec![p("1", "小明")]), ("BlackPearl".into(), vec![p("4", "y")])]);
         // a mod from before 小本本 wrote the ids alone
         fs::write(at.join("friends.json"), r#"{"time": 5, "friends": [7], "how": "hub", "error": ""}"#).unwrap();
         assert_eq!(read(&game).unwrap().groups("好友", "黑名单").len(), 1);

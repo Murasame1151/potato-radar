@@ -319,7 +319,7 @@ mod tests {
         }
         let found = find_replay(&[PathBuf::from("no such dir"), dir.clone()], "20261216_070733").unwrap();
         assert!(found.ends_with("20261216_070733_PASC020-Des-Moines_19_OC_greece.wowsreplay"));
-        assert!(find_replay(&[dir.clone()], "20261216_062841").is_none());
+        assert!(find_replay(std::slice::from_ref(&dir), "20261216_062841").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

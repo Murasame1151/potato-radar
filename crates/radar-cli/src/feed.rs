@@ -94,7 +94,10 @@ impl LiveFeed {
                 PlanFeed { mode: plans.mode, session, personal: personal.map(|d| (d, None)) }
             })
         });
-        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower: live::Follower::new(live::Decoder::new(defs)), file, read: 0, buf: Vec::new(), plan, stakes, places })
+        let mut follower = live::Follower::new(live::Decoder::new(defs));
+        // a followed temp file has Lesta's numbers; bytes handed over come from `replay::read`, which has renumbered them
+        follower.lesta = stream.is_some() && arena.client_version_from_xml.as_deref().is_some_and(live::lesta::is_client);
+        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places })
     }
 
     /// The full mode's inputs have come in; `missing` pieces were still missing after every try: this battle's minute 5

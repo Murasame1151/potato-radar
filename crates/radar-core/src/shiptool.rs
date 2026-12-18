@@ -157,7 +157,6 @@ mod tests {
                 let b: Vec<String> = [(100 + n, 40), (200, 100), (50, 30)]
                 .into_iter()
                 .map(|(g, w)| if n == 9 { (1000, w) } else { (g, w) }) // ship 9 has 1000 games at every level, written 1e3 below
-                    .into_iter()
                     .flat_map(|(g, w)| [bracket(g, w, true), if nine { bracket(g, w, false) } else { empty.clone() }, empty.clone()])
                     .collect();
                 format!("{{name:{q}Ship {n}{q},id:{id},index:{q}P{n}{q},tier:10,brackets:[{}]}}", b.join(","))
