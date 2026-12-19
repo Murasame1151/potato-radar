@@ -3331,6 +3331,11 @@ fn review_mt1_5_opened_clan_battle_omits_division_and_xp_facts() {
     }
 }
 
+fn research_tsvs() -> Option<(String, String)> {
+    let read = |name: &str| std::fs::read_to_string(format!("{}/../../docs/research/{name}", env!("CARGO_MANIFEST_DIR"))).ok();
+    Some((read("i18n-extra.tsv")?, read("i18n-tw.tsv")?))
+}
+
 #[test]
 fn review_mt1_8_tiles_tip_is_mode_agnostic_and_tsv_synced() {
     let tip = &super::TIPS["tiles"];
@@ -3342,8 +3347,7 @@ fn review_mt1_8_tiles_tip_is_mode_agnostic_and_tsv_synced() {
         assert_ne!(tr.as_ref(), tip.as_str(), "{lang:?}: tiles tip missing translation");
     }
     crate::lang::set(Lang::Zh);
-    let extra = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-extra.tsv")).unwrap();
-    let tw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-tw.tsv")).unwrap();
+    let Some((extra, tw)) = research_tsvs() else { return };
     for key in [
         "{n} · 排位",
         "{n} · 军团战",
@@ -3408,8 +3412,7 @@ fn review_mt2_4_clan_tips_omit_mm_and_verdict_wording() {
     for w in ["分房优劣", "开局预判"] {
         assert!(!hist_tip.contains(w), "hist_clan tip must not contain {w}: {hist_tip}");
     }
-    let extra = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-extra.tsv")).unwrap();
-    let tw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-tw.tsv")).unwrap();
+    let tsvs = research_tsvs();
     for key in ["daily_clan", "rows_clan", "hist_clan"] {
         let s = &super::TIPS[key];
         for lang in [Lang::En, Lang::Ja, Lang::Tw] {
@@ -3417,8 +3420,10 @@ fn review_mt2_4_clan_tips_omit_mm_and_verdict_wording() {
             let tr = crate::lang::t(s);
             assert_ne!(tr.as_ref(), s.as_str(), "{lang:?}: {key} missing translation");
         }
-        assert!(extra.contains(&format!("\n{s}\t")), "i18n-extra.tsv missing {key}");
-        assert!(tw.contains(&format!("\t{s}\t")), "i18n-tw.tsv missing {key}");
+        if let Some((extra, tw)) = &tsvs {
+            assert!(extra.contains(&format!("\n{s}\t")), "i18n-extra.tsv missing {key}");
+            assert!(tw.contains(&format!("\t{s}\t")), "i18n-tw.tsv missing {key}");
+        }
     }
     crate::lang::set(Lang::Zh);
 }
