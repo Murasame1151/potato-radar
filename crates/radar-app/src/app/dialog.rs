@@ -1,12 +1,35 @@
 //! picked in 游戏目录. The kit has none.
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::{FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
+
+/// Hands a URL to the default browser via `ShellExecuteW` on a detached thread so the UI thread never blocks and no
+/// console window flashes (`explorer.exe <url>` splits unquoted `=` in query strings and falls back to Documents).
+pub(super) fn open_url(url: impl Into<String>) {
+    let url = url.into();
+    if let Some(file) = std::env::var_os("RADAR_E2E_OPENED") {
+        let _ = std::fs::write(file, &url);
+        return;
+    }
+    let _ = std::thread::Builder::new().name("open-url".into()).spawn(move || {
+        // SAFETY: STA COM is initialized for this thread (and torn down if initialization succeeded), and `target`
+        // outlives the `ShellExecuteW` call.
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let target = HSTRING::from(&url);
+            let _ = ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            if co.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
+}
 
 /// The window the user is working in, to be the dialog's owner; asked for on the window's thread.
 pub(super) fn owner() -> isize {

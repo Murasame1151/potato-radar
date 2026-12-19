@@ -991,8 +991,8 @@ impl Radar {
 
     fn click(&mut self, hit: Hit) {
         match hit {
-            // explorer hands a URL to the default browser (as 打开 GitHub); the page saves with the server's key
-            Hit::Figs => drop(std::process::Command::new("explorer").arg(format!("http://127.0.0.1:{}/layout?key={}&lang={}", self.port, local_key(), self.view.prefs.lang.code())).spawn()),
+            // ShellExecuteW hands a URL to the default browser with no console flash; the page saves with the server's key
+            Hit::Figs => dialog::open_url(format!("http://127.0.0.1:{}/layout?key={}&lang={}", self.port, local_key(), self.view.prefs.lang.code())),
             Hit::Tab(tab @ (Tab::Stats | Tab::History)) if tab != self.view.tab || self.opened.is_some() => self.leave(Go::Tab(tab), if self.opened.is_some() { -1.0 } else { 1.0 }),
             Hit::Tab(tab) => self.go(tab),
             Hit::Player(enemy, row) => {
@@ -1084,10 +1084,10 @@ impl Radar {
                 crate::lang::set(which);
                 self.save();
             }
-            // explorer hands a URL to the default browser, and opens no console as `cmd /c start` would
-            Hit::GitHub => drop(std::process::Command::new("explorer").arg("https://github.com/Simohara/potato-radar").spawn()),
+            // ShellExecuteW hands a URL to the default browser, and opens no console as `cmd /c start` would
+            Hit::GitHub => dialog::open_url("https://github.com/Simohara/potato-radar"),
             // the newest exe over the first mirror, for whoever the program could not update
-            Hit::Manual => drop(std::process::Command::new("explorer").arg(update::manual()).spawn()),
+            Hit::Manual => dialog::open_url(update::manual()),
             Hit::Import => {
                 let acc = self.account;
                 self.fetch(move |port| {
@@ -1126,7 +1126,7 @@ impl Radar {
                 let mask = if n >= 64 { u64::MAX } else { (1u64 << n).wrapping_sub(1) };
                 self.view.fold = if n > 0 && (self.view.fold & mask) == mask { 0 } else { mask };
             }
-            Hit::Releases => drop(std::process::Command::new("explorer").arg("https://github.com/Simohara/potato-radar/releases").spawn()),
+            Hit::Releases => dialog::open_url("https://github.com/Simohara/potato-radar/releases"),
             Hit::Seen => {
                 self.view.news = None;
                 self.view.log = Scroll::default();
