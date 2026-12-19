@@ -55,6 +55,19 @@ fn day_number(s: &str) -> i64 {
     let n = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse().ok()).unwrap_or(0);
     days_from_civil(n(0, 4), n(5, 7), n(8, 10))
 }
+fn parse_day(s: &str) -> Option<i64> {
+    let n = |a: usize, b: usize| s.get(a..b)?.parse().ok();
+    Some(days_from_civil(n(0, 4)?, n(5, 7)?, n(8, 10)?))
+}
+/// The calendar date and time of a battle (`12-12 02:55`): `day` is the 06:00 game day, so 00:00–05:59 is the next day.
+pub(super) fn battle_when(day: &str, t: &str) -> String {
+    let early = !t.is_empty() && t < "06:00";
+    let date = match (early, parse_day(day)) {
+        (true, Some(d)) => civil(d + 1)[5..10].to_string(),
+        _ => day.get(5..).unwrap_or("").to_string(),
+    };
+    if date.is_empty() { t.to_string() } else if t.is_empty() { date } else { format!("{date} {t}") }
+}
 /// `12-11 周五`
 pub fn day_name(day: &str) -> String {
     const WEEK: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];

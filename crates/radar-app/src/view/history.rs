@@ -19,22 +19,26 @@ fn day_of(date: &str) -> (String, String) {
     (recent::today(&stamp), part(11..16).to_string())
 }
 
-/// What /recent and /history know, by day, newest first. A logged battle /recent has no line for gets one from its
-/// log, without verdict, damage and rank; a battle /recent has and the app did not log stays grey.
-pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
+/// Logged battles visible under the currently selected account, keyed by battle id.
+pub(super) fn logged_map<'a>(d: &'a Lists<'a>) -> HashMap<&'a str, &'a Past> {
     let acc_filter = d.recent.and_then(|g| {
         let a = &g.answer;
         let id = a.account.or_else(|| a.accounts.first().map(|x| x.id))?;
         let is_default = a.accounts.first().is_none_or(|x| x.id == id);
         Some((id, is_default))
     });
-    let logged: HashMap<&str, &Past> = d
-        .history
+    d.history
         .unwrap_or(&[])
         .iter()
         .filter(|p| acc_filter.is_none_or(|(id, is_default)| p.account == Some(id) || (p.account.is_none() && is_default)))
         .map(|p| (p.id.as_str(), p))
-        .collect();
+        .collect()
+}
+
+/// What /recent and /history know, by day, newest first. A logged battle /recent has no line for gets one from its
+/// log, without verdict, damage and rank; a battle /recent has and the app did not log stays grey.
+pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
+    let logged = logged_map(d);
     let waiting: std::collections::HashSet<&str> = d.recent.and_then(|g| g.answer.import.as_ref()).map(|i| i.waiting.iter().map(String::as_str).collect()).unwrap_or_default();
     let mut all: Vec<Entry> = d.recent.map_or(Vec::new(), |g| {
         g.answer
@@ -42,7 +46,13 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
             .values()
             .map(|b| {
                 let past = logged.get(b.id.as_str());
-                Entry { brief: b.clone(), logged: past.is_some(), waiting: waiting.contains(b.id.as_str()), imported: past.is_some_and(|p| p.battle.imported) }
+                let mut brief = b.clone();
+                if let Some(m) = past.map(|p| p.battle.mode.as_str()).filter(|m| !m.is_empty()) {
+                    brief.mode = m.to_string();
+                } else if brief.mode.is_empty() {
+                    brief.mode = "pvp".into();
+                }
+                Entry { brief, logged: past.is_some(), waiting: waiting.contains(b.id.as_str()), imported: past.is_some_and(|p| p.battle.imported) }
             })
             .collect()
     });
@@ -52,10 +62,15 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
         let brief = Brief {
             id: p.id.clone(),
             ship: p.own().map(|o| o.ship.id.clone()).unwrap_or_default(),
+            own_ship: p.own().map(|o| recent::ShipInfo { name: o.ship.name.clone(), tier: o.ship.tier, kind: o.ship.kind.clone(), lesta: o.ship.lesta, ..Default::default() }),
             t,
             win: u8::from(p.result == Some(Outcome::Win)),
+            draw: p.result == Some(Outcome::Draw),
+            unsettled: p.result.is_none(),
+            v: String::new(),
             map: p.battle.map.clone(),
             margin: p.battle.win.margin,
+            mode: if p.battle.mode.is_empty() { "pvp".into() } else { p.battle.mode.clone() },
             day,
             ..Default::default()
         };
@@ -73,21 +88,79 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
     days
 }
 
-/// 历史: every battle, a heading for each day that stays at the top while its day scrolls by.
+/// Counts per supported mode (`pvp`, `ranked`, `clan`), omitting zero-count modes and ignoring others (`pve`).
+pub(super) fn mode_counts(days: &[(String, Vec<Entry>)]) -> Vec<(recent::BattleMode, usize)> {
+    let mut counts = [0usize; 3];
+    for (_, entries) in days {
+        for e in entries {
+            if let Some(m) = recent::BattleMode::from_key(&e.brief.mode) {
+                let i = recent::BattleMode::ALL.iter().position(|x| *x == m).unwrap();
+                counts[i] += 1;
+            }
+        }
+    }
+    recent::BattleMode::ALL.into_iter().zip(counts).filter(|(_, n)| *n > 0).collect()
+}
+
+/// Segments shown in the mode switch for the current account, in order (随机 / 排位 / 军团战).
+pub fn mode_segments(d: &Lists) -> Vec<(recent::BattleMode, usize)> {
+    mode_counts(&hist_rows(d))
+}
+
+/// The mode actually displayed: `wanted` if it has battles, else the first mode that does.
+pub fn active_mode(wanted: recent::BattleMode, segments: &[(recent::BattleMode, usize)]) -> recent::BattleMode {
+    if segments.iter().any(|(m, _)| *m == wanted) {
+        wanted
+    } else {
+        segments.first().map_or(wanted, |(m, _)| *m)
+    }
+}
+
+/// 历史: battles of the active mode, a heading for each day that stays at the top while its day scrolls by.
 pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let w = cq(v);
-    let top = heading(pen, y, "历史", "hist", &[("点行看详情".into(), false)], None, 0.0);
+    let all_days = hist_rows(d);
+    let segments = mode_counts(&all_days);
+    let mode = active_mode(v.mode, &segments);
+    let hist_tip = if mode == recent::BattleMode::Clan { "hist_clan" } else { "hist" };
+    let (title_bottom, top) = if segments.len() < 2 {
+        let top = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
+        (top - 6.0, top)
+    } else {
+        let title_x = pen.pane.0 + 2.0;
+        let tw = pen.width("历史", (17.0, 600, INK));
+        let sw_x = title_x + tw + 14.0;
+        let sw_w = mode_switch_width(pen, &segments);
+        if sw_x + sw_w <= pen.pane.1 {
+            let row_top = y + 10.0;
+            let t_top = row_top + (SEG_TRACK_H - 26.5) / 2.0;
+            let line = t_top + base(25.5, 17.0);
+            pen.text("历史", title_x, line, Align::Left, (17.0, 600, INK));
+            pen.item(Kind::Line { points: vec![(title_x, t_top + 26.0), (title_x + tw, t_top + 26.0)], width: 1.0, color: DEAD, dash: Some((1.0, 1.0)) });
+            pen.tip(Rect::new(title_x, t_top, tw, 26.5), hist_tip);
+            let bottom = mode_switch(pen, &segments, mode, v, sw_x, row_top, pen.pane.1 - sw_x);
+            (bottom, bottom + 10.0)
+        } else {
+            let title_below = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
+            let bottom = mode_switch(pen, &segments, mode, v, pen.pane.0, title_below + 2.0, pen.pane.1 - pen.pane.0);
+            (bottom, bottom + 10.0)
+        }
+    };
     // a notice goes between the title and the card
-    let title = top - 6.0;
-    let below = d.recent.map_or(title, |got| notice(pen, got, title));
-    let noticed = below > title;
-    let top = if noticed { below + 8.0 } else { top };
-    let days = hist_rows(d);
+    let below = d.recent.map_or(title_bottom, |got| notice(pen, got, title_bottom));
+    let top = if below > title_bottom { below + 8.0 } else { top };
+    let days: Vec<(String, Vec<Entry>)> = all_days
+        .into_iter()
+        .filter_map(|(day, entries)| {
+            let filtered: Vec<Entry> = entries.into_iter().filter(|e| recent::BattleMode::from_key(&e.brief.mode) == Some(mode)).collect();
+            (!filtered.is_empty()).then_some((day, filtered))
+        })
+        .collect();
     if days.is_empty() {
         return note(pen, top - 8.0, "暂无历史", false);
     }
     let (left, right) = pen.pane;
-    let cols = recent::hist_cols(f64::from(w));
+    let cols = recent::hist_cols_for(f64::from(w), mode);
     let card_at = pen.card(top);
     // the three chances on a band from the heads to the end of the list; a day's heading lies over it
     let (widths, gap) = row_grid(Rows::Hist, &cols, w);
@@ -125,9 +198,19 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.clip = within(area, whole);
     let mut y = area.y - scroll.offset();
     let row_right = right - BAR;
+    // the heading of the day at the top stays there, pushed up by the next one; drawn over the rows after them, so
+    // the rows answer the pointer only below it
+    let off = scroll.offset();
+    let sticky = heads.iter().rposition(|h| h.0 <= off).filter(|&i| heads[i].0 < off).map(|i| {
+        let next = heads.get(i + 1).map_or(f32::INFINITY, |h| h.0 - off);
+        (i, area.y + (next - 34.0).min(0.0))
+    });
+    if let Some((_, at)) = sticky {
+        pen.clip = within(Rect::new(area.x, at + 34.0, area.w, area.bottom() - at - 34.0), whole);
+    }
     for ((day, entries), &midnight) in days.iter().zip(&nights) {
         if y + 34.0 >= area.y && y <= area.bottom() {
-            day_head(pen, a, day, Rect::new(left, y, row_right - left, 34.0), v);
+            day_head(pen, a, mode, day, Rect::new(left, y, row_right - left, 34.0), v);
         }
         y += 34.0;
         for (i, e) in entries.iter().enumerate() {
@@ -141,12 +224,9 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             y += 36.0;
         }
     }
-    // the heading of the day at the top stays there, pushed up by the next one
-    let off = scroll.offset();
-    if let Some(i) = heads.iter().rposition(|h| h.0 <= off).filter(|&i| heads[i].0 < off) {
-        let next = heads.get(i + 1).map_or(f32::INFINITY, |h| h.0 - off);
-        let y = area.y + (next - 34.0).min(0.0);
-        day_head(pen, a, heads[i].1, Rect::new(left, y, row_right - left, 34.0), v);
+    if let Some((i, y)) = sticky {
+        pen.clip = within(area, whole);
+        day_head(pen, a, mode, heads[i].1, Rect::new(left, y, row_right - left, 34.0), v);
     }
     pen.item(Kind::PopClip);
     pen.clip = whole;
@@ -159,12 +239,12 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
 }
 
 /// A day's heading in the history: the day with its verdict, how it went, and the way to its stats.
-fn day_head(pen: &mut Pen, a: &Answer, day: &str, row: Rect, v: &View) {
+fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row: Rect, v: &View) {
     let narrow = narrowest(cq(v));
     pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
     pen.hairline(row.x, row.y, row.w);
     let c = row.y + 17.0 + pen.hair / 2.0;
-    let card = a.summary.days.get(day);
+    let card = a.summary_for(mode.key()).and_then(|s| s.days.get(day));
     let mut right = row.right() - 12.0;
     if card.is_some() {
         let ink = (15.0, 600, INK);
@@ -177,60 +257,70 @@ fn day_head(pen: &mut Pen, a: &Answer, day: &str, row: Rect, v: &View) {
     let ink = (15.0, 600, INK);
     mid(pen, &name, row.x + 12.0, c, Align::Left, ink);
     if let Some(card) = card {
-        let x = row.x + 12.0 + pen.width(&name, ink) + 4.0;
+        let mut at = row.x + 12.0 + pen.width(&name, ink) + 10.0;
         let label = recent::day_tag(&card.verdict, day == today(a), narrow);
-        let t = tag(pen, x, c, label, recent::day_tone(&card.verdict), if narrow { 5.0 } else { 8.0 }, false, f32::INFINITY);
-        pen.say(t, "day_tag", Words::Text(recent::day_tip(&card.verdict)), false, 0.0);
+        if !label.is_empty() {
+            let x = row.x + 12.0 + pen.width(&name, ink) + 4.0;
+            let t = tag(pen, x, c, label, recent::day_tone(&card.verdict), if narrow { 5.0 } else { 8.0 }, false, f32::INFINITY);
+            pen.say(t, "day_tag", Words::Text(recent::day_tip(&card.verdict)), false, 0.0);
+            at = t.right() + 10.0;
+        }
         // beside the day, clear of the figures' columns
-        let at = t.right() + 10.0;
         mid_ell(pen, &recent::day_counts(card), at, c, right - at, (15.0, 500, MUTE));
     }
 }
 
-/// At the top of an opened battle's 重点: its ship, its verdict and why, and nine facts. Returns the bottom.
-pub(super) fn verdict(pen: &mut Pen, b: &Brief, d: &Lists, v: &View, y: f32) -> f32 {
+/// At the top of an opened battle's 重点: its ship, its verdict and why, and its fact tiles. Returns the bottom.
+pub(super) fn verdict(pen: &mut Pen, b: &Brief, clan: bool, d: &Lists, v: &View, y: f32) -> f32 {
+    let is_clan = clan || b.mode == "clan";
     let empty = Answer::default();
     let a = d.recent.map_or(&empty, |g| &g.answer);
     let narrow = narrowest(cq(v));
     let (left, right) = pen.pane;
     let top = y + 14.0;
     let line = top + base(25.5, 17.0);
-    let name = recent::ship_name(&b.ship, &a.ships, pen.zh);
+    let name = recent::brief_ship_name(b, &a.ships, pen.zh);
     let title = (17.0, 600, INK);
     let nw = pen.width(&name, title);
     pen.text(&name, left + 2.0, line, Align::Left, title);
     let tier = a.ships.get(&b.ship).map_or(0, |s| s.tier);
-    pen.ell(&recent::battle_subtitle(b, tier), left + 2.0 + nw + 10.0, line, right - left - nw - 14.0, Align::Left, (15.0, 500, MUTE));
+    pen.ell(&recent::battle_subtitle_for(b, tier, is_clan), left + 2.0 + nw + 10.0, line, right - left - nw - 14.0, Align::Left, (15.0, 500, MUTE));
 
-    let top = top + 26.5 + 6.0;
-    let reason = recent::reason(b);
-    let label = recent::battle_label(&b.v);
-    let pad = if narrow { 5.0 } else { 8.0 };
-    let tw = pen.width(label, (15.0, 600, INK)) + 2.0 * pad;
-    let (tx, room) = (left + 16.0 + tw + 12.0, right - 16.0 - (left + 16.0 + tw + 12.0));
-    let say = (15.0, 400, SAY);
-    let lines = wrap(&crate::lang::t(&reason), room, &|t| pen.wide(t, say)).len().max(1) as f32;
-    let h = 24.0 + 24.0 * lines;
-    pen.fill(left, top, right - left, h, 8.0, WHITE);
-    let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false, tw);
-    pen.say(t, "reason", Words::Text(reason.clone()), true, NAV - 17.0);
-    flow(pen, &[(reason, false)], tx, top + 12.0 + base(24.0, 15.0), room, 24.0, say, say);
+    let mut top = top + 26.5 + 6.0;
+    if !b.v.is_empty() && !is_clan {
+        let reason = recent::reason(b);
+        let label = recent::battle_label(&b.v);
+        let pad = if narrow { 5.0 } else { 8.0 };
+        let tw = pen.width(label, (15.0, 600, INK)) + 2.0 * pad;
+        let (tx, room) = (left + 16.0 + tw + 12.0, right - 16.0 - (left + 16.0 + tw + 12.0));
+        let say = (15.0, 400, SAY);
+        let lines = wrap(&crate::lang::t(&reason), room, &|t| pen.wide(t, say)).len().max(1) as f32;
+        let h = 24.0 + 24.0 * lines;
+        pen.fill(left, top, right - left, h, 8.0, WHITE);
+        let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false, tw);
+        pen.say(t, "reason", Words::Text(reason.clone()), true, NAV - 17.0);
+        flow(pen, &[(reason, false)], tx, top + 12.0 + base(24.0, 15.0), room, 24.0, say, say);
+        top += h + 14.0;
+    }
 
-    let top = top + h + 14.0;
-    let facts = recent::facts(b);
-    let cw = (right - left - 2.0) / 3.0;
-    let block = Rect::new(left, top, right - left, 3.0 * 68.0 + 2.0);
+    let facts = recent::facts_for(b, is_clan);
+    let rows = facts.chunks(3).count();
+    let block = Rect::new(left, top, right - left, rows as f32 * 68.0 + rows.saturating_sub(1) as f32);
     pen.item(Kind::PushClip { rect: block, radius: 8.0 });
     pen.fill(block.x, block.y, block.w, block.h, 0.0, LINE);
     let px = if narrow { 10.0 } else { 14.0 };
-    for (i, (label, value, small)) in facts.iter().enumerate() {
-        let (x, y) = (left + (cw + 1.0) * (i % 3) as f32, top + 69.0 * (i / 3) as f32);
-        pen.fill(x, y, cw, 68.0, 0.0, WHITE);
-        pen.text(label, x + px, y + 8.0 + base(22.5, 15.0), Align::Left, (15.0, 500, MUTE));
-        let (ink, line) = ((19.0, 600, INK), y + 8.0 + 22.5 + base(28.5, 19.0));
-        pen.text(value, x + px, line, Align::Left, ink);
-        if let Some(small) = small {
-            pen.text(small, x + px + pen.width(value, ink) + 4.0, line, Align::Left, (15.0, 500, MUTE));
+    for (row_i, chunk) in facts.chunks(3).enumerate() {
+        let cols = chunk.len();
+        let cw = (right - left - cols.saturating_sub(1) as f32) / cols as f32;
+        for (col_i, (label, value, small)) in chunk.iter().enumerate() {
+            let (x, y) = (left + (cw + 1.0) * col_i as f32, top + 69.0 * row_i as f32);
+            pen.fill(x, y, cw, 68.0, 0.0, WHITE);
+            pen.text(label, x + px, y + 8.0 + base(22.5, 15.0), Align::Left, (15.0, 500, MUTE));
+            let (ink, line) = ((19.0, 600, INK), y + 8.0 + 22.5 + base(28.5, 19.0));
+            pen.text(value, x + px, line, Align::Left, ink);
+            if let Some(small) = small {
+                pen.text(small, x + px + pen.width(value, ink) + 4.0, line, Align::Left, (15.0, 500, MUTE));
+            }
         }
     }
     pen.item(Kind::PopClip);

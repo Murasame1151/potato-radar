@@ -42,10 +42,46 @@ pub fn region_short(code: &str) -> &'static str {
     }
 }
 
+/// Which battle mode 战绩 and 历史 show; session-only, defaults to 随机 (`Pvp`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum BattleMode {
+    #[default]
+    Pvp,
+    Ranked,
+    Clan,
+}
+impl BattleMode {
+    pub const ALL: [BattleMode; 3] = [BattleMode::Pvp, BattleMode::Ranked, BattleMode::Clan];
+    pub fn key(self) -> &'static str {
+        match self {
+            BattleMode::Pvp => "pvp",
+            BattleMode::Ranked => "ranked",
+            BattleMode::Clan => "clan",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            BattleMode::Pvp => "随机",
+            BattleMode::Ranked => "排位",
+            BattleMode::Clan => "军团战",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<BattleMode> {
+        match s {
+            "" | "pvp" => Some(BattleMode::Pvp),
+            "ranked" => Some(BattleMode::Ranked),
+            "clan" => Some(BattleMode::Clan),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Answer {
     pub summary: Summary,
+    /// Per-mode summaries keyed by `"pvp"`, `"ranked"`, `"clan"`; omitted by older backends.
+    pub summaries: BTreeMap<String, Summary>,
     pub battles: BTreeMap<String, Brief>,
     pub ships: HashMap<String, ShipInfo>,
     pub portrait: crate::review::Portrait,
@@ -60,6 +96,18 @@ pub struct Answer {
     pub import_last: Option<ImportLast>,
     /// Replays of battles before this moment are not read until 导入录像 (`radar_core::recent::store::UNREAD_BEFORE`).
     pub unread_before: Option<String>,
+}
+
+impl Answer {
+    /// Summary for `mode` (`"pvp"`, `"ranked"`, `"clan"`). Older backends omit `summaries`,
+    /// so `"pvp"` falls back to `self.summary`. Prefer `self.summary` when populated for `"pvp"`
+    /// (the contract guarantees `summaries["pvp"] == summary`, and existing tests mutate `answer.summary`).
+    pub fn summary_for(&self, mode: &str) -> Option<&Summary> {
+        if mode == "pvp" && (!self.summary.days.is_empty() || !self.summaries.contains_key("pvp")) {
+            return Some(&self.summary);
+        }
+        self.summaries.get(mode)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq)]
@@ -152,9 +200,16 @@ pub struct ShipRow {
 pub struct Brief {
     pub id: String,
     pub ship: String,
+    /// The ship as a battle's log has it, for a row built from the log (`hist_rows`): its realm's names.
+    #[serde(skip)]
+    pub own_ship: Option<ShipInfo>,
     /// `hh:mm`
     pub t: String,
     pub win: u8,
+    /// True for a draw battle (`v` may stay `""` on clan draws); older backends use `v == "draw"`.
+    pub draw: bool,
+    /// A logged battle /recent does not have and whose end is not known yet (`hist_rows`): neither 胜 nor 负.
+    pub unsettled: bool,
     pub map: String,
     pub damage: f64,
     pub kills: u32,
@@ -165,6 +220,8 @@ pub struct Brief {
     pub p5: Option<f64>,
     pub pmin: Option<f64>,
     pub pmax: Option<f64>,
+    /// `matchGroup`: "pvp", "ranked", "clan", ...; empty in older `/recent` answers.
+    pub mode: String,
     pub v: String,
     pub div: u8,
     pub alive: bool,
@@ -184,6 +241,13 @@ pub struct Brief {
     pub dr: Option<f64>,
 }
 
+impl Brief {
+    /// True when the battle ended in a draw (supports both `draw: true` and legacy `v == "draw"`).
+    pub fn is_draw(&self) -> bool {
+        self.draw || self.v == "draw"
+    }
+}
+
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct ShipInfo {
@@ -191,6 +255,8 @@ pub struct ShipInfo {
     pub tier: u8,
     pub kind: String,
     pub nation: String,
+    /// The ship of Lesta's table (an id of both realms can be another ship there): Lesta's names.
+    pub lesta: bool,
 }
 
 pub fn parse(json: &str) -> serde_json::Result<Answer> {
@@ -199,8 +265,17 @@ pub fn parse(json: &str) -> serde_json::Result<Answer> {
 
 /// Chinese from the app's name table, else the English name from the answer, else the id.
 pub fn ship_name(id: &str, ships: &HashMap<String, ShipInfo>, zh: bool) -> String {
-    let en = ships.get(id).map(|s| s.name.as_str()).filter(|n| !n.is_empty());
-    crate::battle::local_ship_name(id, zh).or(en).unwrap_or(id).to_string()
+    name_of(id, ships.get(id), zh)
+}
+
+/// A row's ship: one built from a battle's log carries its own (`Brief::own_ship`), as /recent has not got that battle.
+pub fn brief_ship_name(b: &Brief, ships: &HashMap<String, ShipInfo>, zh: bool) -> String {
+    name_of(&b.ship, b.own_ship.as_ref().or_else(|| ships.get(&b.ship)), zh)
+}
+
+fn name_of(id: &str, info: Option<&ShipInfo>, zh: bool) -> String {
+    let en = info.map(|s| s.name.as_str()).filter(|n| !n.is_empty());
+    crate::battle::local_ship_name_for(id, zh, info.is_some_and(|s| s.lesta)).or(en).unwrap_or(id).to_string()
 }
 
 const ROMAN: [&str; 12] = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "★"];

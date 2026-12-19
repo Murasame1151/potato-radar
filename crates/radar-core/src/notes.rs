@@ -50,6 +50,9 @@ pub struct Line {
     /// The ship he had: its id, for its name in the window's language, and its English name to fall back on.
     pub ship: String,
     pub ship_name: String,
+    /// A Lesta battle's ship: the same id can be another ship there, with Lesta's names.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lesta: bool,
 }
 
 /// Where a line is written: the battle on show.
@@ -58,6 +61,7 @@ pub struct Place {
     pub map: String,
     pub ship: String,
     pub ship_name: String,
+    pub lesta: bool,
 }
 
 impl Notes {
@@ -67,6 +71,19 @@ impl Notes {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Notes::default()),
             read => Ok(Notes::parse(&read?)?),
         }
+    }
+
+    /// Held across a read, change and write of `notes.json`: the window and an import (the server, another process)
+    /// take turns, so neither loses the other's change. Let go when the file it returns is dropped.
+    pub fn lock(dir: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("notes.lock");
+        if !crate::own::absent(&path) && !crate::own::file(&path) {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("{} 不是普通文件", path.display())));
+        }
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// A file's notes, the old one line of text made the first line.
@@ -147,7 +164,7 @@ impl Notes {
         if text.is_empty() {
             return;
         }
-        let line = Line { at: now, text, map: place.map.clone(), ship: place.ship.clone(), ship_name: place.ship_name.clone() };
+        let line = Line { at: now, text, map: place.map.clone(), ship: place.ship.clone(), ship_name: place.ship_name.clone(), lesta: place.lesta };
         self.change(account, name, now, |n| n.lines.insert(0, line));
     }
 
@@ -229,9 +246,11 @@ impl Notes {
         changed.len()
     }
 
-    /// gain the backup's, and its lines that are not here (by time and text) come in, in time order. Returns how many
-    /// people changed.
+    /// gain the backup's, his empty name takes the backup's, and its lines that are not here (by time and text) come in,
+    /// in time order. Returns how many people changed, at least 1 when only a tag of the user's own is new (so it is
+    /// written).
     pub fn merge(&mut self, theirs: Notes) -> usize {
+        let offered = self.custom.len();
         for tag in theirs.custom {
             self.offer(&tag);
         }
@@ -243,6 +262,9 @@ impl Notes {
                 continue;
             };
             let before = mine.clone();
+            if mine.name.is_empty() {
+                mine.name = their.name;
+            }
             for tag in their.tags {
                 if !mine.tags.contains(&tag) {
                     mine.tags.push(tag);
@@ -259,7 +281,7 @@ impl Notes {
                 changed += 1;
             }
         }
-        changed
+        changed.max(usize::from(self.custom.len() != offered))
     }
 }
 
@@ -281,7 +303,7 @@ mod tests {
     use super::*;
 
     fn at(map: &str) -> Place {
-        Place { map: map.into(), ship: "PASB018".into(), ship_name: "Iowa".into() }
+        Place { map: map.into(), ship: "PASB018".into(), ship_name: "Iowa".into(), lesta: false }
     }
 
     #[test]
@@ -304,6 +326,12 @@ mod tests {
         let lines = &n.get("2").unwrap().lines;
         assert_eq!(lines.iter().map(|l| (l.text.as_str(), l.at, l.map.as_str())).collect::<Vec<_>>(), [("第二局又遇到", 20, "17_NA_fault_line"), ("会报点 很稳", 13, "16_OC_bees_to_honey")]);
         assert_eq!(lines[0].ship_name, "Iowa");
+        // a Lesta battle's ship keeps its realm (its name from Lesta's tables), and WG's writes nothing more than before
+        let mut l = Notes::default();
+        l.add("4", "d", "x", &Place { lesta: true, ..at("") }, 1);
+        let back = Notes::parse(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert!(back.get("4").unwrap().lines[0].lesta);
+        assert!(!String::from_utf8(serde_json::to_vec(&n).unwrap()).unwrap().contains("lesta"));
         n.edit("2", "b", 1, "会报点", 30);
         assert_eq!((n.get("2").unwrap().lines[1].text.as_str(), n.get("2").unwrap().lines[1].at), ("会报点", 13));
         n.edit("2", "b", 9, "", 31); // past the end: nothing
@@ -429,5 +457,30 @@ mod tests {
         assert!(!n.custom.iter().any(|t| t == "黑名单"));
         assert!(n.custom.iter().any(|t| t == "自定义组"));
         assert_eq!(QUICK.len(), 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_refuses_junction_at_notes_lock() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-notes-lock-junc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (outside, data) = (dir.join("outside"), dir.join("data"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        crate::own::junction(&data.join("notes.lock"), &outside).unwrap();
+        assert_eq!(Notes::lock(&data).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        let (gone, data2) = (dir.join("gone"), dir.join("data2"));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::create_dir_all(&data2).unwrap();
+        crate::own::junction(&data2.join("notes.lock"), &gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert_eq!(Notes::lock(&data2).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(!gone.exists());
+
+        let ok_dir = dir.join("ok");
+        assert!(Notes::lock(&ok_dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

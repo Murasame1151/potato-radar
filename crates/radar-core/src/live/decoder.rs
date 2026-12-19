@@ -8,6 +8,8 @@ use super::value::{bits_required, decode, Bits, Cur, Value};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 
+mod observations;
+
 pub use radar_model_sys::{Record, RichShip, RosterRow, Snap, Zone};
 
 /// Avatar methods the reference subscribes to: only their arguments are decoded.
@@ -133,6 +135,7 @@ impl Entity {
 }
 
 pub struct Decoder {
+    research: Option<Box<observations::Trace>>,
     /// 主播模式: how the streamer mod in the user's game renames the players (`streamer`); its defaults until set.
     pub streamer_rule: crate::streamer::Rule,
     defs: Defs,
@@ -170,10 +173,23 @@ pub struct Decoder {
     away: std::collections::HashSet<i64>,
 }
 
+/// Vehicle -> team from the first matching roster entry (same tie-break as `Decoder::seat`).
+/// If a roster lists several players with the same vehicle, later entries do not overwrite the first.
+pub(super) fn vehicle_teams(players: &[Player]) -> HashMap<i64, Option<i64>> {
+    let mut teams = HashMap::new();
+    for p in players {
+        if let Some(v) = p.vehicle {
+            teams.entry(v).or_insert(p.team);
+        }
+    }
+    teams
+}
+
 impl Decoder {
     pub fn new(defs: Defs) -> Self {
         let burning = defs.entities.iter().enumerate().find(|(_, e)| e.name == "Vehicle").and_then(|(def, e)| Some((def, e.client.iter().position(|(n, _)| n == "burningFlags")?)));
         Self {
+            research: None,
             streamer_rule: Default::default(),
             defs,
             entities: HashMap::new(),
@@ -205,6 +221,14 @@ impl Decoder {
     fn second(&self) -> Option<i64> {
         let logic = self.entities.values().find(|e| self.defs.entities[e.def].name == "BattleLogic")?;
         Some(logic.get(&self.defs, "duration")?.int()? - logic.get(&self.defs, "timeLeft")?.int()?)
+    }
+
+    /// The running battle second (`duration - timeLeft`) while BattleLogic's `battleStage` is 0; None otherwise.
+    pub fn running_second(&self) -> Option<i64> {
+        let defs = &self.defs;
+        let logic = self.order.iter().filter_map(|id| self.entities.get(id)).find(|e| defs.entities[e.def].name == "BattleLogic")?;
+        let int = |name: &str| logic.get(defs, name).and_then(Value::int);
+        (int("battleStage") == Some(0)).then(|| int("duration")?.checked_sub(int("timeLeft")?)).flatten()
     }
 
     pub fn players(&self) -> &[Player] {
@@ -278,8 +302,32 @@ impl Decoder {
 
     /// `credit` as it stood when `credit` was copied (`RawSnap::credit`).
     fn credit_in(&self, credit: &Pairs, p: &Player) -> i64 {
-        let enemy = |v: &i64| self.players.iter().any(|q| q.vehicle == Some(*v) && q.team != p.team);
-        credit.iter().filter(|((victim, by), _)| Some(*by) == p.vehicle && enemy(victim)).map(|(_, h)| h).sum::<f64>().round() as i64
+        let (Some(pv), Some(pt)) = (p.vehicle, p.team) else { return 0 };
+        if credit.is_empty() {
+            return 0;
+        }
+        // If several roster entries share a vehicle, keep the first matching player's team.
+        let teams = vehicle_teams(&self.players);
+        let enemy = |v: &i64| teams.get(v).copied().flatten().is_some_and(|qt| qt != pt);
+        credit.iter().filter(|((victim, by), _)| *by == pv && enemy(victim)).map(|(_, h)| h).sum::<f64>().round() as i64
+    }
+
+    /// Per `(attacker vehicle, attacker team)`, total sinking credit dealt to ships on another known team.
+    /// If several roster entries share a vehicle, keep the first matching player's team.
+    pub(super) fn credit_sums(&self) -> HashMap<(i64, i64), i64> {
+        Self::credit_sums_in(&self.credit, &vehicle_teams(&self.players))
+    }
+
+    fn credit_sums_in(credit: &Pairs, teams: &HashMap<i64, Option<i64>>) -> HashMap<(i64, i64), i64> {
+        let mut sums: HashMap<(i64, i64), f64> = HashMap::new();
+        for (&(victim, by), &h) in credit {
+            if let (Some(vt), Some(bt)) = (teams.get(&victim).copied().flatten(), teams.get(&by).copied().flatten()) {
+                if vt != bt {
+                    *sums.entry((by, bt)).or_default() += h;
+                }
+            }
+        }
+        sums.into_iter().map(|(k, s)| (k, s.round() as i64)).collect()
     }
 
     /// Of the health the enemies of `team` are known to have lost, the share that has an attacker's name on it
@@ -344,6 +392,22 @@ impl Decoder {
 
     /// One packet of the stream (type ids of clients 12.6 and later).
     pub fn packet(&mut self, kind: u32, data: &[u8]) -> Result<()> {
+        if let Some(trace) = self.research.as_mut() {
+            trace.observe_clock(kind, self.clock);
+        }
+        let result = self.play(kind, data);
+        if let Some(mut trace) = self.research.take() {
+            if result.is_err() {
+                trace.packet_error(self, kind, data);
+            } else {
+                trace.packet(self, kind, data);
+            }
+            self.research = Some(trace);
+        }
+        result
+    }
+
+    fn play(&mut self, kind: u32, data: &[u8]) -> Result<()> {
         let mut c = Cur { b: data };
         let lax = |n: i32| usize::try_from(n).unwrap_or(usize::MAX);
         match kind {
@@ -477,7 +541,7 @@ impl Decoder {
                 let keys = &self.defs.players;
                 for (list, keys) in [&keys.player, &keys.bot, &keys.observer].into_iter().enumerate() {
                     let n = c.u32()? as usize;
-                    Self::read_roster(&mut self.players, c.take(n)?, keys, list)?;
+                    Self::read_roster(&mut self.players, c.take(n)?, keys, list, self.research.as_deref_mut(), self.clock)?;
                 }
                 Ok(())
             }
@@ -536,6 +600,27 @@ impl Decoder {
         };
         let mut c = Cur { b: data };
         if !subscribed {
+            if let Some(trace) = self.research.as_mut() {
+                let method = m.name.as_str();
+                let extra = match (def.name.as_str(), method) {
+                    ("Avatar", "receivePlaneRocketPacks" | "receivePlaneSkipBombPacks" | "receivePlaneProjectilePack") => Some("aircraft"),
+                    ("Avatar", "receiveDepthChargesPacks") => Some("depth"),
+                    ("Avatar", "ownSmokeCreated" | "clientInsideSmoke" | "vehicleLeaveSmoke") => Some("smoke"),
+                    ("Vehicle", "onConsumableUsed" | "consumableUsed") => Some("consumables"),
+                    ("Vehicle", "onConsumableInterrupted" | "onConsumablePaused") => Some("consumable_status"),
+                    _ => None,
+                };
+                if let Some(channel) = extra {
+                    let limit = if def.name == "Vehicle" { 4096 } else { 16 << 10 };
+                    let read = || m.args.iter().map(|(_, ty)| decode(&self.defs.types, *ty, &mut c, m.header)).collect::<Result<Vec<_>>>();
+                    match (data.len() <= limit).then(read).and_then(Result::ok).filter(|_| c.b.is_empty()) {
+                        Some(args) if def.name == "Avatar" => trace.air_or_smoke(self.clock, method, &args, &self.defs.types, &self.players),
+                        Some(args) if args.len() == 1 + usize::from(channel == "consumables") => trace.consumable(self.clock, id, &args, method),
+                        _ => trace.channel_error(channel),
+                    }
+                    return Ok(());
+                }
+            }
             let wanted = match def.name.as_str() {
                 "Avatar" => SHOT_HOOKS.contains(&m.name.as_str()),
                 "Vehicle" => GUN_HOOKS.contains(&m.name.as_str()),
@@ -543,6 +628,8 @@ impl Decoder {
             };
             if let Some(args) = wanted.then(|| m.args.iter().map(|(_, ty)| decode(&self.defs.types, *ty, &mut c, m.header)).collect::<Result<Vec<_>>>().ok()).flatten() {
                 self.deed(id, index, &args);
+            } else if let Some(trace) = self.research.as_mut().filter(|_| wanted) {
+                trace.channel_error(if def.name == "Vehicle" { "guns" } else { "shots" });
             }
             return Ok(());
         }
@@ -562,6 +649,10 @@ impl Decoder {
                 if let (Some(by), Some(damage)) = (hit.field(types, "vehicleID").and_then(Value::int), damage(hit)) {
                     *self.dealt.entry((id, by)).or_default() += damage;
                     self.deeds.damage.push((self.clock, id, by, damage));
+                    if let Some(trace) = self.research.as_deref_mut() {
+                        let part = |key| hit.field(types, key).and_then(Value::float);
+                        trace.damage(self.clock, by, id, damage, part("instantDamage").zip(part("periodicDamage")));
+                    }
                     if let (Some(sec), Some((team, health)), Some(attacker)) = (sec, victim, seat(by)) {
                         if attacker.team != team {
                             self.fires.damage(sec, id, by, damage, health);
@@ -583,20 +674,31 @@ impl Decoder {
                     Obj::Int(v) => *v as f64,
                     _ => continue,
                 };
-                self.own_dealt.insert((*weapon, *kind), damage);
+                let previous = self.own_dealt.insert((*weapon, *kind), damage);
+                if let Some(trace) = self.research.as_deref_mut().filter(|_| previous != Some(damage)) {
+                    trace.own(self.clock, *weapon, *kind, damage);
+                }
+            }
+            if let Some(trace) = self.research.as_mut() {
+                trace.own_targets(self.clock, args.get(1));
             }
             return Ok(());
         }
         let Some(at) = self.defs.hooks.get(&m.name) else { return Ok(()) };
         if m.name == "receiveVehicleDeath" {
             let (killed, by) = (args[at[0]].int(), at.get(1).and_then(|i| args[*i].int()));
+            let mut credit = None;
             if let Some((k, left)) = killed.and_then(|k| Some((k, self.health(k)?))) {
                 if left > 0.0 && !self.deaths.iter().any(|d| d.0 == killed) {
                     *self.lost.entry(k).or_default() += left;
                     if let Some(by) = by {
                         *self.credit.entry((k, by)).or_default() += left;
+                        credit = Some(left);
                     }
                 }
+            }
+            if let Some(trace) = self.research.as_deref_mut() {
+                trace.death(self.clock, killed, by, args.get(2).and_then(Value::int), credit);
             }
             self.deaths.push((killed, self.second()));
             self.killers.push(by);
@@ -613,7 +715,7 @@ impl Decoder {
                 Value::Str(b) if std::str::from_utf8(b).is_err() => b,
                 _ => bail!("名单参数不是字节串"),
             };
-            Self::read_roster(&mut self.players, blob, keys, list)?;
+            Self::read_roster(&mut self.players, blob, keys, list, self.research.as_deref_mut(), self.clock)?;
         }
         Ok(())
     }
@@ -624,7 +726,11 @@ impl Decoder {
         let int = |v: &Value, name: &str| v.field(types, name).and_then(Value::int);
         let list = |v: &'_ Value, name: &str| v.field(types, name).and_then(Value::list).map(<[Value]>::to_vec);
         let packs = || args.first().and_then(Value::list).unwrap_or_default();
-        match self.defs.entities[self.entities[&id].def].methods[method].name.as_str() {
+        let name = self.defs.entities[self.entities[&id].def].methods[method].name.as_str();
+        if let Some(trace) = self.research.as_mut().filter(|_| GUN_HOOKS.contains(&name)) {
+            trace.gun(t, id, name, args.first().and_then(Value::int));
+        }
+        match name {
             // its first argument tells the weapon: 0 = the main guns
             "shootOnClient" if args.first().is_none_or(|a| a.int() == Some(0)) => self.deeds.main.entry(id).or_default().push(t),
             "shootATBAGuns" => self.deeds.secondary.entry(id).or_default().push(t),
@@ -632,6 +738,9 @@ impl Decoder {
                 for k in packs() {
                     let (Some(owner), Some(ammo), Some(shots)) = (int(k, "ownerID"), int(k, "paramsID"), list(k, "shots")) else { continue };
                     self.deeds.salvos.push((t, owner, ammo, shots.len()));
+                    if let Some(trace) = self.research.as_deref_mut() {
+                        trace.shots(t, owner, Some(ammo), shots.len(), 0);
+                    }
                     self.deeds.shots.extend(shots.iter().filter_map(|x| Some(((owner, int(x, "shotID")?), Some(ammo)))));
                 }
             }
@@ -639,6 +748,9 @@ impl Decoder {
                 for k in packs() {
                     let (Some(owner), Some(shots)) = (int(k, "ownerID"), list(k, "torpedoes")) else { continue };
                     self.deeds.torpedoes.push((t, owner, shots.len()));
+                    if let Some(trace) = self.research.as_deref_mut() {
+                        trace.shots(t, owner, int(k, "paramsID"), shots.len(), 1);
+                    }
                     self.deeds.shots.extend(shots.iter().filter_map(|x| Some(((owner, int(x, "shotID")?), None))));
                 }
             }
@@ -693,8 +805,8 @@ impl Decoder {
         Some(Sight { clock: self.clock, snap, ships, zones })
     }
 
-    fn read_roster(players: &mut Vec<Player>, blob: &[u8], keys: &HashMap<String, String>, from: usize) -> Result<()> {
-        let Obj::Seq(list) = pickle::blob(blob)? else { bail!("名单不是列表") };
+    fn read_roster(players: &mut Vec<Player>, blob: &[u8], keys: &HashMap<String, String>, from: usize, mut trace: Option<&mut observations::Trace>, clock: f64) -> Result<()> {
+        let Obj::Seq(list) = pickle::roster(blob, trace.is_some())? else { bail!("名单不是列表") };
         for info in list {
             let Obj::Seq(pairs) = info else { bail!("名单条目不是列表") };
             let mut fields = Vec::with_capacity(pairs.len());
@@ -711,7 +823,7 @@ impl Decoder {
             });
             let p = &mut players[at];
             let int = |v: &Obj| if let Obj::Int(v) = v { Some(*v) } else { None };
-            for (name, v) in fields {
+            for &(name, v) in &fields {
                 match name {
                     "accountDBID" => p.account = int(v),
                     "teamId" => p.team = int(v),
@@ -724,6 +836,9 @@ impl Decoder {
                     "name" => p.name = if let Obj::Bytes(b) = v { Some(String::from_utf8_lossy(b).into_owned()) } else { None },
                     _ => {}
                 }
+            }
+            if let Some(t) = trace.as_deref_mut() {
+                t.roster(clock, p, &fields);
             }
         }
         Ok(())
@@ -780,6 +895,16 @@ impl Decoder {
             _ => bail!("嵌套属性的目标不是容器"),
         }
         Ok(())
+    }
+
+    /// How the game says the battle ended: (BattleLogic's `battleResult.winnerTeamId`, seconds played by its `duration`
+    /// less `timeLeft`). The winner is -2 while the battle is on. None without a BattleLogic that has them.
+    pub fn ended(&self) -> Option<(i64, Option<i64>)> {
+        let defs = &self.defs;
+        let logic = self.order.iter().map(|id| &self.entities[id]).find(|e| defs.entities[e.def].name == "BattleLogic")?;
+        let winner = logic.get(defs, "battleResult")?.field(&defs.types, "winnerTeamId")?.int()?;
+        let int = |name| logic.get(defs, name).and_then(Value::int);
+        Some((winner, int("duration").zip(int("timeLeft")).and_then(|(d, left)| d.checked_sub(left))))
     }
 
     pub fn snapshot(&self) -> Option<RawSnap> {
@@ -867,6 +992,7 @@ impl Decoder {
     }
 
     pub fn samples(&self, snaps: &[RawSnap]) -> Result<Vec<Sample>> {
+        let teams = vehicle_teams(&self.players);
         let team = |vehicle: Option<i64>| vehicle.and_then(|v| self.seat(v)).map(|p| p.team);
         let running = snaps.iter().filter(|s| s.stage == Some(0) && s.left.is_some());
         let per_player = |f: &dyn Fn(&Player) -> i64| self.players.iter().map(f).collect::<Vec<_>>();
@@ -874,7 +1000,8 @@ impl Decoder {
             let sunk_by = |p: &Player| self.deaths[..s.dead].iter().zip(&self.killers).filter(|(d, k)| k.is_some() && **k == p.vehicle && team(d.0).is_some_and(|t| t != p.team)).count() as i64;
             let fires = per_player(&|p| p.vehicle.and_then(|v| s.fires.get(&v)).copied().unwrap_or(0));
             let named = [0, 1].map(|team| self.named_in(&s.dealt, &s.credit, &s.lost, team));
-            Sample(sec, dealt, self.across(&s.dealt, true), hp, fires, per_player(&sunk_by), per_player(&|p| self.credit_in(&s.credit, p)), named)
+            let credits = Self::credit_sums_in(&s.credit, &teams);
+            Sample(sec, dealt, self.across(&s.dealt, true), hp, fires, per_player(&sunk_by), per_player(&|p| p.vehicle.zip(p.team).and_then(|k| credits.get(&k).copied()).unwrap_or(0)), named)
         };
         Ok(self.record("", snaps)?.snaps.into_iter().zip(running).map(sample).collect())
     }
@@ -902,5 +1029,685 @@ impl Decoder {
             n_deaths: self.deaths.len(),
             snaps: out,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::defs::{EntityDef, RosterKeys};
+
+    fn empty_defs(entities: Vec<EntityDef>) -> Defs {
+        Defs {
+            version: "test".into(),
+            types: Vec::new(),
+            entities,
+            hooks: HashMap::new(),
+            players: RosterKeys {
+                player: HashMap::new(),
+                bot: HashMap::new(),
+                observer: HashMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn credit_in_requires_both_teams_to_be_known_and_different() {
+        let mut d = Decoder::new(empty_defs(Vec::new()));
+        let player = |id, vehicle, team| Player { id, vehicle: Some(vehicle), team, ..Default::default() };
+        let attacker = player(1, 100, Some(0));
+        let no_team_attacker = player(2, 200, None);
+        d.players = vec![
+            attacker.clone(),
+            no_team_attacker.clone(),
+            player(3, 300, Some(1)),
+            player(4, 400, Some(0)),
+            player(5, 500, None),
+        ];
+        let credit = HashMap::from([
+            ((300, 100), 1000.0),
+            ((400, 100), 2000.0),
+            ((500, 100), 3000.0),
+            ((999, 100), 4000.0),
+            ((300, 200), 5000.0),
+            ((500, 200), 6000.0),
+        ]);
+        assert_eq!(d.credit_in(&credit, &attacker), 1000);
+        assert_eq!(d.credit_in(&credit, &no_team_attacker), 0);
+
+        d.credit = credit.clone();
+        let sums = d.credit_sums();
+        assert_eq!(sums.get(&(100, 0)).copied().unwrap_or(0), 1000);
+        assert_eq!(sums.get(&(200, 0)).copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn credit_in_keeps_first_players_team_when_vehicle_is_shared() {
+        let mut d = Decoder::new(empty_defs(Vec::new()));
+        let player = |id, vehicle, team| Player { id, vehicle: Some(vehicle), team, ..Default::default() };
+        let attacker = player(1, 100, Some(0));
+        d.players = vec![
+            attacker.clone(),
+            // First entry for vehicle 300 has team None; a later entry with team Some(1) must not override it.
+            player(2, 300, None),
+            player(3, 300, Some(1)),
+            // First entry for vehicle 400 has team Some(1); a later entry with team Some(0) must not override it.
+            player(4, 400, Some(1)),
+            player(5, 400, Some(0)),
+            // First entry for vehicle 500 has team Some(0); a later entry with team Some(1) must not override it.
+            player(6, 500, Some(0)),
+            player(7, 500, Some(1)),
+        ];
+        d.credit = HashMap::from([
+            ((300, 100), 1000.0),
+            ((400, 100), 2000.0),
+            ((500, 100), 4000.0),
+        ]);
+        assert_eq!(d.credit_in(&d.credit, &attacker), 2000);
+        assert_eq!(d.credit_sums().get(&(100, 0)).copied().unwrap_or(0), 2000);
+    }
+
+    #[test]
+    fn research_visibility_is_separate_from_model_places_and_missing_hp() {
+        let mut defs =
+            empty_defs(vec![EntityDef { name: "Vehicle".into(), client: vec![("health".into(), 0)], internal: vec![], base: vec![], methods: vec![] }]);
+        defs.types.push(Type::Float32);
+        let mut d = Decoder::new(defs);
+        assert_eq!(d.take_research(), None);
+        d.enable_research();
+        d.players.push(Player { id: 1, vehicle: Some(9), team: Some(0), ..Default::default() });
+        let create = [9i32.to_le_bytes().as_slice(), &[1, 0], &[0; 32], &[1, 0, 0, 0, 0]].concat();
+        d.packet(5, &create).unwrap();
+        d.clock = 1.0;
+        d.packet(7, &[9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut pos = [0; 45];
+        pos[0] = 9;
+        for (t, x) in [(1.0, 30f32), (2.0, 40.), (2.5, 50.)] {
+            d.clock = t;
+            pos[8..12].copy_from_slice(&x.to_le_bytes());
+            d.packet(10, &pos).unwrap();
+        }
+        d.clock = 3.0;
+        d.packet(4, &9i32.to_le_bytes()).unwrap();
+        assert!(d.packet(4, &[]).is_err());
+        assert!(!d.places()[0].seen);
+        let mut enter = [0; 12];
+        enter[0] = 9;
+        d.packet(3, &enter).unwrap();
+        let capture = d.take_research().unwrap();
+        assert_eq!(capture["quality"]["decode_errors"], 1);
+        let state = &capture["ship_state"];
+        assert_eq!(state["visibility"][0][4], 1);
+        assert_eq!(state["visibility"][1][4], 0);
+        assert_eq!(state["visibility"][2][4], 1);
+        assert_eq!(state["positions"].as_array().unwrap().len(), 3);
+        assert_eq!(state["positions"][1][1], 2000);
+        assert_eq!(state["positions"][1][4], 400);
+        assert_eq!(state["positions"][2][1], 2500);
+        assert_eq!(state["positions"][2][4], 500);
+        assert_eq!(capture["quality"]["position_flush"][0], serde_json::json!([state["positions"][2][2], 3000, null]));
+        assert_eq!(capture["quality"]["channels"]["visibility"]["errors"], 1);
+        assert_eq!(capture["quality"]["channels"]["damage"]["supported"], false);
+        assert!(state["health"][0][4].is_null());
+        assert_eq!(state["health"][1][4], 0.0);
+        assert!(d.take_research().is_none());
+    }
+
+    #[test]
+    fn research_attitude_reads_the_packet_not_the_direction_of_motion() {
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "Vehicle".into(),
+            client: vec![("speedSignDir".into(), 0), ("ruddersAngle".into(), 1)],
+            internal: vec![],
+            base: vec![],
+            methods: vec![],
+        }]);
+        defs.types = vec![Type::Int8, Type::Float32];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        let mut entity = Entity::new(&d.defs, 0);
+        entity.client[0] = Some(Value::Int(-1));
+        entity.client[1] = Some(Value::Float(0.25));
+        d.insert(9, entity);
+        let mut data = [0; 45];
+        data[0] = 9;
+        data[32..36].copy_from_slice(&1.25f32.to_le_bytes());
+        d.packet(10, &data).unwrap();
+        d.clock = 2.;
+        data[8..12].copy_from_slice(&(-10f32).to_le_bytes());
+        data[20..24].copy_from_slice(&(-0.75f32).to_le_bytes());
+        d.packet(44, &data[..32]).unwrap();
+        d.clock = 4.;
+        data[32..36].copy_from_slice(&f32::NAN.to_le_bytes());
+        d.packet(10, &data).unwrap();
+        let trace = d.take_research().unwrap();
+        let a = trace["ship_state"]["attitude"].as_array().unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0][4], 1.25f32.to_bits());
+        assert_eq!(a[0][7], -1);
+        assert_eq!(a[0][8], 0.25f32.to_bits());
+        assert_eq!(a[1][4], (-0.75f32).to_bits());
+        assert_eq!(trace["quality"]["channels"]["attitude"]["errors"], 1);
+        assert_eq!(d.place[&9].0, -10.);
+    }
+
+    #[test]
+    fn research_tracks_dynamic_max_health_and_observed_dot_only() {
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "Vehicle".into(),
+            client: vec![
+                ("maxHealth".into(), 0),
+                ("dotDamage".into(), 1),
+                ("visibilityFlags".into(), 2),
+                ("isOnForsage".into(), 2),
+            ],
+            internal: vec![],
+            base: vec![],
+            methods: vec![],
+        }]);
+        defs.types = vec![
+            Type::Float32,
+            Type::Dict {
+                allow_none: false,
+                fields: vec![("burnDamage".into(), 0), ("floodDamage".into(), 0)],
+            },
+            Type::UInt8,
+        ];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(11, Entity::new(&d.defs, 0));
+        for (clock, key, value) in [
+            (3., 0, 10_000f32.to_le_bytes().to_vec()),
+            (4., 1, [0f32.to_le_bytes(), 200f32.to_le_bytes()].concat()),
+            (5., 2, vec![3]),
+            (6., 3, vec![1]),
+            (7., 0, 10_500f32.to_le_bytes().to_vec()),
+            (8., 0, 10_500f32.to_le_bytes().to_vec()),
+        ] {
+            d.clock = clock;
+            let packet = [vec![11, 0, 0, 0, key, 0, 0, 0, value.len() as u8, 0, 0, 0], value].concat();
+            d.packet(7, &packet).unwrap();
+        }
+        let t = d.take_research().unwrap();
+        let s = &t["ship_state"];
+        assert_eq!(s["max_health"].as_array().unwrap().len(), 2);
+        assert_eq!(s["max_health"][1][1], 7000);
+        assert_eq!(s["max_health"][1][4], 10500.);
+        assert_eq!(s["dot"][0][4], 0.);
+        assert_eq!(s["dot"][0][5], 200.);
+        assert_eq!(s["visibility_raw"][0][4], 3);
+        assert_eq!(s["conditions"][0][4], 1);
+    }
+
+    #[test]
+    fn research_vision_begins_with_the_cell_avatar() {
+        let fields=vec![("visibilityDistances".into(),0),("weatherParams".into(),1)];
+        let mut defs=empty_defs(vec![EntityDef{name:"Avatar".into(),client:fields.clone(),internal:fields,base:vec![],methods:vec![]}]);
+        defs.types=vec![
+            Type::Dict{allow_none:false,fields:vec![("byShip".into(),2)]},
+            Type::Dict{allow_none:false,fields:vec![("maxVisibilityDistance".into(),2)]},
+            Type::Float32,
+        ];
+        let mut d=Decoder::new(defs);
+        d.enable_research();
+        d.packet(0,&[1,0,0,0,0,0,0,0,0,0]).unwrap();
+        let mut packet=vec![0;36];
+        packet[0]=1;
+        packet.extend(8u32.to_le_bytes());
+        packet.extend(20f32.to_le_bytes());
+        packet.extend(45f32.to_le_bytes());
+        d.clock=2.25;
+        d.packet(1,&packet).unwrap();
+        let t=d.take_research().unwrap();
+        assert_eq!(t["ship_state"]["vision"][0][1],2250);
+        assert_eq!(t["ship_state"]["vision"][0][3],20.0);
+        assert_eq!(t["ship_state"]["weather_limits"][0][3],45.0);
+        assert_eq!(t["ship_state"]["visibility"],serde_json::json!([]));
+    }
+
+    fn research_picks(count: usize, players: Vec<Player>) -> serde_json::Value {
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "BattleLogic".into(), client: vec![("state".into(), 0)], internal: vec![], base: vec![], methods: vec![],
+        }]);
+        let dict = |names: &[&str]| Type::Dict {
+            allow_none: false,
+            fields: names.iter().map(|n| (n.to_string(), 0)).collect(),
+        };
+        defs.types = vec![
+            dict(&["drop", "missions"]), dict(&["picked"]), dict(&["paramsId", "owners"]),
+            dict(&["teamsScore", "teamWinScore"]), dict(&["teamId", "score"]),
+        ];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.players = players;
+        let mut logic = Entity::new(&d.defs, 0);
+        let pick = Value::Dict(2, vec![Value::Int(4251862960), Value::List(0, vec![Value::Int(9)])]);
+        let score = Value::Dict(4, vec![Value::Int(0), Value::Int(300)]);
+        logic.client[0] = Some(Value::Dict(0, vec![
+            Value::Dict(1, vec![Value::List(2, vec![pick; count])]),
+            Value::Dict(3, vec![Value::List(4, vec![score]), Value::Int(1000)]),
+        ]));
+        d.insert(1, logic);
+        let mut trace = d.research.take().unwrap();
+        for p in &d.players {
+            trace.roster(1., p, &[]);
+        }
+        d.clock = 2.;
+        trace.packet(&d, 0x23, &1i32.to_le_bytes());
+        d.research = Some(trace);
+        d.take_research().unwrap()
+    }
+
+    #[test]
+    fn audit_x19_cb1_pick_limit_keeps_mission_scores() {
+        let t = research_picks(257, vec![]);
+        assert_eq!(t["quality"]["channels"]["picks"]["truncated"], true);
+        assert_eq!(t["quality"]["channels"]["pick_details"]["truncated"], true);
+        assert_eq!(t["ship_state"]["score"][0][4], 300);
+        assert_eq!(t["rules"]["initial_score"]["0"], 300);
+        assert_eq!(t["rules"]["win_score"], 1000);
+    }
+
+    #[test]
+    fn audit_x19_cb5_conflicting_vehicle_has_no_pick_team() {
+        let player = |id, team| Player { id, team: Some(team), vehicle: Some(9), ..Default::default() };
+        let valid = research_picks(1, vec![player(1, 0)]);
+        assert_eq!(valid["ship_state"]["picks"][0][3], 1);
+        let t = research_picks(1, vec![player(1, 0), player(2, 1)]);
+        assert_eq!(t["roster"], serde_json::json!([]));
+        assert_eq!(t["ship_state"]["picks"][0][3], 0);
+        assert_eq!(t["ship_state"]["picks"][0][4], 0);
+    }
+
+    #[test]
+    fn audit_x19_cb4_clock_rewind_resumes_regeneration() {
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "Vehicle".into(), client: vec![("regenerationHealth".into(), 0)], internal: vec![], base: vec![], methods: vec![],
+        }]);
+        defs.types = vec![Type::UInt8];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(11, Entity::new(&d.defs, 0));
+        for (clock, hp) in [(100., 10), (5., 20), (6., 30), (7., 40)] {
+            d.clock = clock;
+            d.packet(7, &[11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, hp]).unwrap();
+        }
+        let t = d.take_research().unwrap();
+        let rows = t["ship_state"]["conditions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][5], 20.);
+        assert_eq!(rows[2][5], 40.);
+    }
+
+    #[test]
+    fn research_arms_race_keeps_pick_and_buff_times_apart() {
+        let class = |name: &str| EntityDef {
+            name: name.into(),
+            client: vec![("state".into(), 0)],
+            internal: vec![],
+            base: vec![],
+            methods: vec![],
+        };
+        let mut defs = empty_defs(vec![class("BattleLogic"), class("Vehicle")]);
+        let dict = |names: &[&str]| Type::Dict {
+            allow_none: false,
+            fields: names.iter().map(|n| (n.to_string(), 0)).collect(),
+        };
+        defs.types = vec![
+            dict(&["drop"]),
+            dict(&["picked"]),
+            dict(&["paramsId", "owners"]),
+            dict(&["buffs"]),
+            dict(&["buffItems"]),
+            dict(&["paramsId", "level", "duration"]),
+        ];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        let mut logic = Entity::new(&d.defs, 0);
+        let pick = Value::Dict(2, vec![Value::Int(4251862960), Value::List(0, vec![Value::Int(27)])]);
+        let absent=Value::Dict(2,vec![Value::Int(9),Value::Other]);
+        let repeated=Value::Dict(2,vec![Value::Int(10),Value::List(0,vec![Value::Int(27),Value::Int(27)])]);
+        let empty=Value::Dict(2,vec![Value::Int(11),Value::List(0,vec![])]);
+        logic.client[0] = Some(Value::Dict(0, vec![Value::Dict(1, vec![Value::List(0, vec![pick,absent,repeated,empty])])]));
+        let mut ship = Entity::new(&d.defs, 1);
+        let buff = Value::Dict(5, vec![Value::Int(4243179440), Value::Int(1), Value::Float(15.)]);
+        ship.client[0] = Some(Value::Dict(3, vec![Value::Dict(4, vec![Value::List(0, vec![buff])])]));
+        d.insert(1, logic);
+        d.insert(27, ship);
+        let mut trace = d.research.take().unwrap();
+        for (clock, id) in [(22., 1i32), (23., 27), (24., 27)] {
+            d.clock = clock;
+            trace.packet(&d, 0x23, &id.to_le_bytes());
+        }
+        d.research = Some(trace);
+        let t = d.take_research().unwrap();
+        let s = &t["ship_state"];
+        assert_eq!(s["pick_details"][0][1], 22000);
+        assert_eq!(s["pick_details"][0][4], 4251862960u32);
+        assert_eq!(s["pick_details"][0][5], serde_json::json!([27]));
+        assert_eq!(s["pick_details"].as_array().unwrap().len(),2);
+        assert_eq!(s["pick_details"][1][5],serde_json::json!([]));
+        assert_eq!(t["quality"]["channels"]["pick_details"]["errors"],2);
+        assert_eq!(t["quality"]["channels"]["picks"]["errors"],2);
+        assert_eq!(s["buffs"][0][1], 23000);
+        assert_eq!(s["buffs"][0][4][0][0], 4243179440u32);
+        assert_eq!(s["buffs"][0][4][0][4], 15.);
+        assert_eq!(s["buffs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn research_marks_stream_gaps_but_not_the_closing_clock() {
+        let mut d = Decoder::new(empty_defs(vec![]));
+        d.enable_research();
+        for (kind, time) in [(9, 1.), (9, 9.), (9, 2.), (u32::MAX, 0.)] {
+            d.clock = time;
+            d.packet(kind, &[]).unwrap();
+        }
+        let t = d.take_research().unwrap();
+        assert_eq!(t["quality"]["segment_count"], 3);
+        assert_eq!(t["ship_state"]["boundaries"][0], serde_json::json!([null, 9000, 1, 1, 1000, null]));
+        assert_eq!(t["ship_state"]["boundaries"][1], serde_json::json!([null, 2000, 2, 2, 9000, null]));
+        assert!(t["quality"]["reconnect_count"].is_null());
+    }
+
+    #[test]
+    fn research_roster_omits_configs_and_preserves_solo_and_loaded() {
+        let mut defs = empty_defs(vec![]);
+        for (k, name) in ["id", "shipId", "preBattleIdOnStart", "shipComponents", "shipConfigDump", "isClientLoaded", "maxHealth"].iter().enumerate() {
+            defs.players.player.insert(k.to_string(), name.to_string());
+        }
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        let data = b"\x80\x02]](K\0K\x05\x86K\x01K\x08\x86K\x02K\0\x86K\x03}U\x04hullU\x06B_Hulls\x86K\x04U\x06secret\x86K\x05\x89\x86K\x06K\x64\x86ea.";
+        let empty = b"\x80\x02].";
+        let mut packet = vec![0; 13];
+        for b in [data.as_slice(), empty, empty] {
+            packet.extend((b.len() as u32).to_le_bytes());
+            packet.extend(b);
+        }
+        d.packet(crate::live::lesta::ROSTER, &packet).unwrap();
+        let capture = d.take_research().unwrap();
+        let seat = &capture["roster"][0];
+        assert_eq!(seat["seat_id"], 8);
+        assert_eq!(seat["prebattle_id_start"], 0);
+        assert_eq!(seat["max_hp"], 100);
+        assert_eq!(seat["ship_components"]["hull"], "B_Hull");
+        assert_eq!(capture["ship_state"]["loading"][0][5], 0);
+        assert!(!capture.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn research_excludes_duplicate_entities_and_keeps_legacy_roster_unchanged() {
+        let mut defs = empty_defs(vec![]);
+        defs.players.player = [("0".into(), "id".into()), ("1".into(), "shipId".into()), ("2".into(), "accountDBID".into())].into();
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        let mut packet = vec![0; 13];
+        let mut data = b"\x80\x02]".to_vec();
+        for (id, vehicle, account) in [(1, 9, 5), (2, 9, 6), (3, 0, 7), (4, 12, 8), (5, 13, 8)] {
+            data.extend([b']', b'(', b'K', 0, b'K', id, 0x86, b'K', 1, b'K', vehicle, 0x86, b'K', 2, b'K', account, 0x86, b'e', b'a']);
+        }
+        data.push(b'.');
+        for b in [data.as_slice(), b"\x80\x02].", b"\x80\x02]."] {
+            packet.extend((b.len() as u32).to_le_bytes());
+            packet.extend(b);
+        }
+        d.packet(crate::live::lesta::ROSTER, &packet).unwrap();
+        let capture = d.take_research().unwrap();
+        let seats = capture["roster"].as_array().unwrap();
+        assert_eq!(seats.len(), 2);
+        assert_eq!(seats[0]["seat_id"], 12);
+        assert!(seats.iter().all(|s| s["account_id"].is_null()));
+        assert_eq!(d.players().len(), 5);
+        d.enable_research();
+        d.packet(crate::live::lesta::ROSTER, &packet).unwrap();
+        d.players[3].account=Some(99);
+        d.players.resize(64,Player::default());
+        d.players.push(Player{account:Some(99),..Default::default()});
+        let over=d.take_research().unwrap();
+        assert_eq!(over["quality"]["truncated"],true);
+        assert!(over["roster"][0]["account_id"].is_null());
+    }
+
+    #[test]
+    fn research_lesta_components_damage_and_consumable_have_their_own_layout() {
+        use super::super::defs::Method;
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "Vehicle".into(),
+            client: vec![],
+            internal: vec![],
+            base: vec![],
+            methods: vec![
+                Method {
+                    name: "consumableUsed".into(),
+                    header: 1,
+                    args: vec![(None, 4), (None, 0)],
+                },
+                Method {
+                    name: "receiveDamagesOnShip".into(),
+                    header: 1,
+                    args: vec![(None, 3)],
+                },
+                Method {
+                    name: "onConsumableUsed".into(),
+                    header: 1,
+                    args: vec![(None, 5), (None, 0)],
+                },
+                Method {
+                    name: "onConsumableInterrupted".into(),
+                    header: 1,
+                    args: vec![(None, 4)],
+                },
+            ],
+        }]);
+        defs.version = "26_12_0".into();
+        defs.types = vec![
+            Type::Float32,
+            Type::Int32,
+            Type::Dict {
+                allow_none: false,
+                fields: vec![("vehicleID".into(), 1), ("instantDamage".into(), 0), ("periodicDamage".into(), 0)],
+            },
+            Type::Array { of: 2, size: None },
+            Type::Int8,
+            Type::Blob,
+        ];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(1, Entity::new(&d.defs, 0));
+        d.players.push(Player {
+            id: 9,
+            vehicle: Some(1),
+            ..Default::default()
+        });
+        let ship = Obj::Dict(vec![
+            (Obj::Bytes(b"hull".to_vec()), Obj::Bytes(b"A_Hull".to_vec())),
+            (Obj::Bytes(b"unknown".to_vec()), Obj::Bytes(b"secret".to_vec())),
+        ]);
+        d.research.as_mut().unwrap().roster(1., &d.players[0], &[("k37", &ship)]);
+        d.method(1, 0, &[9, 0, 0, 224, 65]).unwrap();
+        d.method(1, 1, &[&[1][..], &2i32.to_le_bytes(), &3.5f32.to_le_bytes(), &2f32.to_le_bytes()].concat())
+            .unwrap();
+        d.method(1, 3, &[9]).unwrap();
+        let c = d.take_research().unwrap();
+        assert_eq!(c["roster"][0]["ship_components"]["hull"], "A_Hull");
+        assert!(!c.to_string().contains("secret"));
+        assert_eq!(c["combat_events"]["consumables"][0][5], 9);
+        assert_eq!(c["combat_events"]["consumable_status"][0][4], 9);
+        assert_eq!(c["combat_events"]["damage"][0][5], 5.5);
+        assert_eq!(c["combat_events"]["damage_parts"][0], serde_json::json!([null, 0, 3, 2, 3.5, 2.0]));
+        d.defs.version = "15_11_0".into();
+        d.enable_research();
+        d.method(1, 2, &[2, 1, 8, 0, 0, 224, 65]).unwrap();
+        d.method(1, 2, &[2, 2, 9, 0, 0, 224, 65]).unwrap();
+        d.method(1, 2, &[2, 1, 8, 0]).unwrap();
+        let c = d.take_research().unwrap();
+        assert_eq!(c["combat_events"]["consumables"][0][5], 8);
+        assert!(c["combat_events"]["consumables"][1][5].is_null());
+        assert_eq!(c["quality"]["channels"]["consumables"]["errors"], 2);
+    }
+
+    #[test]
+    fn research_plane_events_link_only_to_a_known_ship() {
+        use super::super::defs::Method;
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "Avatar".into(),
+            client: vec![],
+            internal: vec![],
+            base: vec![],
+            methods: vec![Method {
+                name: "receivePlaneRocketPacks".into(),
+                header: 1,
+                args: vec![(None, 5)],
+            }],
+        }]);
+        defs.types = vec![
+            Type::UInt32,
+            Type::Int64,
+            Type::UInt8,
+            Type::Array { of: 2, size: None },
+            Type::Dict {
+                allow_none: false,
+                fields: vec![("bombParamsId".into(), 0), ("squadronId".into(), 1), ("projectiles".into(), 3)],
+            },
+            Type::Array { of: 4, size: None },
+        ];
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(1, Entity::new(&d.defs, 0));
+        d.players.push(Player {
+            id: 2,
+            vehicle: Some(9),
+            ..Default::default()
+        });
+        for id in [9, 10] {
+            let plane = 0x200000000i64 + id;
+            let data = [&[1][..], &50u32.to_le_bytes(), &plane.to_le_bytes(), &[3, 1, 2, 3]].concat();
+            d.method(1, 0, &data).unwrap();
+        }
+        let capture = d.take_research().unwrap();
+        assert_eq!(capture["combat_events"]["aircraft"][0], serde_json::json!([null, 0, 1, 0x200000009i64, 9, 50, 3, 2]));
+        assert!(capture["combat_events"]["aircraft"][1][4].is_null());
+        assert!(d.deeds.shots.is_empty());
+    }
+
+    #[test]
+    fn research_keeps_observed_damage_separate_from_raw_death_and_credit() {
+        use super::super::defs::Method;
+        let mut defs = empty_defs(vec![
+            EntityDef {
+                name: "Vehicle".into(),
+                client: vec![("health".into(), 0)],
+                internal: vec![],
+                base: vec![],
+                methods: vec![Method { name: "receiveDamagesOnShip".into(), header: 1, args: vec![(None, 3)] }],
+            },
+            EntityDef {
+                name: "Avatar".into(),
+                client: vec![],
+                internal: vec![],
+                base: vec![],
+                methods: vec![Method { name: "receiveVehicleDeath".into(), header: 1, args: vec![(None, 1); 3] }],
+            },
+        ]);
+        defs.types = vec![
+            Type::Float32,
+            Type::Int32,
+            Type::Dict { allow_none: false, fields: vec![("damage".into(), 0), ("vehicleID".into(), 1)] },
+            Type::Array { of: 2, size: None },
+        ];
+        defs.hooks.insert("receiveVehicleDeath".into(), vec![0, 1]);
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(2, Entity::new(&d.defs, 1));
+        let mut vessel = Entity::new(&d.defs, 0);
+        vessel.client[0] = Some(Value::Float(108.0));
+        d.insert(3, vessel);
+        let damage = [&[1][..], &12.5f32.to_le_bytes(), &4i32.to_le_bytes()].concat();
+        d.method(3, 0, &damage).unwrap();
+        let death = [3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0];
+        d.method(2, 0, &death).unwrap();
+        d.method(2, 0, &death).unwrap();
+        let capture = d.take_research().unwrap();
+        assert_eq!(capture["combat_events"]["damage"][0], serde_json::json!([null, 0, 1, 4, 3, 12.5]));
+        assert_eq!(capture["combat_events"]["deaths"][0], serde_json::json!([null, 0, 2, 4, 3, 9, 108.0]));
+        assert!(capture["combat_events"]["deaths"][1][6].is_null());
+    }
+
+    #[test]
+    fn research_clock_uses_running_stage_and_does_not_extend_to_closing_packet() {
+        let mut defs = empty_defs(vec![EntityDef {
+            name: "BattleLogic".into(),
+            client: vec![("battleStage".into(), 0), ("duration".into(), 0), ("timeLeft".into(), 0)],
+            internal: vec![],
+            base: vec![],
+            methods: vec![],
+        }]);
+        defs.types.push(Type::Int32);
+        let mut d = Decoder::new(defs);
+        d.enable_research();
+        d.insert(1, Entity::new(&d.defs, 0));
+        d.clock = 12.5;
+        for (index, n) in [(1i32, 1200i32), (2, 1196), (0, 0), (2, 1195), (0, 2)] {
+            let data = [1i32.to_le_bytes(), index.to_le_bytes(), 4i32.to_le_bytes(), n.to_le_bytes()].concat();
+            d.packet(7, &data).unwrap();
+        }
+        d.clock = 0.0;
+        d.packet(0xff, &[]).unwrap();
+        let capture = d.take_research().unwrap();
+        assert_eq!(capture["rules"]["duration_limit"], 1200);
+        assert_eq!(capture["rules"]["clock_start_ms"], 12500);
+        assert_eq!(capture["quality"]["last_valid_sec"], 5);
+        assert!(capture["ship_state"]["clock"].as_array().unwrap().last().unwrap()[0].is_null());
+    }
+
+    #[test]
+    fn research_ended_rejects_an_overflowing_duration() {
+        let mut defs=empty_defs(vec![EntityDef {
+            name:"BattleLogic".into(),
+            client:vec![("duration".into(),0),("timeLeft".into(),0),("battleResult".into(),0)],
+            internal:Vec::new(),base:Vec::new(),methods:Vec::new(),
+        }]);
+        defs.types=vec![crate::live::defs::Type::Dict{allow_none:false,fields:vec![("winnerTeamId".into(),0)]}];
+        let mut d=Decoder::new(defs);
+        let mut e=Entity::new(&d.defs,0);
+        e.client[0]=Some(Value::Int(i64::MIN));
+        e.client[1]=Some(Value::Int(1));
+        e.client[2]=Some(Value::Dict(0,vec![Value::Int(0)]));
+        d.insert(1,e);
+        assert_eq!(d.ended(),Some((0,None)));
+    }
+
+    #[test]
+    fn running_second_reads_battle_logic_only_at_stage_zero() {
+        let defs = empty_defs(vec![EntityDef {
+            name: "BattleLogic".into(),
+            client: vec![("battleStage".into(), 0), ("duration".into(), 0), ("timeLeft".into(), 0)],
+            internal: Vec::new(),
+            base: Vec::new(),
+            methods: Vec::new(),
+        }]);
+        let mut d = Decoder::new(defs);
+        assert_eq!(d.running_second(), None);
+
+        let set_logic = |d: &mut Decoder, stage: Option<i64>, duration: Option<i64>, left: Option<i64>| {
+            let mut ent = Entity::new(&d.defs, 0);
+            ent.client[0] = stage.map(Value::Int);
+            ent.client[1] = duration.map(Value::Int);
+            ent.client[2] = left.map(Value::Int);
+            d.entities.clear();
+            d.order.clear();
+            d.insert(1, ent);
+        };
+
+        for stage in [1, 2, 3] {
+            set_logic(&mut d, Some(stage), Some(1200), Some(900));
+            assert_eq!(d.running_second(), None);
+        }
+        set_logic(&mut d, Some(0), Some(1200), Some(900));
+        assert_eq!(d.running_second(), Some(300));
+
+        set_logic(&mut d, Some(0), Some(i64::MIN), Some(1));
+        assert_eq!(d.running_second(), None);
     }
 }

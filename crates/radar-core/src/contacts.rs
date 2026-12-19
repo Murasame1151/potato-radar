@@ -96,7 +96,7 @@ pub(crate) fn mod_dirs(game: &Path) -> (Vec<(u64, PathBuf)>, Option<u64>, io::Re
     for (n, build) in builds {
         match mod_dir(&build) {
             Err(e) => first = first.and(Err(e)),
-            Ok(Some(dir)) if dir.is_dir() => found.push((n, dir)),
+            Ok(Some(dir)) if crate::own::dir(&dir) => found.push((n, dir)),
             Ok(_) => {}
         }
     }
@@ -111,15 +111,27 @@ pub fn installed(game: &Path) -> bool {
 /// Left in the mod's folder by 小本本, so 主播模式 unticked does not take out a mod the user said yes to here.
 pub const KEPT: &str = "kept-for-notes";
 
+/// so an existing loader of the player's is never replaced and a link is never written through.
+pub(crate) fn ensure_loader(res: &Path) -> io::Result<()> {
+    let loader = res.join("PnFModsLoader.py");
+    if crate::own::absent(&loader) {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&loader) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// is none. Nothing else is touched.
 pub fn install(game: &Path) -> std::io::Result<PathBuf> {
     let dir = dir(game).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no bin/<build> in the game folder, or its res_mods reached by a link"))?;
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("Main.py"), SOURCE)?;
-    fs::write(dir.join(KEPT), "")?;
-    let loader = dir.parent().and_then(Path::parent).map(|res| res.join("PnFModsLoader.py"));
-    if let Some(loader) = loader.filter(|l| !l.exists()) {
-        fs::write(loader, "")?;
+    crate::cache::replace(&dir.join("Main.py"), SOURCE)?;
+    crate::cache::replace(&dir.join(KEPT), "")?;
+    if let Some(res) = dir.parent().and_then(Path::parent) {
+        ensure_loader(res)?;
     }
     Ok(dir)
 }
@@ -134,10 +146,8 @@ pub fn used(game: &Path, streamer: bool) -> io::Result<()> {
     let (dirs, _, mut first) = mod_dirs(game);
     for (_, dir) in dirs {
         // a mark that is a folder or a link will not go as a file, and is said
-        if let Err(e) = fs::remove_file(dir.join(KEPT)) {
-            if e.kind() != io::ErrorKind::NotFound {
-                first = first.and(Err(e));
-            }
+        if let Err(e) = crate::own::remove_file(&dir.join(KEPT)) {
+            first = first.and(Err(e));
         }
     }
     first
@@ -202,5 +212,57 @@ mod tests {
         fs::write(at.join("friends.json"), r#"{"time": 5, "friends": [7], "how": "hub", "error": ""}"#).unwrap();
         assert_eq!(read(&game).unwrap().groups("好友", "黑名单").len(), 1);
         fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_and_used_do_not_write_through_links_or_empty_a_junction() {
+        let root = std::env::temp_dir().join(format!("potato-radar-contacts-safety-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let game = root.join("game");
+        let outside = root.join("outside");
+        let res = game.join("bin").join("205").join("res_mods");
+        let mod_dir = res.join("PnFMods").join(MOD);
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let out_main = outside.join("main.txt");
+        let out_kept = outside.join("kept.txt");
+        fs::write(&out_main, "keep-main").unwrap();
+        fs::write(&out_kept, "keep-mark").unwrap();
+        fs::hard_link(&out_main, mod_dir.join("Main.py")).unwrap();
+        fs::hard_link(&out_kept, mod_dir.join(KEPT)).unwrap();
+        let loader = res.join("PnFModsLoader.py");
+        fs::write(&loader, "# theirs").unwrap();
+
+        install(&game).unwrap();
+        assert_eq!(fs::read_to_string(&out_main).unwrap(), "keep-main");
+        assert_eq!(fs::read_to_string(&out_kept).unwrap(), "keep-mark");
+        assert_eq!(fs::read_to_string(mod_dir.join("Main.py")).unwrap(), SOURCE);
+        assert_eq!(fs::read_to_string(mod_dir.join(KEPT)).unwrap(), "");
+        assert_eq!(fs::read_to_string(&loader).unwrap(), "# theirs");
+
+        fs::remove_file(&loader).unwrap();
+        let gone = outside.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        crate::own::junction(&loader, &gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        install(&game).unwrap();
+        assert!(!gone.exists() && !crate::own::absent(&loader));
+        fs::remove_dir(&loader).unwrap();
+
+        // a junction at the mod folder in a newer build is never emptied by used(_, false)
+        let newer_pnf = game.join("bin").join("300").join("res_mods").join("PnFMods");
+        let linked_mod = newer_pnf.join(MOD);
+        let target_mod = outside.join("target_mod");
+        fs::create_dir_all(&newer_pnf).unwrap();
+        fs::create_dir_all(&target_mod).unwrap();
+        fs::write(target_mod.join("keep.txt"), "keep").unwrap();
+        crate::own::junction(&linked_mod, &target_mod).unwrap();
+        used(&game, false).unwrap();
+        assert!(target_mod.join("keep.txt").is_file() && !crate::own::absent(&linked_mod));
+        fs::remove_dir(&linked_mod).unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

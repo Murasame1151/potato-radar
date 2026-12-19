@@ -33,6 +33,8 @@ pub struct Ship {
     /// A test ship no table has sails as this one (`radar_core::battle::stand_ins`).
     #[serde(default)]
     pub stand_in: Option<String>,
+    #[serde(default)]
+    pub lesta: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -308,7 +310,8 @@ impl PlayerNow {
 }
 
 /// What a swing of the win chance is put down to: "sink", "health", "zone", "start" (the pre-battle number giving
-/// way to the live one), "m5" (the minute-5 model taking over) or "pick" (an Arms Race pick-up, `ally` = ours).
+/// way to the live one), "m5" (the minute-5 model taking over), "pick" (an Arms Race pick-up, `ally` = ours) or
+/// "capture" (a zone's capturer changing, `ally` = ours, None = nobody now).
 #[derive(Deserialize, Clone)]
 pub struct Cause {
     pub kind: String,
@@ -372,12 +375,13 @@ pub enum Goal {
 }
 impl Own {
     pub fn goal(&self, chance: Option<f64>) -> Option<Goal> {
-        let even = self.even.filter(|e| self.target > 0.0 && *e > 0.0)?;
-        Some(match (self.sure, chance) {
-            (Some(_), Some(p)) if p >= 0.75 => Goal::Done,
-            (Some(sure), Some(p)) if p >= 0.30 => Goal::Sure(sure),
-            _ => Goal::Even(even),
-        })
+        let even = self.even.filter(|_| self.target > 0.0)?;
+        match (self.sure, chance) {
+            (Some(_), Some(p)) if p >= 0.75 => Some(Goal::Done),
+            (Some(sure), Some(p)) if p >= 0.30 && sure > 0.0 => Some(Goal::Sure(sure)),
+            // a line cut to 0 (nothing needed) is none to go for; the others still stand
+            _ => (even > 0.0).then_some(Goal::Even(even)),
+        }
     }
     /// What counts towards the goal: the damage dealt, and the spotting and potential damage worth as much.
     pub fn done(&self) -> f64 {
@@ -490,10 +494,7 @@ pub struct Past {
 impl Past {
     /// What was still pending when the battle was logged will never arrive: "–", not a spinner.
     pub fn settled(mut self) -> Past {
-        self.battle.pending.clear();
-        for p in self.battle.allies.players.iter_mut().chain(&mut self.battle.enemies.players) {
-            p.pending.clear();
-        }
+        self.battle.settle();
         self
     }
     pub fn own(&self) -> Option<&Player> {
@@ -527,11 +528,14 @@ impl Player {
     pub fn shown_name(&self) -> String {
         STREAMER.with_borrow(|s| {
             let Some(names) = s.as_ref().filter(|_| self.status != "bot") else { return self.name.clone() };
+            let hidden = || if self.is_self { self.name.clone() } else { "Player_???".into() };
             if names.is_empty() {
-                return if self.is_self { self.name.clone() } else { "Player_???".into() };
+                return hidden();
             }
-            let account = self.account_id.as_deref().and_then(|a| a.parse::<i64>().ok());
-            account.and_then(|a| names.get(&a)).cloned().unwrap_or_else(|| self.name.clone())
+            // Decoder::streamer() only lists players to rename; excluded ones (self/divmate/clanmate/friend) keep their name,
+            // while a player whose account id is unknown cannot be matched and stays hidden (audit a02-3).
+            let Some(account) = self.account_id.as_deref().and_then(|a| a.parse::<i64>().ok()) else { return hidden() };
+            names.get(&account).cloned().unwrap_or_else(|| self.name.clone())
         })
     }
 
@@ -542,7 +546,7 @@ impl Player {
 
     /// In the window's language, or the English name when `zh` (设置's local names) is off.
     pub fn ship_name(&self, zh: bool) -> &str {
-        local_ship_name(&self.ship.id, zh).unwrap_or(&self.ship.name)
+        local_ship_name_for(&self.ship.id, zh, self.ship.lesta).unwrap_or(&self.ship.name)
     }
 
     /// The one figure shown for a player: DD and CV are judged on win rate, BB and CA on damage.
@@ -579,6 +583,13 @@ impl Battle {
     pub fn everyone(&self) -> impl Iterator<Item = &Player> {
         self.allies.players.iter().chain(&self.enemies.players)
     }
+    /// A battle of the past: nothing is asked for any more, so nothing waits.
+    fn settle(&mut self) {
+        self.pending.clear();
+        for p in self.allies.players.iter_mut().chain(&mut self.enemies.players) {
+            p.pending.clear();
+        }
+    }
     pub fn waits(&self, what: &str) -> bool {
         self.pending.iter().any(|p| p == what)
     }
@@ -593,30 +604,35 @@ impl Battle {
 }
 
 /// The Chinese name of a ship id, from the game's zh_sg language pack.
-pub fn zh_ship_name(id: &str) -> Option<&'static str> {
-    static NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-zh.json")).unwrap_or_default());
-    NAMES.get(id).map(String::as_str)
-}
-
+static ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-zh.json")).unwrap_or_default());
 static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
 static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
 static HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-hant.json")).unwrap_or_default());
+static LESTA_ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-zh.json")).unwrap_or_default());
+static LESTA_TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-tw.json")).unwrap_or_default());
+static LESTA_JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-ja.json")).unwrap_or_default());
+static LESTA_HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-hant.json")).unwrap_or_default());
 
 /// A Japanese or Traditional Chinese ship's name: said as it is in a sentence of either language.
 pub fn is_ship_name(s: &str) -> bool {
-    static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| JA.values().chain(TW.values()).chain(HANT.values()).map(String::as_str).collect());
+    static NAMES: LazyLock<std::collections::HashSet<&'static str>> =
+        LazyLock::new(|| [&JA, &TW, &HANT, &LESTA_JA, &LESTA_TW, &LESTA_HANT].into_iter().flat_map(|t| t.values()).map(String::as_str).collect());
     NAMES.contains(s)
 }
 
 /// A ship's name in the window's language (the game's zh_sg, zh_sg converted to Traditional, ja, or zh_tw pack);
 /// None in an English window, when `local` is off (except Traditional Chinese, which falls back to `zh_tw`), or for
 /// a ship the pack lacks: the English name then.
-pub fn local_ship_name(id: &str, local: bool) -> Option<&'static str> {
+/// For a ship of Lesta's battles (`lesta`): Lesta's name tables first (they hold its own
+/// ships and the ones it names otherwise), WG's for the rest.
+pub fn local_ship_name_for(id: &str, local: bool, lesta: bool) -> Option<&'static str> {
+    let pick = |wg: &'static HashMap<String, String>, ru: &'static HashMap<String, String>| lesta.then(|| ru.get(id)).flatten().or_else(|| wg.get(id)).map(String::as_str);
     match crate::lang::now() {
-        Lang::Tw => if local { HANT.get(id) } else { TW.get(id) }.map(String::as_str),
+        Lang::Tw if local => pick(&HANT, &LESTA_HANT),
+        Lang::Tw => pick(&TW, &LESTA_TW),
         _ if !local => None,
-        Lang::Zh => zh_ship_name(id),
-        Lang::Ja => JA.get(id).map(String::as_str),
+        Lang::Zh => pick(&ZH, &LESTA_ZH),
+        Lang::Ja => pick(&JA, &LESTA_JA),
         Lang::En => None,
     }
 }
@@ -634,8 +650,15 @@ impl Maps {
     pub const ALL: [(Maps, &'static str); 3] = [(Maps::Asia, "亚服中文"), (Maps::China, "国服"), (Maps::English, "英文")];
 }
 /// plain letters.
+static MAP_NAMES: LazyLock<HashMap<String, [String; 4]>> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/map-names.json")).unwrap_or_default());
+
+/// A map's Japanese name, said as it is (`lang`): its kana and kanji are not Chinese left untranslated.
+pub fn is_map_name(s: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| MAP_NAMES.values().map(|n| n[3].as_str()).collect());
+    NAMES.contains(s)
+}
+
 pub fn map_name(map: &str, which: Maps) -> String {
-    static NAMES: LazyLock<HashMap<String, [String; 4]>> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/map-names.json")).unwrap_or_default());
     let plain = || map.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('_').replace('_', " ");
     // an English window has English names, as the Traditional client does; a Japanese one Japanese unless English
     // is picked
@@ -644,7 +667,7 @@ pub fn map_name(map: &str, which: Maps) -> String {
         (Lang::Ja, _) => 3,
         (Lang::Zh, w) => w as usize,
     };
-    NAMES.get(&map.to_lowercase()).map_or_else(plain, |n| n[at].clone())
+    MAP_NAMES.get(&map.to_lowercase()).map_or_else(plain, |n| n[at].clone())
 }
 
 pub fn kind_zh(kind: &str) -> &str {
@@ -828,7 +851,8 @@ impl Playback {
     pub fn of_log(log: &[u8], swings: Vec<Swing>) -> Option<Playback> {
         let mut lines = log.split(|b| *b == b'\n');
         let mut first: serde_json::Value = serde_json::from_slice(lines.next()?).ok()?;
-        let battle: Battle = serde_json::from_value(first.get_mut("battle")?.take()).ok()?;
+        let mut battle: Battle = serde_json::from_value(first.get_mut("battle")?.take()).ok()?;
+        battle.settle();
         let frames: Vec<Frame> = lines.filter_map(|l| serde_json::from_slice(l).ok()).collect();
         let curve: Vec<(f64, f64)> = frames.iter().filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
         let end = frames.iter().filter_map(|f| f.live.sec).fold(0.0, f64::max);
@@ -872,18 +896,25 @@ mod tests {
     fn traditional_ship_name_switches_between_hant_and_tw() {
         crate::lang::set(Lang::Tw);
         // non-Chinese ships: OpenCC s2t converted names when on, zh_tw English names when off
-        assert_eq!(local_ship_name("4074714928", true), Some("施里芬"));
-        assert_eq!(local_ship_name("4074714928", false), Some("Schlieffen"));
-        assert_eq!(local_ship_name("4181669616", true), Some("維托里奧·維內托"));
-        assert_eq!(local_ship_name("4181669616", false), Some("Vittorio Veneto"));
-        assert_eq!(local_ship_name("4074714832", true), Some("豐後"));
-        assert_eq!(local_ship_name("4074714832", false), Some("Bungo"));
+        assert_eq!(local_ship_name_for("4074714928", true, false), Some("施里芬"));
+        assert_eq!(local_ship_name_for("4074714928", false, false), Some("Schlieffen"));
+        assert_eq!(local_ship_name_for("4181669616", true, false), Some("維托里奧·維內托"));
+        assert_eq!(local_ship_name_for("4181669616", false, false), Some("Vittorio Veneto"));
+        assert_eq!(local_ship_name_for("4074714832", true, false), Some("豐後"));
+        assert_eq!(local_ship_name_for("4074714832", false, false), Some("Bungo"));
         // Chinese ship: kept in Traditional characters either way
-        assert_eq!(local_ship_name("4185797840", true), Some("瀋陽"));
-        assert_eq!(local_ship_name("4185797840", false), Some("瀋陽"));
+        assert_eq!(local_ship_name_for("4185797840", true, false), Some("瀋陽"));
+        assert_eq!(local_ship_name_for("4185797840", false, false), Some("瀋陽"));
         assert!(is_ship_name("維托里奧·維內托"));
         assert_eq!(crate::lang::t("敌方 維托里奧·維內托 血量 80%→10%(刚点亮)"), "敵方 維托里奧·維內托 血量 80%→10%(剛點亮)");
+        // one id, two ships: WG's Rodina Golden, Lesta's Nesokrushimy; and a ship only Lesta has, Veles, converted too
+        assert_eq!([local_ship_name_for("3340711376", true, false), local_ship_name_for("3340711376", true, true)], [Some("金色故土"), Some("不破")]);
+        assert_eq!(local_ship_name_for("3257808336", true, true), Some("維列斯"));
+        assert_eq!(local_ship_name_for("3257808336", true, false), None);
+        // Lesta's table names only what it names otherwise: the rest is WG's
+        assert_eq!(local_ship_name_for("3248404240", true, true), Some("國土")); // Statenland
         crate::lang::set(Lang::Zh);
+        assert_eq!([local_ship_name_for("3340711376", true, false), local_ship_name_for("3340711376", true, true)], [Some("金色故土"), Some("不破")]);
     }
 
     /// An operation has no model: its frames carry no worth for the ships (`radar-cli watch` on an operation replay,

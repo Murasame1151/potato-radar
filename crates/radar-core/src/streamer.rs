@@ -74,8 +74,8 @@ pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
         // shortcut: an upgrade that cannot be written is not said (it is no failure to take the mod out, which the red
         // text of 设置 is about); the first start's purge took every v0.1.12 copy out, so none should be left to upgrade
         let kept = contacts::dir(game).map(|d| d.join("Main.py"));
-        if let Some(main) = kept.filter(|m| m.is_file() && fs::read_to_string(m).ok().as_deref() != Some(FRIENDS_SOURCE)) {
-            let _ = fs::write(main, FRIENDS_SOURCE);
+        if let Some(main) = kept.filter(|m| crate::own::file(m) && fs::read_to_string(m).ok().as_deref() != Some(FRIENDS_SOURCE)) {
+            let _ = crate::cache::replace(&main, FRIENDS_SOURCE);
         }
         return dropped;
     }
@@ -86,21 +86,18 @@ pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
     // mark comes along, or 主播模式 off would take the one the game now runs (audit c03-12). Only then: a mark left
     // in an older build that would not go is not carried into a copy already there (Gemini's second review), and only
     // the latest copy's mark counts: one stuck in a build before it is no import still to come (third review)
-    let fresh = !dir.exists();
+    let fresh = crate::own::absent(&dir);
     let latest = contacts::mod_dirs(game).0.into_iter().max_by_key(|(n, _)| *n);
-    let pending = fresh && latest.is_some_and(|(_, d)| d.join(contacts::KEPT).is_file());
+    let pending = fresh && latest.is_some_and(|(_, d)| crate::own::file(&d.join(contacts::KEPT)));
     fs::create_dir_all(&dir)?;
     if pending {
-        fs::write(dir.join(contacts::KEPT), "")?;
+        crate::cache::replace(&dir.join(contacts::KEPT), "")?;
     }
     let main = dir.join("Main.py");
     if fs::read_to_string(&main).ok().as_deref() != Some(FRIENDS_SOURCE) {
-        fs::write(main, FRIENDS_SOURCE)?;
+        crate::cache::replace(&main, FRIENDS_SOURCE)?;
     }
-    let loader = res.join("PnFModsLoader.py");
-    if !loader.exists() {
-        fs::write(loader, "")?;
-    }
+    contacts::ensure_loader(&res)?;
     Ok(())
 }
 
@@ -116,9 +113,9 @@ pub fn drop_mod(game: &Path, all: bool) -> std::io::Result<()> {
     for (n, dir) in dirs {
         // 小本本's stays in the build the game runs (none with `all`); a mark that cannot be looked at is taken as
         // there: kept rather than taken
-        let kept = !all && (unsure || Some(n) == newest) && !matches!(dir.join(contacts::KEPT).try_exists(), Ok(false));
+        let kept = !all && (unsure || Some(n) == newest) && !crate::own::absent(&dir.join(contacts::KEPT));
         if !kept {
-            if let Err(e) = fs::remove_dir_all(dir) {
+            if let Err(e) = crate::own::remove_dir_all(&dir) {
                 first = first.and(Err(e));
             }
         }
@@ -359,5 +356,68 @@ mod tests {
         fs::create_dir_all(bare.join("bin").join("1")).unwrap();
         keep_mod(&bare, true).unwrap();
         assert!(bare.join("bin").join("1").join("res_mods").join("PnFModsLoader.py").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_mod_and_drop_mod_respect_hard_links_dangling_marks_and_junctions() {
+        let root = std::env::temp_dir().join(format!("potato-radar-streamer-safety-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let g = root.join("game");
+        let outside = root.join("outside");
+        let res = g.join("bin").join("100").join("res_mods");
+        let mod_dir = res.join("PnFMods").join(FRIENDS_MOD);
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let loader = res.join("PnFModsLoader.py");
+        fs::write(&loader, "# player").unwrap();
+        let out_on = outside.join("on.txt");
+        fs::write(&out_on, "outside-on").unwrap();
+        fs::hard_link(&out_on, mod_dir.join("Main.py")).unwrap();
+        keep_mod(&g, true).unwrap();
+        assert_eq!(fs::read_to_string(&out_on).unwrap(), "outside-on");
+        assert_eq!(fs::read_to_string(mod_dir.join("Main.py")).unwrap(), FRIENDS_SOURCE);
+        assert_eq!(fs::read_to_string(&loader).unwrap(), "# player");
+
+        fs::write(mod_dir.join(contacts::KEPT), "").unwrap();
+        fs::remove_file(mod_dir.join("Main.py")).unwrap();
+        let out_off = outside.join("off.txt");
+        fs::write(&out_off, "outside-off").unwrap();
+        fs::hard_link(&out_off, mod_dir.join("Main.py")).unwrap();
+        keep_mod(&g, false).unwrap();
+        assert_eq!(fs::read_to_string(&out_off).unwrap(), "outside-off");
+        assert_eq!(fs::read_to_string(mod_dir.join("Main.py")).unwrap(), FRIENDS_SOURCE);
+
+        fs::remove_file(&loader).unwrap();
+        let gone_loader = outside.join("gone_loader");
+        fs::create_dir_all(&gone_loader).unwrap();
+        crate::own::junction(&loader, &gone_loader).unwrap();
+        fs::remove_dir(&gone_loader).unwrap();
+        keep_mod(&g, true).unwrap();
+        assert!(!gone_loader.exists() && !crate::own::absent(&loader));
+        fs::remove_dir(&loader).unwrap();
+
+        // dangling junction at KEPT with drop_mod(false): mark is not absent, so mod stays
+        fs::remove_file(mod_dir.join(contacts::KEPT)).unwrap();
+        let gone_mark = outside.join("gone_mark");
+        fs::create_dir_all(&gone_mark).unwrap();
+        crate::own::junction(&mod_dir.join(contacts::KEPT), &gone_mark).unwrap();
+        fs::remove_dir(&gone_mark).unwrap();
+        drop_mod(&g, false).unwrap();
+        assert!(mod_dir.join("Main.py").is_file());
+        fs::remove_dir(mod_dir.join(contacts::KEPT)).unwrap();
+
+        // junction at the mod folder with drop_mod(true): target folder untouched
+        fs::remove_dir_all(&mod_dir).unwrap();
+        let target_mod = outside.join("target_mod");
+        fs::create_dir_all(&target_mod).unwrap();
+        fs::write(target_mod.join("keep.txt"), "keep").unwrap();
+        crate::own::junction(&mod_dir, &target_mod).unwrap();
+        drop_mod(&g, true).unwrap();
+        assert!(target_mod.join("keep.txt").is_file() && !crate::own::absent(&mod_dir));
+        fs::remove_dir(&mod_dir).unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

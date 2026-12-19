@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn history_listing_reads_the_original_prefix_without_inflating_observations() {
+    let old = json!({"battle":{"research":{"nested":true},"map":"x"},"seats":{}});
+    let payload: String = (0..40_000).map(|n| format!("{n:05}")).collect();
+    let first = format!("{},\"research\":{{\"observations\":\"{payload}\"}}}}", old.to_string().strip_suffix('}').unwrap());
+    let packed = pack(first.as_bytes()).unwrap();
+    let mut reader = packed.as_slice();
+    assert_eq!(listing_head(&mut reader).unwrap(), old);
+    assert!(reader.len() > packed.len() / 2);
+    assert_eq!(head(packed.as_slice()).unwrap(), first.as_bytes());
+    let old_pack = pack(old.to_string().as_bytes()).unwrap();
+    assert_eq!(listing_head(old_pack.as_slice()).unwrap(), old);
+}
+
+#[test]
 fn a_log_comes_back_frame_for_frame() {
     let log = concat!(
         r#"{"battle":{"map":"x","名字":"舰"}}"#, "\n",
@@ -328,4 +342,81 @@ fn ship_places_come_back_exactly() {
     );
     let back = unpack(&pack(log.as_bytes()).unwrap()).unwrap();
     assert_eq!(std::str::from_utf8(&back).unwrap(), log);
+}
+
+#[test]
+fn corrupt_limits_reject_bombs_and_deep_paths() {
+    let gz = |bytes: &[u8]| {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let with_chunks = |head_bytes: &[u8], meta: Value, runs: &[u8], vals: &[u8]| {
+        let meta = meta.to_string();
+        let mut raw = MAGIC.to_vec();
+        for chunk in [head_bytes, meta.as_bytes(), runs] {
+            raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            raw.extend_from_slice(chunk);
+        }
+        raw.extend_from_slice(vals);
+        gz(&raw)
+    };
+
+    // head() refuses declared head lengths above MAX_HEAD
+    let mut big_head = MAGIC.to_vec();
+    big_head.extend_from_slice(&((MAX_HEAD as u32) + 1).to_le_bytes());
+    assert!(head(gz(&big_head).as_slice()).is_err());
+
+    // unpack() refuses gzip payloads inflating past MAX_RAW
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let chunk = vec![b'x'; 1 << 20];
+    for _ in 0..(MAX_RAW >> 20) + 1 {
+        enc.write_all(&chunk).unwrap();
+    }
+    assert!(unpack(&enc.finish().unwrap()).is_err());
+
+    // unpack() refuses declared cells above MAX_CELLS
+    let huge_cells = with_chunks(b"{}", json!({ "frames": MAX_CELLS + 1, "paths": [["k"]], "scales": [0], "words": [] }), &[], &[]);
+    assert!(unpack(&huge_cells).is_err());
+
+    // unpack() refuses paths deeper than MAX_DEPTH
+    let deep = with_chunks(b"{}", json!({ "frames": 1, "paths": [vec!["k"; MAX_DEPTH + 1]], "scales": [0], "words": [] }), &[1, 0], &[0, 0]);
+    assert!(unpack(&deep).is_err());
+}
+
+#[test]
+fn review_c07_1_unpack_caps_output_bytes() {
+    let gz = |bytes: &[u8]| {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let with_chunks = |head_bytes: &[u8], meta: Value, runs: &[u8], vals: &[u8]| {
+        let meta = meta.to_string();
+        let mut raw = MAGIC.to_vec();
+        for chunk in [head_bytes, meta.as_bytes(), runs] {
+            raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            raw.extend_from_slice(chunk);
+        }
+        raw.extend_from_slice(vals);
+        gz(&raw)
+    };
+
+    // Multi-frame RLE of one large word: ~223B packed -> ~95.4 MiB JSONL output
+    let multi_frame = with_chunks(
+        b"{}",
+        json!({ "frames": 1000, "paths": [["k"]], "scales": [0], "words": ["a".repeat(100_000)] }),
+        &[WORD, 0xe7, 0x07],
+        &[0, 0xe7, 0x07],
+    );
+    assert!(unpack(&multi_frame).is_err());
+
+    // Single-frame `order` array repeating one large word cell 1000 times inside `Unpacker::write`
+    let single_frame = with_chunks(
+        b"{}",
+        json!({ "frames": 1, "paths": [[Value::Null], [[1]]], "scales": [0, 0], "words": [vec![1; 1000], "a".repeat(100_000)] }),
+        &[WORD, 1],
+        &[0, 2],
+    );
+    assert!(unpack(&single_frame).is_err());
 }

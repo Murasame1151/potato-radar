@@ -309,6 +309,16 @@
 "{n} · ランダム",
 "{n} · 隨機"
 ],
+"{n} · 排位": [
+"{n} · Ranked",
+"{n} · ランク戦",
+"{n} · 排名戰"
+],
+"{n} · 军团战": [
+"{n} · Clan Battle",
+"{n} · クラン戦",
+"{n} · 軍團戰"
+],
 "{place} · 分房波动 ": [
 "{place} · MM Spread ",
 "{place} · マッチ振れ幅 ",
@@ -438,6 +448,11 @@
 "{} games · {}W {}L",
 "{} 戦 · {}勝 {}敗",
 "{} 場 · {} 勝 {} 敗"
+],
+"{} 场 · {} 胜 {} 负 {} 平": [
+"{} games · {}W {}L {}D",
+"{} 戦 · {}勝 {}敗 {}分",
+"{} 場 · {} 勝 {} 敗 {} 平"
 ],
 "{} 局逆风，拿下 {} 局": [
 "{} uphill, won {}",
@@ -1064,10 +1079,30 @@
 "評価にホバーで理由、行にホバーで全データ表示。クリックで詳細へ（灰色の行は未記録）。",
 "停在評價上看原因，停在行上看全部數據。點一行進詳情，灰行沒紀錄打不開。"
 ],
+"停在行上看全部数据。点一行进详情，灰行没记录打不开。": [
+"Hover a row for full stats. Click to open battle; gray rows have no log.",
+"行にホバーで全データ表示。クリックで詳細へ（灰色の行は未記録）。",
+"停在行上看全部數據。點一行進詳情，灰行沒紀錄打不開。"
+],
 "兑现{}个": [
 "{} delivered",
 "{}人が活躍",
 "打出{}個"
+],
+"前{of}兑现{n}个": [
+"top {of}, {n} delivered",
+"上位{of}人中{n}人が活躍",
+"前{of}打出{n}個"
+],
+"前{of}都打出来了": [
+"top {of}, all delivered",
+"上位{of}人全員活躍",
+"前{of}都打出來了"
+],
+"连沉": [
+"Streak",
+"連破",
+"連沉"
 ],
 "全场": [
 "Full",
@@ -1133,6 +1168,11 @@
 "Net compliments minus reports from other players. Not counted in PR.",
 "他プレイヤーからの称賛マイナス通報の合計。評判の目安でPRには非算入。",
 "其他玩家給的稱讚減去檢舉，高代表風評好，不計入綜合分。"
+],
+"军": [
+"CW",
+"CW",
+"軍"
 ],
 "军团战": [
 "Clan Battle",
@@ -1344,15 +1384,15 @@
 "チェックしたモードの対戦は、終了後に暗号化して作者のサーバーに送られ、勝率モデルの改善に使われます。このアプリを使うプレイヤー自身がテスト艦に乗った対戦は送りません。「対戦情報を共有して改善に協力」が ON のときだけ送ります。変更するとバックグラウンドが再起動します。",
 "勾了的模式，打完的對局加密後傳給作者的伺服器，用來改進勝率模型；用本程式的玩家自己開測試船的對局不傳。要先勾上「收集對局資訊幫助改進」才傳，改了會重啟後台。"
 ],
-"勾着「收集对局信息帮助进行改进」，查过的公开战绩共享缓存、进图加载更快；所选模式打完的局会加密发我这边，只用来调胜率模型，不碰录像和其他文件。": [
-"With \"Share battle info to help improve\" on, public stats already looked up are shared through a cache, so battles load faster; finished battles of the chosen modes are encrypted and sent my way, only to tune the win-rate model. Replays and other files are left alone.",
-"「対戦情報を共有して改善に協力」を ON にすると、調べ済みの公開戦績をキャッシュで共有して読み込みが速くなります。選んだモードの終わった対戦は暗号化して作者に届き、勝率モデルの調整だけに使います。リプレイやほかのファイルには触れません。",
-"勾著「收集對局資訊幫助改進」，查過的公開戰績共享快取、進圖載入更快；所選模式打完的局會加密發到我這邊，只用來調勝率模型，不碰錄像和其他檔案。"
+"共享公开战绩。所选模式加密上传可关联账号与来源的对局数据，用于模型研究。详情见设置，不上传录像。": [
+"Share public stats. Selected modes send encrypted battle data linked to accounts and upload sources for model research. See Settings for details. Replay files stay local.",
+"公開戦績を共有します。選択したモードの対戦データはアカウント・送信元と紐付け可能な形で暗号化し、モデル研究用に送信します。詳細は設定へ。リプレイは送りません。",
+"共享公開戰績。所選模式加密上傳可關聯帳號與來源的對局資料，用於模型研究。詳情見設定，不上傳重播檔。"
 ],
-"勾着时，开局先问作者的共享战绩缓存，别人刚查过的人直接用，开局更快；缓存里没有的照旧自己查，查完传上去给别人用。两局之间偶尔替缓存复查一个账号的公开战绩（每分钟最多一次，对局中不做）。下一行勾选的模式，打完的对局会加密后传上去，用来改进胜率模型；用本程序的玩家自己开测试船的对局不传。服务器偶尔要求复验某一局时，程序用本机录像把这局重新算一遍，同样加密后传上去，录像本身不传。取消勾选就全部自己查、对局也不传，切换会重启后台。": [
-"When on, the app asks the author's shared stats cache first: players someone just looked up come straight from it, so battles load faster; anyone not in it is looked up as before and sent up for others. Between battles it now and then re-checks one account's public stats for the cache (once a minute at most, never during a battle). Battles of the modes ticked on the next row are encrypted and sent up to improve the win-rate model; a battle in which the player using this app sails a test ship is not sent. When the server now and then asks to verify a battle, the app works that battle out again from your own replay and sends that, encrypted too; the replay itself is never sent. Untick to look everything up yourself and send no battles; switching restarts the background service.",
-"ON にすると、開戦時にまず作者の共有戦績キャッシュに問い合わせ、他の人が調べたばかりのプレイヤーはそのまま使うので読み込みが速くなります。キャッシュにない人は従来どおり自分で調べ、結果を他の人のために送ります。対戦の合間に、キャッシュのためにアカウントの公開戦績をときどき再確認します（1 分に 1 回まで、対戦中は行いません）。次の行でチェックしたモードの対戦は、終了後に暗号化して送られ、勝率モデルの改善に使われます。このアプリを使うプレイヤー自身がテスト艦に乗った対戦は送りません。サーバーがある対戦の検証を求めたときは、手元のリプレイからその対戦を計算し直し、同じく暗号化して送ります。リプレイ自体は送りません。OFF にするとすべて自分で調べ、対戦も送りません。切り替えるとバックグラウンドが再起動します。",
-"勾選時，開局先問作者的共享戰績快取，別人剛查過的人直接用，開局更快；快取裡沒有的照舊自己查，查完傳上去給別人用。兩局之間偶爾替快取複查一個帳號的公開戰績（每分鐘最多一次，對局中不做）。下一行勾選的模式，打完的對局會加密後傳上去，用來改進勝率模型；用本程式的玩家自己開測試船的對局不傳。伺服器偶爾要求複驗某一局時，程式用本機錄像把這局重新算一遍，同樣加密後傳上去，錄像本身不傳。取消勾選就全部自己查、對局也不傳，切換會重啟後台。"
+"开启后共享公开战绩，加快进图。局间每分钟最多替缓存复查一个账号。所选模式加密上传对局数据。包括玩家名、账号和对局编号、战绩与取数时间、组队和装载状态、舰船组件、位置与朝向、显隐、血量与状态、开火和消耗品、交战双方的伤害与结算。按上传来源分组评估胜率模型，不采集设备指纹。本人开测试船的局不传。复验时从本机录像重算并加密上传，录像不传。关闭后仅自行查询，不上传对局。切换会重启后台。": [
+"Share public stats to load faster. Between games, recheck at most one account per minute. Selected modes send encrypted data. This includes names, account and battle IDs, stats and timestamps, divisions and loading status, ship modules, positions and headings, visibility, HP and status, shots, consumables, damage between ships and results. Uploads are grouped by source to evaluate predictions. No device fingerprints. Your test-ship battles are excluded. Rechecks send encrypted results recalculated locally, never replay files. Turn off to look up stats yourself and stop battle uploads. Changing this restarts the background service.",
+"公開戦績の共有で読み込みを高速化。対戦の合間に毎分最大1件の戦績を再確認します。選択モードのデータは暗号化して送信。名前、アカウント・対戦ID、戦績と時刻、分艦隊・読み込み状況、艦の構成、位置・艦首方位、可視状況、HP・状態、発砲・消耗品、艦同士のダメージ、戦闘結果を含みます。送信元ごとに勝率モデルを評価し、端末の指紋は収集しません。自分がテスト艦に乗った対戦は除外します。再検証でも暗号化した再計算結果のみを送信。リプレイは送りません。オフで自力検索に戻り、対戦の送信も停止します。変更時にバックグラウンドを再起動します。",
+"開啟後共享公開戰績，加快進場。局間每分鐘最多替快取複查一個帳號。所選模式加密上傳對局資料。包括玩家名稱、帳號和對局編號、戰績與取數時間、組隊和載入狀態、艦船組件、位置與朝向、顯隱、血量與狀態、開火和消耗品、交戰雙方的傷害與結算。依上傳來源分組評估勝率模型，不採集裝置指紋。本人開測試船的局不傳。複驗時從本機重播檔重算並加密上傳，重播檔不傳。關閉後僅自行查詢，不上傳對局。切換會重啟背景服務。"
 ],
 "勾着时，每个账号第一次在这台电脑上用本程序，会下载一次 GitHub 上的一个小文件，用下载次数估算有多少人在用；程序开着的每小时还会告诉作者的服务器一次「在用」和程序的版本号，同时开着「收集对局信息帮助进行改进」时再带上区服。不发送名字、账号或任何战绩。": [
 "When on, each account's first use on this PC downloads one tiny file from GitHub, and the download count tells how many people use the app; while it runs, the app also tells the author's server once an hour that it is in use and which version it is, and with \"Share battle info to help improve\" on, on which game server. No name, account or stats are sent.",
@@ -1538,6 +1578,11 @@
 "Main battery only.",
 "主砲のみ集計。",
 "只算主砲。"
+],
+"只算这段时间当前模式的对局。场均经验带胜方加成，不带高账。": [
+"Current mode in this stretch only. Avg XP includes win bonus, excludes Premium.",
+"この期間の選択中モードのみ集計。平均EXPは勝利ボーナス込・プレ垢別。",
+"只算這段時間目前模式的對局。場均經驗含勝方加成，不含加值帳號。"
 ],
 "只算这段时间的随机战。场均经验带胜方加成，不带高账。": [
 "Random Battles in this stretch only. Avg XP includes win bonus, excludes Premium.",
@@ -2479,6 +2524,11 @@
 "味方 {ours:.0} pt到達",
 "我方已{ours:.0}分"
 ],
+"我方开始占": [
+"being capped by us",
+"を味方が占領中",
+"我方開始佔"
+],
 "我方抢到增益": [
 "Ally took a buff",
 "味方がバフ獲得",
@@ -2689,6 +2739,11 @@
 "マッチ期待勝数 ",
 "按分房該贏 "
 ],
+"按分房该赢 {} 局，实际赢了 {} 局": [
+"MM said {} wins, you got {}",
+"期待 {} 勝、実際 {} 勝",
+"按分房該贏 {} 場，實際贏了 {} 場"
+],
 "按分房该赢 {} 局，实际赢了 {} 局{}": [
 "MM said {} wins, you got {}{}",
 "期待 {} 勝、実際 {} 勝{}",
@@ -2703,6 +2758,11 @@
 "Top Tank",
 "鉄壁の盾",
 "挨打王"
+],
+"排": [
+"Rnk",
+"RK",
+"排"
 ],
 "排位": [
 "Ranked",
@@ -2809,6 +2869,11 @@
 "敵 {theirs:.0} pt到達",
 "敵方已{theirs:.0}分"
 ],
+"敌方开始占": [
+"being capped by enemy",
+"を敵が占領中",
+"敵方開始佔"
+],
 "敌方抢到增益": [
 "Enemy took a buff",
 "敵がバフ獲得",
@@ -2863,11 +2928,6 @@
 "No data",
 "データなし",
 "無資料"
-],
-"无法识别区服，请启动游戏或在设置中手动选择": [
-"Cannot detect server region; launch game or pick in Settings",
-"サーバーを判別できません、ゲーム起動か設定で手動選択してください",
-"無法辨識伺服器，請啟動遊戲或在設定中手動選擇"
 ],
 "日": [
 "Sun",
@@ -3289,6 +3349,11 @@
 "{did}失敗：バックエンド無応答",
 "{did}失敗：後台沒有回應"
 ],
+"没人占了": [
+"no longer being capped",
+"の占領が止まった",
+"沒人佔了"
+],
 "没开过": [
 "0 games",
 "未搭乗",
@@ -3419,15 +3484,15 @@
 "濃実線が実勝率、灰線「振れ幅」は互角からの離れ具合（期待勝率ではない）。下の橙棒は不利寄り「地獄枠」、青棒は有利寄り「天国枠」。1日のみの時は円表示、クリックで詳細。",
 "深色實線是每天實際勝率，灰線「分房波動」看分房偏離五五開多遠，不分順逆、越大越一面倒，不是該有的勝率。底下橘柱是逆風「制裁」、藍柱是順風「躺贏」；只有一天時畫成圓，點圓點看那天。"
 ],
+"深色实线是每天实际胜率，只有一天时画成圈，点圆点看那天。": [
+"Dark line = actual daily WR. Single days draw a dot — click to view.",
+"濃実線が毎日の実勝率。1日のみの時は円表示、クリックで詳細。",
+"深色實線是每天實際勝率，只有一天時畫成圓，點圓點看那天。"
+],
 "渐入佳境": [
 "Heated Up",
 "尻上がり",
 "漸入佳境"
-],
-"游戏日志与最近选择的区服不一致，请在设置中手动选择区服": [
-"Game log region mismatches selected region; pick manually in Settings",
-"ゲームログと選択サーバーが不一致、設定で手動選択してください",
-"遊戲紀錄與最近選擇的伺服器不一致，請在設定中手動選擇伺服器"
 ],
 "游戏目录": [
 "Game Dir",
@@ -3649,6 +3714,11 @@
 "OK",
 "確定"
 ],
+"磁盘空间不够": [
+"Not enough disk space",
+"ディスクの空き容量が足りません",
+"磁碟空間不足"
+],
 "神佬平均": [
 "Super Unicum",
 "スパユニ",
@@ -3663,6 +3733,11 @@
 "App folder is not writable",
 "アプリフォルダに書き込めません",
 "程式所在的資料夾無法寫入"
+],
+"另一个窗口正在更新": [
+"Another window is updating",
+"別のウィンドウが更新中です",
+"另一個視窗正在更新"
 ],
 "稳稳拿下": [
 "Solid Win",
@@ -3713,6 +3788,11 @@
 "Before the line: pre-battle MM Balance & Forecast. After: live 5m WR. Click row for details.",
 "縦線の左が開幕マッチ運と開幕予測、右が5分予測。行クリックで詳細表示。",
 "直線前的分房優劣和開局預判是賽前估的，直線後5分鐘勝率是實況。點行看詳情。"
+],
+"5分钟胜率是实况。点行看详情，灰行没记录打不开。": [
+"5m WR is from live tracking. Click a row for details; gray rows have no log.",
+"5分予測はリアルタイム計測。行クリックで詳細表示（灰色の行は未記録）。",
+"5分鐘勝率是實況。點行看詳情，灰行沒紀錄打不開。"
 ],
 "第": [
 "#",
@@ -4339,6 +4419,11 @@
 "勝利。普段通りの一戦。",
 "贏了，正常發揮。"
 ],
+"赢了，躺赢。": [
+"Won, carried.",
+"勝利。キャリーされた。",
+"贏了，躺贏。"
+],
 "赢了，胜率曾跌到 {}，裸经验第 {rank} 硬扛回来。": [
 "Won after dropping to {} — carried back at #{rank} Base XP.",
 "勝利。勝率 {} の劣勢から基本EXP {rank}位で逆転キャリー。",
@@ -4534,6 +4619,16 @@
 "敗北。わずか {life} で即沈。",
 "輸了，才 {life} 就蒸發了。"
 ],
+"输了，{life} 就白给了。": [
+"Lost, sunk at {life}.",
+"敗北。{life} で早期沈没。",
+"輸了，{life} 就送頭。"
+],
+"输了，没打出作用。": [
+"Lost, had little impact.",
+"敗北。あまり活躍できず。",
+"輸了，沒打出作用。"
+],
 "输了，打到快结束还在五五开。": [
 "Lost a coin flip right down to the wire.",
 "敗北。終盤まで五分五分の接戦だった。",
@@ -4674,6 +4769,21 @@
 "まだ誰も記録していません：編成でプレイヤーを開くとタグやメモを付けられます",
 "還沒記過人：在陣容裡點開某人，就能貼標籤、記一條"
 ],
+"切换随机、排位或军团战，战绩页和历史页只显示当前模式的对局。": [
+"Switch between Random, Ranked, and Clan Battles. Both Stats and History show only the selected mode.",
+"ランダム・ランク戦・クラン戦を切り替えます。戦績と戦歴は選択中のモードのみ表示します。",
+"切換隨機、排名戰或軍團戰，戰績頁和歷史頁只顯示目前模式的對局。"
+],
+"还没排位记录，打完一局就有了。": [
+"No Ranked battles yet. Play one and it will show up here.",
+"ランク戦の記録はまだありません。1戦終えると表示されます。",
+"還沒排名戰記錄，打完一局就有了。"
+],
+"还没军团战记录，打完一局就有了。": [
+"No Clan Battles yet. Play one and it will show up here.",
+"クラン戦の記録はまだありません。1戦終えると表示されます。",
+"還沒軍團戰記錄，打完一局就有了。"
+],
 "还没随机战记录，打完一局就有了。": [
 "No Random Battles logged yet. Play one to start.",
 "ランダム戦の記録はまだありません。1戦すると記録。",
@@ -4728,6 +4838,11 @@
 "Battle is over. Big label shows the real outcome; the % stays your Forecast.",
 "戦闘終了。大きな文字が実際の勝敗、%は開幕予測のまま残ります。",
 "這場打完了。大字是真輸贏，百分比仍是開局預判，別當賽果。"
+],
+"这局打完后自动重启": [
+"Will restart after this battle",
+"この試合後に自動で再起動します",
+"這場打完後自動重啟"
 ],
 "这局排在队里，胜率曲线稍后在后台补上。": [
 "Battle queued; win curve computing in background.",
@@ -4928,6 +5043,11 @@
 "Phase",
 "時間帯",
 "階段"
+],
+"随": [
+"Rnd",
+"PVP",
+"隨"
 ],
 "随机": [
 "Random",

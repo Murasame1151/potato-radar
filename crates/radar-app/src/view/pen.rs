@@ -30,6 +30,8 @@ pub(super) struct Pen<'a> {
     pub(super) list: Option<Bar>,
     pub(super) rows: Option<Bar>,
     pub(super) ships: Option<Bar>,
+    /// The releases listed in the window about an update.
+    pub(super) log: Option<Bar>,
     pub(super) heights: [f32; 2],
     /// What a tip says when it is not a key of `TIPS`, by the index in `tips`.
     said: Vec<Option<Said>>,
@@ -79,6 +81,7 @@ impl<'a> Pen<'a> {
             list: None,
             rows: None,
             ships: None,
+            log: None,
             heights: [0.0; 2],
             said: Vec::new(),
         }
@@ -139,7 +142,8 @@ impl<'a> Pen<'a> {
         let (under, above) = (of.bottom() + 6.0, of.y - 6.0 - h);
         let y = match &said {
             Some(s) if s.up && above >= s.floor => above,
-            Some(s) if s.up => under,
+            Some(s) if s.up && under + h <= v.size.1 - 6.0 => under,
+            Some(s) if s.up => (v.size.1 - 6.0 - h).max(6.0),
             _ if under + h <= v.size.1 - 6.0 => under,
             _ if above >= 6.0 => above,
             _ => (v.size.1 - 6.0 - h).max(6.0),
@@ -174,7 +178,7 @@ impl<'a> Pen<'a> {
         let grid = l0 + 10.0 + v0 + 22.0 + l1 + 10.0 + v1;
         let title = self.width(&t.title, value);
         let note = t.note.map_or(0.0, |n| self.width(n, label));
-        let w = grid.max(title).max(note).min(340.0 - 24.0) + 24.0;
+        let w = grid.max(title.min(340.0 - 24.0)).max(note.min(340.0 - 24.0)) + 24.0;
         let lines = t.note.map_or(0, |n| wrap(&crate::lang::t(n), w - 24.0, &|s| self.wide(s, label)).len());
         let rows = t.pairs.len().div_ceil(2) as f32;
         let h = 18.0 + 23.0 + 11.0 + 23.0 * rows + if lines > 0 { 11.0 + 23.0 * lines as f32 } else { 0.0 };

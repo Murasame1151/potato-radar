@@ -14,22 +14,56 @@ fn pairs<const N: usize>(p: [(&str, String); N]) -> Vec<(String, String)> {
 pub const NOLOG_NOTE: &str = "没记录这局，打不开。";
 pub const IMPORTED_NOTE: &str = "事后补算，用的是现在的战绩";
 /// `ship` is the name as shown.
+#[cfg(test)]
 pub fn battle_tip(b: &Brief, ship: &str) -> Tip {
-    Tip {
-        title: format!("{} {} · {ship} · {}", b.day.get(5..).unwrap_or(""), b.t, result(b)),
-        pairs: pairs([
-            ("伤害", sp(Some(b.damage))),
-            ("击杀", b.kills.to_string()),
-            ("队内经验", format!("第 {}", b.rank)),
+    battle_tip_for(b, ship, false)
+}
+pub fn battle_tip_for(b: &Brief, ship: &str, clan: bool) -> Tip {
+    let is_clan = clan || b.mode == "clan";
+    let bare = is_bare(b, is_clan);
+    let pairs = if is_clan {
+        pairs([
+            ("伤害", if bare { "–".into() } else { sp(Some(b.damage)) }),
+            ("击杀", if bare { "–".into() } else { b.kills.to_string() }),
+            ("5分钟胜率", pc(b.p5)),
+        ])
+    } else {
+        pairs([
+            ("伤害", if bare { "–".into() } else { sp(Some(b.damage)) }),
+            ("击杀", if bare { "–".into() } else { b.kills.to_string() }),
+            ("队内经验", if bare { "–".into() } else { format!("第 {}", b.rank) }),
             ("分房优劣", lean(b.wo)),
             ("开局预判", pc(b.margin)),
             ("5分钟胜率", pc(b.p5)),
-        ]),
-        note: (!openable(b)).then_some(NOLOG_NOTE),
+        ])
+    };
+    Tip {
+        title: format!("{} · {ship} · {}", battle_when(&b.day, &b.t), result(b)),
+        pairs,
+        note: (!openable_in(b, is_clan)).then_some(NOLOG_NOTE),
     }
 }
 /// A ship row (title from `ship_title`) or a division row (title from `div_name`).
+#[cfg(test)]
 pub fn group_tip(title: &str, g: &Group) -> Tip {
+    group_tip_for(title, g, false)
+}
+pub fn group_tip_for(title: &str, g: &Group, clan: bool) -> Tip {
+    if clan {
+        return Tip {
+            title: title.into(),
+            pairs: pairs([
+                ("场次", g.battles.to_string()),
+                ("胜率", p2(Some(g.win))),
+                ("场均伤害", sp(Some(g.damage))),
+                ("场均击杀", f2(Some(g.kills))),
+                ("场均经验", sp(Some(g.xpw))),
+                ("存活率", p2(Some(g.survive))),
+                ("主炮命中", p2(g.hit)),
+            ]),
+            note: None,
+        };
+    }
     let l = level(g.pr, &PR);
     let next = match (g.pr, l) {
         (None, _) => ("离下一档", "–".into()),
@@ -65,7 +99,7 @@ pub const SCALE_ENDS: [&str; 2] = ["弱", "强"];
 /// A column of the day chart.
 pub fn bar_tip(b: &Brief, ship: &str) -> String {
     let wo = b.wo.map_or("没记分房".into(), |w| format!("分房优劣 {}", lean(Some(w))));
-    format!("{} {ship} · {} · {wo} · {}。点一下在图下展开", b.t, if b.win == 1 { "赢" } else { "输" }, battle_label(&b.v))
+    format!("{} {ship} · {} · {wo} · {}。点一下在图下展开", b.t, if b.win == 1 { "赢" } else if b.is_draw() { "平" } else { "输" }, battle_label(&b.v))
 }
 /// The daily chart's dots: the day's win rate, and how its rooms leaned.
 pub fn daily_win_tip(day: &str, c: &Card) -> String {

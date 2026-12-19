@@ -211,8 +211,8 @@ impl LiveModel {
         Ok((e, out.events.clone()))
     }
 
-    pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight]) -> Result<Vec<Alert>> {
-        let (Some(a), Some(0)) = (&self.alerts, snaps.last().and_then(|s| s.stage)) else { return Ok(Vec::new()) };
+    pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight], stage: Option<i64>) -> Result<Vec<Alert>> {
+        let (Some(a), Some(0)) = (&self.alerts, stage) else { return Ok(Vec::new()) };
         let samples = dec.samples(snaps)?;
         let Some(now) = samples.last() else { return Ok(Vec::new()) };
         let old = samples.iter().rev().find(|s| s.0 as f64 <= now.0 as f64 - a.span);

@@ -109,7 +109,7 @@ pub fn spread_text(l: &Lean) -> String {
 
 /// More losses than wins in a card: the cell's line mocks, else it brags (draws are neither).
 pub fn lost_more(c: &Card) -> bool {
-    let losses = c.rows.iter().filter(|r| r.win == 0 && r.v != "draw").count();
+    let losses = c.rows.iter().filter(|r| r.win == 0 && !r.is_draw()).count();
     losses > c.rows.iter().filter(|r| r.win == 1).count()
 }
 

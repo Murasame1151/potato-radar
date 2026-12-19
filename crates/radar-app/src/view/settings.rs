@@ -112,7 +112,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
     let row = slot(pen, top, 1);
     pen.tip(Rect::new(left, row, right - left, modes_h), "set_upload");
-    modes(pen, left + 48.0, row + 4.0, 16.0, modes_room, v);
+    modes(pen, left + 48.0, row + 4.0, 16.0, modes_room, 40.0, v);
     let stats_row = row + modes_h + pen.hair;
     pen.hairline(left, stats_row - pen.hair, right - left);
     toggle(pen, stats_row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
@@ -127,7 +127,10 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
     // 检查更新: the running version and what the last look found; a click looks again, or opens the window
     let row = slot(pen, top, 1);
-    pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
+    let stuck = matches!(v.update, Update::Failed(crate::update::STUCK) | Update::Broken(crate::update::STUCK) | Update::Waiting(_));
+    if !stuck {
+        pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
+    }
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_check");
     label(pen, "检查更新", row);
     let found = d.release.map(|r| format!("有新版 v{}", r.version));
@@ -137,15 +140,20 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         Update::Latest => ("已是最新", false),
         Update::Failed(why) => (why, false),
         Update::Loading(_) => ("正在更新", true),
+        Update::Waiting(_) => ("这局打完后自动重启", false),
         Update::Found | Update::Asking | Update::Broken(_) => (found.as_deref().unwrap_or_default(), true),
     };
-    let stands = format!("v{} · {stands} ›", crate::update::running());
-    pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, v.hover == Some(Hit::Check)));
+    let stands = if stuck {
+        format!("v{} · {stands}", crate::update::running())
+    } else {
+        format!("v{} · {stands} ›", crate::update::running())
+    };
+    pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, !stuck && v.hover == Some(Hit::Check)));
     // GitHub: the project's page, in the browser; after an update failed, the newest exe over a mirror beside it
     let row = slot(pen, top, 2);
     let link = "Simohara/potato-radar ›";
     // the first hit and the last tip that hold the pointer win
-    let manual = matches!(v.update, Update::Failed(_) | Update::Broken(_)).then(|| {
+    let manual = matches!(v.update, Update::Failed(why) | Update::Broken(why) if why != crate::update::STUCK).then(|| {
         let ink = choice(16.0, true, v.hover == Some(Hit::Manual));
         let (x, w) = (right - 16.0 - pen.width(link, ink) - 24.0, pen.width(update::MANUAL, ink));
         pen.text(update::MANUAL, x, row + 12.0 + base(24.0, 16.0), Align::Right, ink);
@@ -161,7 +169,6 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // the QQ group for feedback, to Chinese readers only (user, 2026-12-16: "英文和日语不写qq群只有github")
     label(pen, if matches!(lang, Lang::Zh | Lang::Tw) { "加群反馈 274187814" } else { "GitHub" }, row);
     pen.text(link, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::GitHub)));
-
     // 7. 实验
     let top = card(pen, top + pitch * 3.0 - pen.hair, "实验", 1);
     let row = slot(pen, top, 0);
@@ -222,21 +229,22 @@ fn mode_places(pen: &Pen, size: f32, room: f32) -> [(f32, usize); 4] {
     })
 }
 
-/// How many strips of 40 `modes` takes within `room`.
+/// How many strips `modes` takes within `room`.
 pub(super) fn mode_strips(pen: &Pen, size: f32, room: f32) -> usize {
     mode_places(pen, size, room).iter().map(|p| p.1).max().unwrap_or(0) + 1
 }
 
-/// A box and the name of each mode, from `x`, in strips 40 high from `top`; each a click (`Toggle::Upload`).
-pub(super) fn modes(pen: &mut Pen, x: f32, top: f32, size: f32, room: f32, v: &View) {
+/// A box and the name of each mode, from `x`, in strips `step` high from `top`; each a click (`Toggle::Upload`) no
+/// taller than its strip.
+pub(super) fn modes(pen: &mut Pen, x: f32, top: f32, size: f32, room: f32, step: f32, v: &View) {
     for (i, (name, (dx, strip))) in MODE_NAMES.iter().zip(mode_places(pen, size, room)).enumerate() {
         let which = Hit::Toggle(Toggle::Upload(i));
         let ink = choice(size, false, v.hover == Some(which));
-        let (x, top) = (x + dx, top + 40.0 * strip as f32);
+        let (x, top) = (x + dx, top + step * strip as f32);
         let w = 28.0 + pen.width(name, ink);
-        pen.hit(Rect::new(x - 4.0, top, w + 8.0, 40.0), which);
-        pen.check(Rect::new(x, top + 10.0, 20.0, 20.0), 2.0, v.prefs.uploads[i]);
-        pen.text(name, x + 28.0, top + 8.0 + base(24.0, size), Align::Left, ink);
+        pen.hit(Rect::new(x - 4.0, top, w + 8.0, step), which);
+        pen.check(Rect::new(x, top + step / 2.0 - 10.0, 20.0, 20.0), 2.0, v.prefs.uploads[i]);
+        pen.text(name, x + 28.0, top + (step - 24.0) / 2.0 + base(24.0, size), Align::Left, ink);
     }
 }
 
@@ -263,8 +271,9 @@ fn friends(pen: &mut Pen, row: f32, link: Option<Link>, failed: bool, from: f32)
     pen.ell(&text, right - 52.0, row + 12.0 + base(24.0, 14.0), (right - 52.0 - from).max(0.0), Align::Right, (14.0, 400, color));
 }
 
-/// 游戏目录: the installs found; with more than one, a click picks the one to follow. Under them a row that picks a
-/// folder by hand (the China server's and Lesta's clients are not found by themselves).
+/// 游戏目录: the installs found; every listed row is clickable (with more than one to switch, and with one to wake
+/// a stopped backend). Under them a row that picks a folder by hand (the China server's and Lesta's clients are not
+/// found by themselves).
 fn games(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let many = d.games.len() > 1;
     let top = pen.heading(y, "游戏目录", if many { "找到多个，点一下换" } else { "" });
@@ -291,9 +300,7 @@ fn games(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             pen.hairline(left, row - pen.hair, right - left);
         }
         let rect = Rect::new(left, row, right - left, 60.0);
-        if many {
-            pen.hit(rect, Hit::Game(i));
-        }
+        pen.hit(rect, Hit::Game(i));
         pen.tip(rect, "game_dir");
         let room = right - left - 16.0 - 52.0;
         pen.ell(&g.path, left + 16.0, row + 8.0 + base(24.0, 16.0), room, Align::Left, (16.0, 400, INK));

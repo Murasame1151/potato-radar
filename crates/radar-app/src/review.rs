@@ -195,7 +195,8 @@ impl Review {
         let i = self.decided?;
         let (s, name) = (self.stages.get(i)?, STAGES.get(i)?);
         let moved = s.p1 - s.p0;
-        let title = match (self.won(), self.against.and_then(|a| Some((self.stages.get(a)?, STAGES.get(a)?)))) {
+        // a turn is told only when the fall (or rise) it turned came before it
+        let title = match (self.won(), self.against.filter(|&a| a < i).and_then(|a| Some((self.stages.get(a)?, STAGES.get(a)?)))) {
             (Some(true), Some((a, was))) => format!("{was}掉了{}个点，{name}翻回来", points(a.p0 - a.p1).trim_start_matches(['+', '−'])),
             (Some(false), Some((a, was))) => format!("{was}涨了{}个点，{name}被翻盘", points(a.p1 - a.p0).trim_start_matches(['+', '−'])),
             (Some(true), None) => format!("赢在{name}"),
@@ -233,7 +234,13 @@ impl Review {
     fn delivered_line(&self, b: &Battle, zh: bool) -> Option<Line> {
         let d = self.delivered.as_ref()?;
         let all = |x: [u32; 2]| if x[0] == x[1] { "都打出来了".to_string() } else { format!("兑现{}个", x[0]) };
-        let title = format!("我方前{}{}，敌方{}", d.ours[1], all(d.ours), all(d.theirs));
+        // the enemy's count said too when it is not ours (fewer of them have open stats)
+        let theirs = match d.theirs {
+            x if x[1] == d.ours[1] => all(x),
+            [n, of] if n == of => format!("前{of}都打出来了"),
+            [n, of] => format!("前{of}兑现{n}个"),
+        };
+        let title = format!("我方前{}{}，敌方{}", d.ours[1], all(d.ours), theirs);
         let detail = d.wasted.and_then(|(account, ally, ratio)| {
             let p = b.player(account)?;
             let who = if p.is_self { "你".to_string() } else { format!("{} {}", if ally { "我方" } else { "敌方" }, p.ship_name(zh)) };

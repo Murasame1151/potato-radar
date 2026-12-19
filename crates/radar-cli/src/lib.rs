@@ -13,14 +13,17 @@
 //!   GET /history/<id>/curve -> [[sec, p], ...]; /history/<id>/players -> every player's damage, sinking and
 //!                   战犯 mark at the end (204 when the log has none). Damage is what the client saw, then the
 //!                   real one (`exact`) as soon as the finished replay is there; /live gets that as a last line
-//!   GET /recent -> the player's recent random battles, from recent.jsonl after taking in new replays:
-//!                   {summary: {periods, days, verdicts}, battles: {id: the card row with its verdict},
-//!                   ships: {id: {name, tier, kind, nation}}, now, syncing} (local time; empty battles before the
-//!                   first). Never waits for a sync: while one runs it answers from the rows so far, `syncing: true`
+//!   GET /recent -> the player's recent random, ranked and clan battles, from recent.jsonl after taking in new replays:
+//!                   {summary: {periods, days, verdicts}, summaries: {pvp?, ranked?, clan?},
+//!                   battles: {id: the card row with its mode and verdict ("" for clan)},
+//!                   ships: {id: {name, tier, kind, nation}}, now, syncing} (local time; `summary` stays random only,
+//!                   empty modes may be omitted from `summaries`). Never waits for a sync: while one runs it answers from
+//!                   the rows so far, `syncing: true`
 //!                   then has `import: {phase: "parse"|"fill", done, total, waiting: [id]}` until it is done
 //!   POST /backup/export, /backup/import (body: the zip's path) -> the user's own records to a zip, and one merged in
 //!   POST /refresh -> asks again, at once, for the players of this battle whose lookup failed (202; they show
-//!                   as pending in /battle). Only for the app's own page: any other Origin gets 403
+//!                   as pending in /battle). Only for the app's own page: any other Origin, or a request without
+//!                   this run's key (`X-Radar-Key`, from `local-api.key` in the data folder), gets 403
 //! Players whose lookup failed for a passing reason are also asked for again by themselves, 10 s after the
 //! last round ended and at most three times.
 //! Every battle is also kept as %LOCALAPPDATA%\potato-radar\live-log\<yyyymmdd_hhmmss>.jsonl: the battle
@@ -40,16 +43,21 @@
 //! faster than it was played (default 30), then empties it. For trying `watch` without a battle:
 //! `radar-cli watch REPLAY --stream OUT`.
 mod backup;
+mod capture;
 mod feed;
 mod http;
 mod import;
 mod learn;
 mod one_battle;
 mod prune;
+mod refresh;
+mod refresh_build;
 mod serve;
 
 use anyhow::{bail, Context, Result};
 use feed::{LiveFeed, Plans, Poll};
+/// Where the server keeps the key its POSTs need, and the header that carries it (the app's window sends it).
+pub use http::{KEY_FILE, KEY_HEADER};
 use radar_core::plan_a::{self, seat};
 use radar_core::{arena, battle, cache, expected, fetch, game, live, ships, win};
 use std::io::Write;
@@ -84,7 +92,7 @@ pub async fn run() -> Result<()> {
             "--force" => force = true,
             "--pretty" => pretty = true,
             "--stream" => stream = args.next().map(PathBuf::from),
-            "--speed" => speed = args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).context("--speed 要一个正数")?,
+            "--speed" => speed = args.next().and_then(|v| v.parse().ok()).filter(|v: &f64| v.is_finite() && *v >= 0.01).context("--speed 要一个不小于 0.01 的数")?,
             "--port" => port = args.next().and_then(|v| v.parse().ok()).context("--port 要一个端口号")?,
             s if s.starts_with("--") => bail!("未知参数 {s}"),
             _ => files.push(PathBuf::from(a)),
@@ -175,17 +183,30 @@ fn map_id(arena: &arena::Arena) -> &str {
     arena.map_name.as_deref().unwrap_or_default().trim_start_matches("spaces/")
 }
 
+fn battle_plan(arena: &arena::Arena, region: game::Region, opts: fetch::Options, cache: &cache::PlayerCache, force: bool) -> fetch::Plan {
+    let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+    let mut plan = cache.plan(region, &names, opts, if force { 0 } else { cache::FRESH_SECS });
+    plan.mark_bots(arena);
+    plan
+}
+
 /// Arena file -> battle view: ship catalogue, expected values and player stats (cached), then the scores.
 /// `with_win` adds the pre-battle win rate.
 async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch::Options, force: bool, with_win: bool) -> Result<(arena::Arena, battle::BattleView)> {
     let arena = arena::read_arena(file)?;
     let clients = fetch::Clients::new()?;
-    let mut catalog = ships::Catalog::load(Some(data.join("ships-extra.json")));
+    let mut catalog = ships::Catalog::load_for(Some(data.join("ships-extra.json")), arena.lesta());
     let mut players = cache::PlayerCache::load(Some(data.join("players.json")));
     let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
-    let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+    let plan = battle_plan(&arena, region, opts, &players, force);
     let expected_file = data.join("expected.json");
-    let (filled, expected, raws) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file), cache::fetch_cached(&clients, region, &names, opts, &mut players, force));
+    let fetch_raws = async {
+        let mut raws = plan.players.clone();
+        fetch::fetch_progressive(&clients, region, &plan, opts, |i, update| raws[i].apply(update)).await;
+        players.store(region, &plan, &raws, opts, true);
+        raws
+    };
+    let (filled, expected, raws) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file), fetch_raws);
     let expected = completed(filled, expected);
     if let Err(e) = players.save() {
         eprintln!("玩家缓存保存失败: {e:#}");
@@ -200,7 +221,8 @@ async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch
 
 fn simulate(replay: &Path, out: &Path, speed: f64) -> Result<()> {
     const BURST_S: f32 = 2.0; // the game appends about every 2 s of play
-    let (_, stream) = live::replay::read(replay)?;
+    // as the game writes it: `watch` renumbers a Lesta stream itself
+    let (_, stream) = live::replay::read_raw(replay)?;
     let mut file = std::fs::File::create(out)?;
     let (mut pos, mut written, mut due) = (0, 0, BURST_S);
     while let Some(p) = live::replay::next_packet(&stream, &mut pos) {
@@ -217,3 +239,73 @@ fn simulate(replay: &Path, out: &Path, speed: f64) -> Result<()> {
     file.set_len(0)?;
     Ok(())
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battle_plan_marks_key_bots_in_event_and_keeps_humans() {
+        let event_arena = arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_SNIPER_ME","relation":0,"shipId":1},{"id":2,"name":"IDS_BER_TR_1","relation":2,"shipId":1},{"id":3,"name":"IDS_OP_CONVOY_FLAGSHIP","relation":2,"shipId":1},{"id":4,"name":":Bot:","relation":2,"shipId":1},{"id":5,"name":"IDS_SNIPER_ALLY","relation":1,"shipId":1},{"id":6,"name":"IDS_SNIPER_ME","relation":2,"shipId":1}],"matchGroup":"event","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut cache = cache::PlayerCache::load(None);
+        let seed_plan = cache.plan(game::Region::Asia, &["IDS_SNIPER_ME".to_string(), "IDS_SNIPER_ALLY".to_string()], fetch::Options::default(), cache::KEEP_SECS);
+        cache.store(
+            game::Region::Asia,
+            &seed_plan,
+            &[
+                fetch::RawPlayer {
+                    account_id: Some("11111".into()),
+                    status: fetch::Status::Ready,
+                    ..fetch::RawPlayer::new("IDS_SNIPER_ME")
+                },
+                fetch::RawPlayer {
+                    account_id: Some("12345".into()),
+                    status: fetch::Status::Ready,
+                    ..fetch::RawPlayer::new("IDS_SNIPER_ALLY")
+                },
+            ],
+            fetch::Options::default(),
+            true,
+        );
+
+        let plan = battle_plan(&event_arena, game::Region::Asia, fetch::Options::default(), &cache, false);
+        // Seat 0 (IDS_SNIPER_ME, relation 0, cached): exempted purely by own-seat relation == 0.
+        assert_eq!(plan.players[0].status, fetch::Status::Ready);
+        assert_eq!(plan.players[0].account_id.as_deref(), Some("11111"));
+        for i in 1..=3 {
+            assert_eq!(plan.players[i].status, fetch::Status::Bot, "seat {i} must be marked Bot");
+            assert!(!plan.need_stats[i] && !plan.need_extras[i] && plan.players[i].pending.is_empty());
+        }
+        // Seat 4 (IDS_SNIPER_ALLY, relation 1, cached without this battle's roster proof): marked Bot, not exempted by players.json.
+        assert_eq!(plan.players[4].status, fetch::Status::Bot);
+        assert!(plan.players[4].account_id.is_none());
+        assert!(!plan.need_stats[4] && !plan.need_extras[4] && plan.players[4].pending.is_empty());
+        // Seat 5 (IDS_SNIPER_ME, relation 2, same name as cached self): marked Bot, not exempted by self's cache or name.
+        assert_eq!(plan.players[5].status, fetch::Status::Bot);
+        assert!(plan.players[5].account_id.is_none());
+        assert!(!plan.need_stats[5] && !plan.need_extras[5] && plan.players[5].pending.is_empty());
+
+        // Uncached own seat with key-bot name is also exempted by relation == 0.
+        let uncached_me_arena = arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_BER_TR_1","relation":0,"shipId":1},{"id":2,"name":"IDS_BER_TR_1","relation":2,"shipId":1}],"matchGroup":"event","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let uncached_plan = battle_plan(&uncached_me_arena, game::Region::Asia, fetch::Options::default(), &cache::PlayerCache::load(None), false);
+        assert_ne!(uncached_plan.players[0].status, fetch::Status::Bot);
+        assert!(uncached_plan.need_stats[0]);
+        assert_eq!(uncached_plan.players[1].status, fetch::Status::Bot);
+
+        let pvp_arena = arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_SNIPER","relation":0,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let pvp_cache = cache::PlayerCache::load(None);
+        let pvp_plan = battle_plan(&pvp_arena, game::Region::Asia, fetch::Options::default(), &pvp_cache, false);
+        assert_ne!(pvp_plan.players[0].status, fetch::Status::Bot);
+        assert!(pvp_plan.need_stats[0]);
+    }
+}
+
+#[cfg(test)] mod phase2_tests;

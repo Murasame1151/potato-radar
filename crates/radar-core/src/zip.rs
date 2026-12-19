@@ -1,5 +1,6 @@
 //! in one pass and read back through the central directory. Written here rather than taken from a crate: flate2 is
 //! already in for the replays, and the container itself is three kinds of record.
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use anyhow::{anyhow, bail, Result};
@@ -13,6 +14,8 @@ const FLAG_UTF8: u16 = 0x0800;
 const METHOD_STORE: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
 const VERSION: u16 = 20;
+/// The largest entry `Archive::read` inflates; a backup's biggest file and the update's exe are far below it.
+const MAX_ENTRY: u64 = 256 << 20;
 
 struct CentralEntry {
     name: String,
@@ -42,8 +45,9 @@ impl<W: Write> Writer<W> {
     /// Adds one file. `name` uses '/' separators and is UTF-8 (general purpose flag bit 11 set).
     /// Deflate (method 8) unless that is not smaller than the data, then stored (method 0). An empty file is stored.
     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        // shortcut: no zip64, an archive past 4 GB or 65,535 entries is refused; add zip64 records if backups ever get there
-        if self.entries.len() >= u16::MAX as usize || name.len() > u16::MAX as usize {
+        // shortcut: no zip64, an archive past 4 GB or 65,534 entries is refused; add zip64 records if backups ever get there
+        // (65,535 in the end record is zip64's mark, which `Archive::open` refuses)
+        if self.entries.len() >= u16::MAX as usize - 1 || name.len() > u16::MAX as usize {
             bail!("备份太大，zip 装不下");
         }
         let uncomp_size = checked_u32(data.len() as u64)?;
@@ -173,7 +177,13 @@ impl<R: Read + Seek> Archive<R> {
         let mut cd = vec![0u8; cd_size as usize];
         file.read_exact(&mut cd)?;
 
+        // no more entries than the directory has room for: a forged count does not reserve memory (Gemini review
+        // 2026-12-18, a zip from an untrusted mirror)
+        if usize::from(total_entries) * 46 > cd.len() {
+            bail!("truncated central directory");
+        }
         let mut entries = Vec::with_capacity(usize::from(total_entries));
+        let mut offsets = HashSet::with_capacity(usize::from(total_entries));
         let mut cur = 0usize;
         for _ in 0..total_entries {
             if cur + 46 > cd.len() {
@@ -187,6 +197,9 @@ impl<R: Read + Seek> Archive<R> {
             let (comp_size, uncomp_size, local_offset) = (u32_le(&h[20..24]), u32_le(&h[24..28]), u32_le(&h[42..46]));
             if [comp_size, uncomp_size, local_offset].contains(&u32::MAX) {
                 bail!("zip64 entry fields are not supported");
+            }
+            if !offsets.insert(local_offset) {
+                bail!("zip entries share a local header");
             }
             let name_len = usize::from(u16_le(&h[28..30]));
             let extra_len = usize::from(u16_le(&h[30..32]));
@@ -220,16 +233,26 @@ impl<R: Read + Seek> Archive<R> {
         if e.flags & FLAG_ENCRYPTED != 0 {
             bail!("encrypted zip entries are not supported: {name}");
         }
+        // a few-MB zip bomb may declare up to 4 GiB: refuse before inflating rather than allocate it
+        if u64::from(e.uncomp_size) > MAX_ENTRY {
+            bail!("zip entry too large: {name}");
+        }
         self.file.seek(SeekFrom::Start(u64::from(e.local_offset)))?;
         let mut lh = [0u8; 30];
         self.file.read_exact(&mut lh)?;
         if u32_le(&lh[0..4]) != LOCAL_SIG {
             bail!("invalid local file header signature");
         }
-        let skip = u64::from(u16_le(&lh[26..28])) + u64::from(u16_le(&lh[28..30]));
-        let data_start = u64::from(e.local_offset) + 30 + skip;
+        let name_len = usize::from(u16_le(&lh[26..28]));
+        let extra_len = u64::from(u16_le(&lh[28..30]));
+        let data_start = u64::from(e.local_offset) + 30 + name_len as u64 + extra_len;
         if data_start.checked_add(u64::from(e.comp_size)).is_none_or(|end| end > self.file_len) {
             bail!("zip entry data exceeds file length: {name}");
+        }
+        let mut local_name = vec![0u8; name_len];
+        self.file.read_exact(&mut local_name)?;
+        if String::from_utf8_lossy(&local_name) != e.name {
+            bail!("zip local header name mismatch: {name}");
         }
         self.file.seek(SeekFrom::Start(data_start))?;
         let mut comp = vec![0u8; e.comp_size as usize];
@@ -328,6 +351,14 @@ mod tests {
         assert!(ar.read("a.txt").is_err());
 
         assert!(Archive::open(Cursor::new(&bytes[..bytes.len() - 5])).is_err());
+
+        // an end record alone, claiming 65534 entries in an empty directory: refused before anything is reserved
+        let mut forged = b"PK\x05\x06\0\0\0\0".to_vec();
+        forged.extend(65534u16.to_le_bytes());
+        forged.extend(65534u16.to_le_bytes());
+        forged.extend([0u8; 10]);
+        let err = Archive::open(Cursor::new(forged)).err().unwrap();
+        assert!(err.to_string().contains("truncated central directory"), "{err}");
     }
 
     #[test]

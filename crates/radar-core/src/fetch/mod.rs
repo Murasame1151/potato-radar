@@ -1,12 +1,15 @@
 //! Player lookup the way ApeRadar 2.1.0 does it: vortex for each player's account id, stats, karma and ships,
 //! with the public API as the fallback (ApeRadar's older `wgGroup`). Unlike ApeRadar every ship is fetched (PR and
 //! average tier need them), and seven-day stats optionally come from Yuyuko.
+mod evidence;
 mod full;
 mod parse;
 mod progressive;
 pub mod ranked;
 mod requests;
 
+pub use evidence::{DeepRefresh, Evidence};
+pub(crate) use evidence::CacheHint;
 pub use full::{fetch_clan_infos, fetch_full_inputs, FullFetch, FULL_TRIES};
 pub use parse::{parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_wg_clan_account, parse_wg_ships};
 pub use progressive::fetch_progressive;
@@ -43,9 +46,11 @@ pub struct Recent {
     pub pr: Option<f64>,
 }
 
-/// One account's Yuyuko seven-day stats, asked for when the user opens his row (`cache::seven_days`).
-pub async fn seven_days(region: crate::game::Region, id: &str) -> Result<Option<Recent>> {
-    requests::yuyuko_recent(&Http::new(ApiConfig::default())?, region, id).await
+/// One account's Yuyuko seven-day stats, asked for when the user opens his row (`cache::seven_days`), with Yuyuko's
+/// whole answer for the shared cache.
+pub async fn seven_days(region: crate::game::Region, id: &str) -> Result<(Option<Recent>, Value)> {
+    let v = requests::yuyuko_answer(&Http::new(ApiConfig::default())?, region, id).await?;
+    Ok((parse::parse_recent(&v), v))
 }
 
 pub use radar_model_sys::{ClanInfo, DeepStats, PlayerClan};
@@ -75,6 +80,9 @@ pub struct RawPlayer {
     /// The stats lookup failed for a reason that may pass by itself (`Refetch` asks again). Never stored.
     #[serde(skip)]
     pub transient: bool,
+    /// In-memory provenance for the research pack only.
+    #[serde(skip)]
+    pub evidence: Evidence,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -105,6 +113,7 @@ pub enum Update {
         karma: Option<i64>,
         recent: Option<Option<Recent>>,
         deep: Option<DeepStats>,
+        deep_refresh: Option<DeepRefresh>,
         clan: Option<PlayerClan>,
     },
 }
@@ -112,8 +121,8 @@ pub enum Update {
 impl RawPlayer {
     /// Nothing fetched yet: a name, and whether it is one of the game's bots.
     pub fn new(name: &str) -> Self {
-        let status = if name.starts_with(':') { Status::Bot } else { Status::Unavailable };
-        Self { name: name.into(), account_id: None, status, error: None, overall: Combat::default(), solo: Combat::default(), ships: HashMap::new(), karma: None, recent: None, deep: None, clan: None, base_xp: None, pending: Vec::new(), transient: false }
+        let status = if crate::arena::is_bot_name(name) { Status::Bot } else { Status::Unavailable };
+        Self { name: name.into(), account_id: None, status, error: None, overall: Combat::default(), solo: Combat::default(), ships: HashMap::new(), karma: None, recent: None, deep: None, clan: None, base_xp: None, pending: Vec::new(), transient: false, evidence: Evidence::default() }
     }
 
     pub fn waits(&self, what: &str) -> bool {
@@ -123,18 +132,29 @@ impl RawPlayer {
     pub fn apply(&mut self, update: Update) {
         match update {
             // extras may have landed first: they are not part of the stats lookup, keep them
-            Update::Stats(fresh) => {
+            Update::Stats(mut fresh) => {
                 let pending = self.pending.iter().filter(|p| *p != "stats").cloned().collect();
                 let karma = if fresh.status == Status::Hidden { None } else { fresh.karma.or(self.karma) };
+                if fresh.status != Status::Hidden && fresh.deep.is_none() && self.deep.is_some() {
+                    fresh.evidence.carry_deep(&mut self.evidence);
+                }
                 let deep = if fresh.status == Status::Hidden { fresh.deep } else { fresh.deep.or(self.deep.take()) };
                 let clan = fresh.clan.or(self.clan.take());
-                // the public API's answer has no base experience: keep the one vortex gave before
-                let base_xp = if fresh.status == Status::Hidden { None } else { fresh.base_xp.or(self.base_xp) };
+                // the public API's answer has no base experience: keep the one vortex gave before, while it is a total
+                // over the same battles
+                let kept = self.base_xp.filter(|_| self.overall.battles == fresh.overall.battles);
+                if fresh.status != Status::Hidden && fresh.base_xp.is_none() && kept.is_some() {
+                    fresh.evidence.carry_xp(&self.evidence);
+                }
+                let base_xp = if fresh.status == Status::Hidden { None } else { fresh.base_xp.or(kept) };
                 *self = RawPlayer { karma, recent: self.recent.take(), deep, clan, base_xp, pending, ..fresh };
             }
-            Update::Extras(karma, recent) => self.apply(Update::ExtrasFull { karma, recent, deep: None, clan: None }),
-            Update::ExtrasFull { karma, recent, deep, clan } => {
+            Update::Extras(karma, recent) => self.apply(Update::ExtrasFull { karma, recent, deep: None, deep_refresh: None, clan: None }),
+            Update::ExtrasFull { karma, recent, deep, deep_refresh, clan } => {
                 (self.karma, self.recent) = (karma.or(self.karma), recent.unwrap_or(self.recent.take()));
+                if deep.is_some() {
+                    self.evidence.set_refresh(deep_refresh);
+                }
                 self.deep = deep.or(self.deep.take());
                 self.clan = clan.or(self.clan.take());
                 self.pending.retain(|p| p != "extras");
@@ -148,7 +168,7 @@ impl RawPlayer {
         let taken = match &update {
             Update::Stats(fresh) => matches!(fresh.status, Status::Ready | Status::Hidden),
             Update::Extras(karma, recent) => karma.is_some() || recent.is_some(),
-            Update::ExtrasFull { karma, recent, deep, clan } => karma.is_some() || recent.is_some() || deep.is_some() || clan.is_some(),
+            Update::ExtrasFull { karma, recent, deep, clan, .. } => karma.is_some() || recent.is_some() || deep.is_some() || clan.is_some(),
         };
         if taken {
             self.apply(update);
@@ -192,6 +212,10 @@ impl RawPlayer {
             (self.overall, self.solo, self.status) = (parse_combat(&stats["pvp"]), parse_combat(&stats["pvp_solo"]), Status::Ready);
             self.base_xp = stats["pvp"]["original_exp"].as_u64();
             self.karma = karma_of(account).filter(|_| opts.karma);
+        } else if relay_proto::vortex::is_zero_pvp_account(account) {
+            (self.overall, self.solo, self.status) = (Combat::default(), Combat::default(), Status::Ready);
+            self.base_xp = None;
+            self.karma = karma_of(account).filter(|_| opts.karma);
         } else {
             return false;
         }
@@ -216,14 +240,84 @@ pub struct Plan {
     pub need_stats: Vec<bool>,
     /// Seven-day stats (Yuyuko), and karma for players whose stats are already here.
     pub need_extras: Vec<bool>,
+    /// Seats whose positive account id was proven by this battle's replay roster (`Plan::know`).
+    /// Cached `players.json` ids alone must not exempt key-named bot seats in `mark_bots`.
+    pub(crate) roster_human: Vec<bool>,
+    /// The ship each seat plays in this battle (`Plan::know`); empty when unknown.
+    pub(crate) ship_ids: Vec<Option<u64>>,
+    /// A refresh's per-ship stats from before (`Plan::refresh`): vortex is asked for the account and the one ship of
+    /// `ship_ids` only, the rest kept when the totals add up (`relay_proto::check::merge_single_ship`).
+    pub(crate) bases: Vec<Option<HashMap<String, Combat>>>,
+}
+
+/// Marks a seat as a game-spawned bot and clears any fetch flags/errors.
+fn mark_as_bot(p: &mut RawPlayer, need_stats: &mut bool, need_extras: &mut bool) {
+    *p = RawPlayer { status: Status::Bot, ..RawPlayer::new(&p.name) };
+    *need_stats = false;
+    *need_extras = false;
+}
+
+fn has_positive_account_id(p: &RawPlayer) -> bool {
+    p.account_id.as_deref().and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|id| id > 0)
 }
 
 impl Plan {
-    /// Account ids from the replay's roster (`live::accounts`): who is in it is looked up by id, without the name search.
-    pub fn know(&mut self, ids: &HashMap<String, i64>) {
-        for p in &mut self.players {
-            if let Some(id) = ids.get(&p.name) {
+    /// Account ids from the replay's roster (`live::replay::accounts`), applied per seat against `arena.vehicles`:
+    /// - Own seat (`relation == 0`) is never marked as a bot on a same-named bot's id <= 0.
+    /// - A seat flagged by `arena.bot_vehicle` only accepts a positive human id if no bot entry shares that name
+    ///   (and never for `:` bots).
+    /// - Other seats set `account_id` on a positive id, else mark bot on `has_bot`.
+    pub fn know(&mut self, arena: &crate::arena::Arena, ids: &HashMap<String, crate::live::replay::RosterAccount>) {
+        self.roster_human.resize(self.players.len(), false);
+        self.ship_ids = arena.vehicles.iter().map(|v| v.ship_id.parse().ok()).collect();
+        for (i, (((p, need_stats), need_extras), v)) in self
+            .players
+            .iter_mut()
+            .zip(&mut self.need_stats)
+            .zip(&mut self.need_extras)
+            .zip(&arena.vehicles)
+            .enumerate()
+        {
+            let Some(entry) = ids.get(&v.name) else { continue };
+            if v.relation == 0 {
+                if let Some(id) = entry.human.filter(|&id| id > 0) {
+                    p.account_id = Some(id.to_string());
+                    self.roster_human[i] = true;
+                }
+            } else if arena.bot_vehicle(v) {
+                if v.is_bot() || entry.has_bot {
+                    mark_as_bot(p, need_stats, need_extras);
+                    self.roster_human[i] = false;
+                } else if let Some(id) = entry.human.filter(|&id| id > 0) {
+                    p.account_id = Some(id.to_string());
+                    self.roster_human[i] = true;
+                }
+            } else if let Some(id) = entry.human.filter(|&id| id > 0) {
                 p.account_id = Some(id.to_string());
+                self.roster_human[i] = true;
+            } else if entry.has_bot {
+                mark_as_bot(p, need_stats, need_extras);
+                self.roster_human[i] = false;
+            }
+        }
+    }
+
+    /// Marks seats matching `arena.bot_vehicle` as `Status::Bot` (clearing `need_stats`, `need_extras`, and `pending`)
+    /// unless this battle's replay roster (`Plan::know`) proved a positive human `account_id` (and never for `:` bots).
+    /// Cached `players.json` entries alone do not exempt key-named bot seats.
+    pub fn mark_bots(&mut self, arena: &crate::arena::Arena) {
+        for (i, (((p, need_stats), need_extras), v)) in self
+            .players
+            .iter_mut()
+            .zip(&mut self.need_stats)
+            .zip(&mut self.need_extras)
+            .zip(&arena.vehicles)
+            .enumerate()
+        {
+            p.evidence.ship_id = evidence::positive_id(&v.ship_id);
+            let roster_proven = self.roster_human.get(i).copied().unwrap_or(false) && has_positive_account_id(p);
+            if v.relation != 0 && arena.bot_vehicle(v) && (v.is_bot() || !roster_proven) {
+                mark_as_bot(p, need_stats, need_extras);
             }
         }
     }
@@ -242,9 +336,21 @@ impl Plan {
         let need_stats: Vec<bool> = self.players.iter().zip(&self.need_stats).map(|(p, fetched)| !fetched && p.status != Status::Bot).collect();
         let need_extras = need_stats.iter().zip(&self.need_extras).map(|(need, asked)| *need && opts.yuyuko && !asked).collect();
         // Only the account id is carried over: with the cached numbers in it, the public-API fallback would take them
-        // for half an answer of its own and fetch just the other half.
-        let players = self.players.iter().map(|p| RawPlayer { account_id: p.account_id.clone(), ..RawPlayer::new(&p.name) }).collect();
-        need_stats.contains(&true).then_some(Plan { players, need_stats, need_extras })
+        // for half an answer of its own and fetch just the other half. Keep `Status::Bot` for key/roster bots too.
+        let players: Vec<RawPlayer> = self
+            .players
+            .iter()
+            .map(|p| {
+                let mut r = RawPlayer { account_id: p.account_id.clone(), ..RawPlayer::new(&p.name) };
+                r.evidence.ship_id = p.evidence.ship_id;
+                if p.status == Status::Bot {
+                    r.status = Status::Bot;
+                }
+                r
+            })
+            .collect();
+        let bases = self.players.iter().zip(&need_stats).map(|(p, need)| (*need && p.status == Status::Ready && !p.ships.is_empty()).then(|| p.ships.clone())).collect();
+        need_stats.contains(&true).then_some(Plan { roster_human: vec![false; players.len()], players, need_stats, need_extras, ship_ids: self.ship_ids.clone(), bases })
     }
 }
 
@@ -291,7 +397,7 @@ impl Refetch {
             for ((p, stats), extras) in players.iter_mut().zip(&need_stats).zip(&need_extras) {
                 p.pending.extend(needs(*stats, *extras));
             }
-            Plan { players, need_stats, need_extras }
+            Plan { roster_human: vec![false; players.len()], players, need_stats, need_extras, ship_ids: vec![], bases: vec![] }
         })
     }
 }
@@ -351,7 +457,7 @@ pub(crate) mod tests {
 
     #[test]
     fn updates_fill_a_row_in_either_order() {
-        let plan = Plan { players: vec![RawPlayer::new("Abc"), RawPlayer::new(":Bot:")], need_stats: vec![true, false], need_extras: vec![true, false] }.marked();
+        let plan = Plan { players: vec![RawPlayer::new("Abc"), RawPlayer::new(":Bot:")], need_stats: vec![true, false], need_extras: vec![true, false], roster_human: vec![false, false], ship_ids: vec![], bases: vec![] }.marked();
         assert_eq!(plan.players[0].pending, ["stats", "extras"]);
         assert!(plan.players[1].pending.is_empty());
         let ready = RawPlayer { status: Status::Ready, account_id: Some("1".into()), ..RawPlayer::new("Abc") };
@@ -506,5 +612,271 @@ pub(crate) mod tests {
 
         p.error = Some("战绩服务返回了未知内容".into());
         assert_eq!(p.failure_reason(), "other");
+    }
+
+    #[test]
+    fn raw_player_new_marks_only_colon_bots() {
+        assert_eq!(RawPlayer::new(":Bot:").status, Status::Bot);
+        assert_eq!(RawPlayer::new(" :Moore: ").status, Status::Bot);
+        assert_eq!(RawPlayer::new("IDS_OP_10_EN_0101").status, Status::Unavailable);
+        assert_eq!(RawPlayer::new("IDS_BER_TR_1").status, Status::Unavailable);
+        assert_eq!(RawPlayer::new("IDS_SNIPER").status, Status::Unavailable);
+    }
+
+    #[test]
+    fn plan_know_zero_account_marks_bot_and_refresh_keeps_bot() {
+        let arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"CachedHuman","relation":1,"shipId":1},{"id":2,"name":"RosterZeroBot","relation":2,"shipId":1},{"id":3,"name":"RosterNegBot","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut plan = Plan {
+            players: vec![
+                RawPlayer { account_id: Some("10".into()), status: Status::Ready, ships: HashMap::from([("7".into(), Combat { battles: 3, ..Default::default() })]), ..RawPlayer::new("CachedHuman") },
+                RawPlayer::new("RosterZeroBot"),
+                RawPlayer::new("RosterNegBot"),
+            ],
+            need_stats: vec![false, true, true],
+            need_extras: vec![false, true, true],
+            roster_human: vec![false; 3],
+            ship_ids: vec![],
+            bases: vec![],
+        }
+        .marked();
+        plan.know(
+            &arena,
+            &HashMap::from([
+                ("RosterZeroBot".to_string(), crate::live::replay::RosterAccount { human: None, has_bot: true }),
+                ("RosterNegBot".to_string(), crate::live::replay::RosterAccount { human: None, has_bot: true }),
+            ]),
+        );
+
+        assert_eq!((plan.players[1].status, plan.players[1].account_id.as_deref(), plan.need_stats[1], plan.need_extras[1]), (Status::Bot, None, false, false));
+        assert!(plan.players[1].pending.is_empty());
+        assert_eq!((plan.players[2].status, plan.players[2].account_id.as_deref(), plan.need_stats[2], plan.need_extras[2]), (Status::Bot, None, false, false));
+        assert!(plan.players[2].pending.is_empty());
+
+        let refresh = plan.refresh(Options::default()).unwrap();
+        assert_eq!(refresh.need_stats, [true, false, false]);
+        assert_eq!(refresh.need_extras, [false, false, false]);
+        assert_eq!(refresh.players[1].status, Status::Bot);
+        assert_eq!(refresh.players[2].status, Status::Bot);
+        // the cached row's ships and the ship it plays now go along, for the one-ship refresh
+        assert_eq!(refresh.ship_ids, [Some(1), Some(1), Some(1)]);
+        assert_eq!(refresh.bases.iter().map(|b| b.as_ref().map(|s| s["7"].battles)).collect::<Vec<_>>(), [Some(3), None, None]);
+    }
+
+    #[test]
+    fn plan_know_zero_clears_cached_stats_karma_and_recent() {
+        let arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"SharedName","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let cached = RawPlayer {
+            account_id: Some("999".into()),
+            status: Status::Ready,
+            error: Some("stale".into()),
+            overall: Combat { battles: 100, wins: 55, ..Default::default() },
+            solo: Combat { battles: 40, wins: 22, ..Default::default() },
+            ships: HashMap::from([("123".into(), Combat { battles: 10, wins: 6, ..Default::default() })]),
+            karma: Some(12),
+            recent: Some(Recent { days: 3, battles: 15, win_rate: 60.0, avg_damage: 75000.0, pr: Some(1800.0) }),
+            base_xp: Some(1500),
+            transient: true,
+            ..RawPlayer::new("SharedName")
+        };
+        let mut plan = Plan { players: vec![cached], need_stats: vec![false], need_extras: vec![true], roster_human: vec![false], ship_ids: vec![], bases: vec![] }.marked();
+        plan.know(&arena, &HashMap::from([("SharedName".to_string(), crate::live::replay::RosterAccount { human: None, has_bot: true })]));
+
+        let p = &plan.players[0];
+        assert_eq!(p.name, "SharedName");
+        assert_eq!(p.status, Status::Bot);
+        assert!(p.account_id.is_none());
+        assert!(p.error.is_none() && !p.transient && p.pending.is_empty());
+        assert_eq!(p.overall.battles, 0);
+        assert_eq!(p.solo.battles, 0);
+        assert!(p.ships.is_empty());
+        assert!(p.karma.is_none() && p.recent.is_none() && p.deep.is_none() && p.clan.is_none() && p.base_xp.is_none());
+        assert!(!plan.need_stats[0] && !plan.need_extras[0]);
+    }
+
+    #[test]
+    fn event_plan_keeps_ids_sniper_with_positive_id_and_marks_unidentified_key_bots() {
+        let event_arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_SNIPER","relation":1,"shipId":1},{"id":2,"name":"IDS_BER_TR_1","relation":2,"shipId":1},{"id":3,"name":"IDS_OP_10_EN_0101","relation":2,"shipId":1},{"id":4,"name":" :Moore: ","relation":2,"shipId":1}],"matchGroup":"event","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let make_plan = || {
+            Plan {
+                players: event_arena.vehicles.iter().map(|v| RawPlayer::new(&v.name)).collect(),
+                need_stats: vec![true; 4],
+                need_extras: vec![true; 4],
+                roster_human: vec![false; 4],
+                ship_ids: vec![],
+                bases: vec![],
+            }
+            .marked()
+        };
+
+        // Positive roster account id proves IDS_SNIPER is human even in an event battle.
+        let mut plan = make_plan();
+        plan.know(
+            &event_arena,
+            &HashMap::from([
+                ("IDS_SNIPER".to_string(), crate::live::replay::RosterAccount { human: Some(12345), has_bot: false }),
+                ("IDS_BER_TR_1".to_string(), crate::live::replay::RosterAccount { human: None, has_bot: true }),
+            ]),
+        );
+        plan.mark_bots(&event_arena);
+        assert_ne!(plan.players[0].status, Status::Bot);
+        assert_eq!(plan.players[0].account_id.as_deref(), Some("12345"));
+        assert!(plan.need_stats[0]);
+        for i in 1..=3 {
+            assert_eq!(plan.players[i].status, Status::Bot, "seat {i} should be Bot");
+            assert!(!plan.need_stats[i] && !plan.need_extras[i] && plan.players[i].pending.is_empty());
+        }
+
+        // Without a roster id in an event battle, IDS_SNIPER is treated as a key-named bot (even if cached in players.json).
+        let mut no_id_event = make_plan();
+        no_id_event.players[0].account_id = Some("12345".into());
+        no_id_event.players[0].status = Status::Ready;
+        no_id_event.need_stats[0] = false;
+        no_id_event.mark_bots(&event_arena);
+        assert_eq!(no_id_event.players[0].status, Status::Bot);
+        assert!(no_id_event.players[0].account_id.is_none());
+        assert!(!no_id_event.need_stats[0]);
+
+        // Own seat sharing a key bot's name stays human while enemy seat with that name is marked Bot (Bug 1).
+        let shared_name_arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_BER_TR_1","relation":0,"shipId":1},{"id":2,"name":"IDS_BER_TR_1","relation":2,"shipId":1}],"matchGroup":"event","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let make_shared = || {
+            Plan {
+                players: shared_name_arena.vehicles.iter().map(|v| RawPlayer::new(&v.name)).collect(),
+                need_stats: vec![true; 2],
+                need_extras: vec![true; 2],
+                roster_human: vec![false; 2],
+                ship_ids: vec![],
+                bases: vec![],
+            }
+            .marked()
+        };
+
+        // Case (a): only bot's 0 arrived in roster -> own seat (relation 0) is NOT marked Bot.
+        let mut bot_zero_only = make_shared();
+        bot_zero_only.know(
+            &shared_name_arena,
+            &HashMap::from([("IDS_BER_TR_1".to_string(), crate::live::replay::RosterAccount { human: None, has_bot: true })]),
+        );
+        bot_zero_only.mark_bots(&shared_name_arena);
+        assert_ne!(bot_zero_only.players[0].status, Status::Bot);
+        assert!(bot_zero_only.need_stats[0]);
+        assert_eq!(bot_zero_only.players[1].status, Status::Bot);
+        assert!(!bot_zero_only.need_stats[1]);
+
+        // Case (b): roster has BOTH human 12345 and bot 0 for IDS_BER_TR_1 -> own seat gets 12345, bot seat stays Bot without 12345.
+        let mut both_entries = make_shared();
+        both_entries.know(
+            &shared_name_arena,
+            &HashMap::from([("IDS_BER_TR_1".to_string(), crate::live::replay::RosterAccount { human: Some(12345), has_bot: true })]),
+        );
+        both_entries.mark_bots(&shared_name_arena);
+        assert_ne!(both_entries.players[0].status, Status::Bot);
+        assert_eq!(both_entries.players[0].account_id.as_deref(), Some("12345"));
+        assert!(both_entries.need_stats[0]);
+        assert_eq!(both_entries.players[1].status, Status::Bot);
+        assert!(both_entries.players[1].account_id.is_none());
+        assert!(!both_entries.need_stats[1]);
+
+        // Case (c): players.json already cached IDS_BER_TR_1 with id 12345 -> own seat stays Ready, enemy bot seat is marked Bot (not exempted by cache).
+        let mut cache_hit = Plan {
+            players: vec![
+                RawPlayer { account_id: Some("12345".into()), status: Status::Ready, ..RawPlayer::new("IDS_BER_TR_1") },
+                RawPlayer { account_id: Some("12345".into()), status: Status::Ready, ..RawPlayer::new("IDS_BER_TR_1") },
+            ],
+            need_stats: vec![false, false],
+            need_extras: vec![false, false],
+            roster_human: vec![false, false],
+            ship_ids: vec![],
+            bases: vec![],
+        };
+        cache_hit.mark_bots(&shared_name_arena);
+        assert_eq!(cache_hit.players[0].status, Status::Ready);
+        assert_eq!(cache_hit.players[0].account_id.as_deref(), Some("12345"));
+        assert_eq!(cache_hit.players[1].status, Status::Bot);
+        assert!(cache_hit.players[1].account_id.is_none());
+
+        // In pvp, IDS_SNIPER without a roster id stays a human to be looked up.
+        let pvp_arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"IDS_SNIPER","relation":0,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut pvp_plan = Plan { players: vec![RawPlayer::new("IDS_SNIPER")], need_stats: vec![true], need_extras: vec![true], roster_human: vec![false], ship_ids: vec![], bases: vec![] }.marked();
+        pvp_plan.mark_bots(&pvp_arena);
+        assert_ne!(pvp_plan.players[0].status, Status::Bot);
+        assert!(pvp_plan.need_stats[0]);
+
+        // Own seat (relation == 0) is never marked Bot even if its name starts with ':' (Bug 4).
+        let colon_self_arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":":Self:","relation":0,"shipId":1},{"id":2,"name":":Bot:","relation":2,"shipId":1}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut colon_plan = Plan {
+            players: colon_self_arena.vehicles.iter().map(|v| RawPlayer::new(&v.name)).collect(),
+            need_stats: vec![true; 2],
+            need_extras: vec![true; 2],
+            roster_human: vec![false; 2],
+            ship_ids: vec![],
+            bases: vec![],
+        }
+        .marked();
+        colon_plan.players[0].status = Status::Unavailable;
+        colon_plan.mark_bots(&colon_self_arena);
+        assert_ne!(colon_plan.players[0].status, Status::Bot);
+        assert!(colon_plan.need_stats[0]);
+        assert_eq!(colon_plan.players[1].status, Status::Bot);
+        assert!(!colon_plan.need_stats[1]);
+    }
+
+    #[test]
+    fn read_account_accepts_zero_battle_without_pvp_and_rejects_malformed() {
+        let opts = Options { karma: true, yuyuko: false, mode: Mode::Full };
+        let zero_json = serde_json::json!({
+            "statistics": {
+                "mastery_sign": "…",
+                "mark_of_excellence": {"personal": {}, "division": {}}
+            },
+            "name": "Player_9235170860",
+            "created_at": 1_718_576_136.0,
+            "activated_at": 1_718_576_136.0,
+            "visibility_settings": false
+        });
+        let mut p = RawPlayer::new("Player_9235170860");
+        assert!(p.read_account(&zero_json, opts));
+        assert_eq!(p.status, Status::Ready);
+        assert_eq!(p.overall, Combat::default());
+        assert_eq!(p.solo, Combat::default());
+        assert_eq!(p.base_xp, None);
+        assert_eq!(p.deep, Some(DeepStats { created_at: Some(1_718_576_136), has_pvp: true, ..Default::default() }));
+
+        for bad in [
+            serde_json::json!({"name": "Player_1"}),
+            serde_json::json!({"name": "Player_1", "statistics": null}),
+            serde_json::json!({"name": "Player_1", "statistics": []}),
+            serde_json::json!({"statistics": {}}),
+            serde_json::json!({"name": null, "statistics": {}}),
+            serde_json::json!({"name": "", "statistics": {}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": null}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": []}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": 0}}),
+        ] {
+            let mut r = RawPlayer::new("Player_1");
+            assert!(!r.read_account(&bad, opts), "must reject {bad}");
+            assert_eq!(r.status, Status::Unavailable);
+        }
+
+        let mut hidden = RawPlayer::new("Player_1");
+        assert!(hidden.read_account(&serde_json::json!({"name": "Player_1", "hidden_profile": true}), opts));
+        assert_eq!(hidden.status, Status::Hidden);
     }
 }

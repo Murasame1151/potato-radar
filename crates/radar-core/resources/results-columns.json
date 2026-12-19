@@ -198,5 +198,19 @@
   "killer_db_id": 420,
   "killer_weapon": 422,
   "damage": 438
+ },
+ "26.12": {
+  "len": 124,
+  "hits_main_ap": 206,
+  "raw_exp": 31,
+  "killer_db_id": 37,
+  "killer_weapon": 39,
+  "damage": 127,
+  "alive": 29,
+  "life": 20,
+  "kills": 26,
+  "shots_main": 163,
+  "own_full": true,
+  "full_len": 602
  }
 }

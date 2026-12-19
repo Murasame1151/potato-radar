@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Region {
@@ -89,19 +89,32 @@ pub fn log_region(text: &str) -> Option<Region> {
     re.captures_iter(text).last().and_then(|c| Region::parse(&c[1]))
 }
 
-/// Same order as ApeRadar: a log younger than 24h and preferences.xml must agree.
+/// Reads preferences.xml and clientrunner.log; if both exist and disagree, a log younger than 24h (and not >5 min in
+/// the future) wins when newer than preferences.xml or when preferences.xml is >5 min in the future. Uses
+/// clientrunner.log of any age if preferences has no realm.
 pub fn detect_region(game: &Path) -> Result<Region> {
-    let prefs = read_text(&game.join("preferences.xml"), 2 << 20, false).ok().and_then(|t| preferences_region(&t));
+    let prefs_path = game.join("preferences.xml");
+    let prefs = read_text(&prefs_path, 2 << 20, false).ok().and_then(|t| preferences_region(&t));
     let log_path = game.join("profile").join("clientrunner.log");
-    let fresh = fs::metadata(&log_path)
-        .and_then(|m| m.modified())
-        .map(|t| SystemTime::now().duration_since(t).map(|d| d.as_secs() < 86_400).unwrap_or(true))
-        .unwrap_or(false);
-    let log = if fresh { read_text(&log_path, 256 << 10, true).ok().and_then(|t| log_region(&t)) } else { None };
+    let log = read_text(&log_path, 256 << 10, true).ok().and_then(|t| log_region(&t));
     match (prefs, log) {
-        (Some(a), Some(b)) if a != b => bail!("游戏日志与最近选择的区服不一致，请在设置中手动选择区服"),
+        (Some(p), Some(l)) if p != l => {
+            let now = SystemTime::now();
+            let prefs_time = fs::metadata(&prefs_path).and_then(|m| m.modified()).ok();
+            let log_time = fs::metadata(&log_path).and_then(|m| m.modified()).ok();
+            let max_future = Duration::from_secs(300);
+            let log_fresh = log_time.is_some_and(|lt| match now.duration_since(lt) {
+                Ok(age) => age < Duration::from_secs(86_400),
+                Err(ahead) => ahead.duration() <= max_future,
+            });
+            let log_wins = log_fresh
+                && prefs_time.zip(log_time).is_some_and(|(pt, lt)| {
+                    lt > pt || now.duration_since(pt).is_err_and(|ahead| ahead.duration() > max_future)
+                });
+            Ok(if log_wins { l } else { p })
+        }
         (Some(r), _) | (None, Some(r)) => Ok(r),
-        (None, None) => bail!("无法识别区服，请启动游戏或在设置中手动选择"),
+        (None, None) => bail!("preferences.xml 里没有区服，游戏日志里也没认出"),
     }
 }
 
@@ -163,8 +176,10 @@ fn last_played(game: &Path) -> Option<SystemTime> {
 fn listed() -> Vec<(PathBuf, Source)> {
     use gamecenter_locate::{GameTitle, InstallSource};
     let mut found: Vec<(PathBuf, Source)> = Vec::new();
+    // Steam's registry SteamPath has '/', libraryfolders.vdf '\': one install either way
+    let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().replace('/', "\\").trim_end_matches('\\'));
     let mut add = |p: PathBuf, source: Source| {
-        if is_game(&p) && !found.iter().any(|f| f.0.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+        if is_game(&p) && !found.iter().any(|f| same(&f.0, &p)) {
             found.push((p, source));
         }
     };
@@ -220,9 +235,16 @@ fn steam_libraries() -> Vec<PathBuf> {
 /// Newest tempArenaInfo.json under `replays`, as ApeRadar scans it (depth 7, 600 dirs), or the one in `profile`: a
 /// 15.11 with `<versioned>true</versioned>` in engine_config.xml writes it there (a user's serve.log, 2026-12-16).
 pub fn latest_arena(game: &Path) -> Option<(PathBuf, SystemTime)> {
+    arenas(game).into_iter().max_by_key(|(_, time)| *time)
+}
+
+/// Every tempArenaInfo.json `latest_arena` chooses from: a crash can leave an old one beside the live one.
+pub fn arenas(game: &Path) -> Vec<(PathBuf, SystemTime)> {
     let profile = game.join("profile").join("tempArenaInfo.json");
     let in_profile = fs::metadata(&profile).and_then(|m| m.modified()).ok().map(|time| (profile, time));
-    newest(&game.join("replays"), "tempArenaInfo.json").into_iter().chain(in_profile).max_by_key(|(_, time)| *time)
+    let mut all = files(&game.join("replays"), "tempArenaInfo.json");
+    all.extend(in_profile);
+    all
 }
 
 const TEMP_REPLAYS: [&str; 2] = ["temp.wowsreplay", "temp.korablireplay"];
@@ -240,7 +262,12 @@ pub fn live_replay(arena: &Path) -> PathBuf {
 
 /// The newest file called `name` in `dir` and below.
 fn newest(dir: &Path, name: &str) -> Option<(PathBuf, SystemTime)> {
-    fn scan(dir: &Path, name: &str, depth: u32, visited: &mut u32, best: &mut Option<(PathBuf, SystemTime)>) {
+    files(dir, name).into_iter().max_by_key(|(_, time)| *time)
+}
+
+/// Every file called `name` in `dir` and below, as ApeRadar scans (depth 7, 600 dirs), with its modification time.
+fn files(dir: &Path, name: &str) -> Vec<(PathBuf, SystemTime)> {
+    fn scan(dir: &Path, name: &str, depth: u32, visited: &mut u32, found: &mut Vec<(PathBuf, SystemTime)>) {
         *visited += 1;
         if depth > 7 || *visited > 600 {
             return;
@@ -251,19 +278,17 @@ fn newest(dir: &Path, name: &str) -> Option<(PathBuf, SystemTime)> {
                 continue;
             }
             if kind.is_dir() {
-                scan(&entry.path(), name, depth + 1, visited, best);
+                scan(&entry.path(), name, depth + 1, visited, found);
             } else if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
                 if let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
-                    if best.as_ref().is_none_or(|(_, t)| time > *t) {
-                        *best = Some((entry.path(), time));
-                    }
+                    found.push((entry.path(), time));
                 }
             }
         }
     }
-    let mut best = None;
-    scan(dir, name, 0, &mut 0, &mut best);
-    best
+    let mut found = Vec::new();
+    scan(dir, name, 0, &mut 0, &mut found);
+    found
 }
 
 #[cfg(test)]
@@ -358,6 +383,24 @@ mod tests {
         assert_eq!(usual, game.join("replays").join("temp.wowsreplay"));
     }
 
+    /// An arena file in `replays\<version>`: its battle's temp replay is the one beside it, not an older one left in
+    /// `replays` by a crash. (The fallback below the first check reads `replays\<version>\replays`, which never exists,
+    /// and so ends on the path beside the arena file too.)
+    #[test]
+    fn an_arena_file_in_a_version_folder_follows_the_replay_beside_it() {
+        let game = std::env::temp_dir().join(format!("potato-radar-version-arena-{}", std::process::id()));
+        let version = game.join("replays").join("15.11.0.0");
+        fs::create_dir_all(&version).unwrap();
+        let arena = version.join("tempArenaInfo.json");
+        let not_yet = live_replay(&arena);
+        fs::File::create(game.join("replays").join("temp.wowsreplay")).unwrap();
+        let with_stale = live_replay(&arena);
+        fs::File::create(version.join("temp.wowsreplay")).unwrap();
+        let beside = live_replay(&arena);
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!((not_yet, with_stale, beside), (version.join("temp.wowsreplay"), version.join("temp.wowsreplay"), version.join("temp.wowsreplay")));
+    }
+
     /// Lesta's client writes temp.korablireplay (a player's replays folder, 2026-12-18).
     #[test]
     fn lesta_writes_its_own_temp_replay() {
@@ -377,5 +420,124 @@ mod tests {
         let played = last_played(&game);
         fs::remove_dir_all(&game).unwrap();
         assert!(played.is_some());
+    }
+
+    #[test]
+    fn audit_u18_8_disagreeing_realm_records_follow_newer_file() {
+        let game = std::env::temp_dir().join(format!("potato-radar-region-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let profile = game.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let prefs = game.join("preferences.xml");
+        let log = profile.join("clientrunner.log");
+        fs::write(&prefs, "<active_server>WOWS EU</active_server>").unwrap();
+        fs::write(&log, "Selected realm: asia\n").unwrap();
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let now = SystemTime::now();
+        let older = now - std::time::Duration::from_secs(3600);
+        let newer = now - std::time::Duration::from_secs(60);
+
+        set_mtime(&prefs, newer);
+        set_mtime(&log, older);
+        let prefs_newer = detect_region(&game);
+
+        set_mtime(&prefs, older);
+        set_mtime(&log, newer);
+        let log_newer = detect_region(&game);
+
+        set_mtime(&prefs, newer);
+        set_mtime(&log, newer);
+        let equal_mtime = detect_region(&game);
+
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!(prefs_newer.unwrap(), Region::Eu);
+        assert_eq!(log_newer.unwrap(), Region::Asia);
+        assert_eq!(equal_mtime.unwrap(), Region::Eu);
+    }
+
+    #[test]
+    fn old_log_is_used_when_preferences_has_no_realm() {
+        let game = std::env::temp_dir().join(format!("potato-radar-old-log-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let profile = game.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let prefs = game.join("preferences.xml");
+        let log = profile.join("clientrunner.log");
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let now = SystemTime::now();
+        let old_10d = now - std::time::Duration::from_secs(10 * 86_400);
+        fs::write(&log, "Selected realm: asia\n").unwrap();
+        set_mtime(&log, old_10d);
+
+        let no_prefs = detect_region(&game);
+        fs::write(&prefs, "<root/>").unwrap();
+        let empty_prefs = detect_region(&game);
+
+        // Existing rule preserved: a log older than 24 h does not override preferences even if newer.
+        fs::write(&prefs, "<active_server>WOWS EU</active_server>").unwrap();
+        set_mtime(&prefs, now - std::time::Duration::from_secs(3 * 86_400));
+        set_mtime(&log, now - std::time::Duration::from_secs(2 * 86_400));
+        let old_log_vs_prefs = detect_region(&game);
+
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!(no_prefs.unwrap(), Region::Asia);
+        assert_eq!(empty_prefs.unwrap(), Region::Asia);
+        assert_eq!(old_log_vs_prefs.unwrap(), Region::Eu);
+    }
+
+    #[test]
+    fn future_mtime_log_does_not_override_preferences() {
+        let game = std::env::temp_dir().join(format!("potato-radar-future-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let profile = game.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let prefs = game.join("preferences.xml");
+        let log = profile.join("clientrunner.log");
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let now = SystemTime::now();
+        fs::write(&prefs, "<active_server>WOWS EU</active_server>").unwrap();
+        fs::write(&log, "Selected realm: asia\n").unwrap();
+        set_mtime(&prefs, now - std::time::Duration::from_secs(60));
+        set_mtime(&log, now + std::time::Duration::from_secs(600));
+
+        let got = detect_region(&game);
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!(got.unwrap(), Region::Eu);
+    }
+
+    #[test]
+    fn audit_u18_13_future_preferences_mtime_does_not_block_fresh_log() {
+        let game = std::env::temp_dir().join(format!("potato-radar-future-prefs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let profile = game.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let prefs = game.join("preferences.xml");
+        let log = profile.join("clientrunner.log");
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let now = SystemTime::now();
+        fs::write(&prefs, "<active_server>WOWS EU</active_server>").unwrap();
+        fs::write(&log, "Selected realm: asia\n").unwrap();
+
+        // preferences.xml > 300 s in the future must not block a fresh log.
+        set_mtime(&prefs, now + std::time::Duration::from_secs(600));
+        set_mtime(&log, now - std::time::Duration::from_secs(60));
+        let far_future_prefs = detect_region(&game);
+
+        // preferences.xml only slightly in the future (+60 s) and newer than the log still wins.
+        set_mtime(&prefs, now + std::time::Duration::from_secs(60));
+        set_mtime(&log, now - std::time::Duration::from_secs(60));
+        let slight_future_prefs = detect_region(&game);
+
+        fs::remove_dir_all(&game).unwrap();
+        assert_eq!(far_future_prefs.unwrap(), Region::Asia);
+        assert_eq!(slight_future_prefs.unwrap(), Region::Eu);
     }
 }

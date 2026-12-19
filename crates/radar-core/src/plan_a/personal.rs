@@ -31,6 +31,15 @@ pub fn file(data: &Path, account: i64) -> PathBuf {
     data.join(format!("personal-{account}.json"))
 }
 
+/// The account number of `personal-<account>.json`: canonical positive decimal (no sign, no leading zero).
+pub fn account_of(file_name: &str) -> Option<u64> {
+    let digits = file_name.strip_prefix("personal-")?.strip_suffix(".json")?;
+    if digits.is_empty() || digits.len() > 20 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// What is on disk for the estimates to use, or a fresh pair; a file that does not parse starts afresh too (it is
 /// only learned numbers), and one learned blind is left out.
 pub fn load(path: &Path, hyper: Hyper) -> Personal {
@@ -67,12 +76,9 @@ pub fn read(path: &Path, hyper: Hyper) -> Result<Personal> {
 
 /// Written whole beside and swapped in, so a crash never leaves half a file.
 pub fn save(p: &Personal, path: &Path) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
     let mut v = serde_json::to_value(p)?;
     v["learned"] = stamp().into();
-    std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
-    std::fs::rename(&tmp, path)?;
+    crate::cache::replace(path, serde_json::to_vec(&v)?)?;
     Ok(())
 }
 
@@ -123,5 +129,39 @@ mod tests {
         assert_eq!(read(&path, me.pre.hyper).unwrap(), me);
         assert_eq!(load(&path, me.pre.hyper), Personal::new(me.pre.hyper));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn account_of_requires_canonical_positive_decimal() {
+        assert_eq!(account_of("personal-2900000001.json"), Some(2900000001));
+        assert_eq!(account_of("personal-1.json"), Some(1));
+        assert_eq!(account_of("personal-18446744073709551615.json"), Some(u64::MAX));
+        for bad in [
+            "personal-+123.json",
+            "personal--1.json",
+            "personal-000123.json",
+            "personal-0.json",
+            "personal-.json",
+            "personal-18446744073709551616.json",
+            "personal-123456789012345678901.json",
+            "personal-2900000001.json.tmp",
+            "personal-x.json",
+        ] {
+            assert_eq!(account_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn save_does_not_use_fixed_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-personal-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("personal-1.json");
+        std::fs::create_dir(dir.join("personal-1.json.tmp")).unwrap();
+        let mut me = Personal::new(Hyper::default());
+        me.pre.n_battles = 3;
+        save(&me, &path).unwrap();
+        assert_eq!(read(&path, Hyper::default()).unwrap(), me);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

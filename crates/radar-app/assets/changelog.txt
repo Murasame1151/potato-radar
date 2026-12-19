@@ -1,0 +1,415 @@
+# 海猴通鉴更新说明，最新的一版在最上面。写法见 docs/update.md「更新说明」：
+# 「## 版本 日期」开一版；每条一行，先写「- 」，类别由 python tools/release.py notes 判定后换上；
+# 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
+# 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
+# 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，没有就用简中的。图名不跨版本重用。
+## 0.1.14 2026-12-19
+注意 **紧急代查**：要用就得勾着「==收集对局信息帮助进行改进==」
+  tw **緊急代查**：要用就得勾著「==收集對局資訊幫助改進==」
+  en **Backup lookup**: needs ==Share battle info to help improve== ticked
+  ja **代理照会**：使うには「==対戦情報を共有して改善に協力==」をオンに
+  - 不想上传对局：把 ==随机、排位、军团战、行动== 的勾都去掉即可
+    tw 不想上傳對局：把 ==隨機、排名戰、軍團戰、行動== 的勾都去掉即可
+    en No uploads wanted: just untick ==Random, Ranked, Clan Battle and Operations==
+    ja 対戦をアップロードしたくない場合：==ランダム・ランク戦・クラン戦・オペレーション== のチェックを外すだけ
+  img urgent-collect.png c21edbd25d24cf2b4a11e327fed7fec02dfd11f9c4db4947497f2f9c2d5752fa
+  img-tw urgent-collect-tw.png bd1cf42ed98c7b892cff4b0a931421def096a750eddfe2ef6111d4cb5369dd41
+  img-en urgent-collect-en.png b98e61c1fd30e46d080c8b7fa60bd24107366030f45c6ee2c48bc8c3671e5a47
+  img-ja urgent-collect-ja.png 6ba198096304ee49be284d222f18cb66bc384f2529312583d5ec607584efa5ed
+注意 **界面设置**：阵容页点它，可在 ==海猴式== 和 ==自定义== 之间切换
+  tw **介面設定**：陣容頁點它，可在 ==海猴式== 和 ==自訂== 之間切換
+  en **Display settings**: open it from Roster to switch between ==ApeRadar== and ==Custom==
+  ja **表示設定**：編成ページから開き、==ApeRadar== と ==カスタム== を切り替え
+  - 每格显示什么：把数据拖进格子就换，开打前后各一套
+    tw 每格顯示什麼：把數據拖進格子就換，開打前後各一套
+    en What each cell shows: drag a figure into it, one set before the battle starts and one after
+    ja 各マスの表示：数値をドラッグで入れ替え。開戦前と開戦後で別々に設定
+  - 小窗：显示哪几行、什么顺序，也能拖着选
+    tw 小窗：顯示哪幾行、什麼順序，也能拖著選
+    en Mini: which rows it shows and in what order, by dragging too
+    ja 簡易表示：表示する行と順番もドラッグで選択
+  - 默认自定义：只给关键人两行；要人人两行选 ==海猴式==
+    tw 預設自訂：只給關鍵人兩行；要人人兩行選 ==海猴式==
+    en Custom by default: only key players get two lines; pick ==ApeRadar== to give everyone two
+    ja 既定はカスタム：要注意の人だけ 2 行。全員 2 行なら ==ApeRadar== を選択
+  img layout-switch.png 855da81b6877aa0d60abee5e36fcd7d73a312146ac8786ff630741fafa957f02
+  img-tw layout-switch-tw.png 245e4588be4aec8e0b2b74b0c998efaa4f0639ce2b3c780afa8f18129ff458ad
+  img-en layout-switch-en.png aa92bf73e9a28c6caac0f34878a396c65ab81173054d6f849baf8a70ddeadb19
+  img-ja layout-switch-ja.png 204948c33d970c23209525a02d69e5fb4b22b33bbfdc82ccaa03ed28ac4dffb4
+新功能 更新公告：更新前能展开看跳过的每一版，更新后再弹一次
+  tw 更新公告：更新前能展開看跳過的每一版，更新後再彈一次
+  en Release notes: expand each version you skipped before updating, and see them once more after
+  ja 更新のお知らせ：更新前に飛ばした各バージョンを展開でき、更新後にもう一度表示
+新功能 帮助：阵容的底色、评分颜色怎么看，附各项数字的公式（==界面设置== 里也有）
+  tw 說明：陣容的底色、評分顏色怎麼看，附各項數字的公式（==介面設定== 裡也有）
+  en Help: how to read the roster's tints and PR colors, with the formula for every number (also in ==Display settings==)
+  ja ヘルプ：編成の背景色と評価の色の見方、各数値の計算式を追加（==表示設定== にも）
+改进 后台更稳：意外退出会自动重启，认不出区服也照常工作
+  tw 背景更穩：意外結束會自動重啟，認不出伺服器也照常運作
+  en Steadier background: it restarts itself after an unexpected exit, and keeps working when the server can't be detected
+  ja バックグラウンドが安定：予期せず終了しても自動で再起動し、サーバーを判別できなくても動作を継続
+改进 自动更新：有新版更快提示；对局中点了更新，==这局打完才重启==
+  tw 自動更新：有新版更快提示；對局中點了更新，==這局打完才重啟==
+  en Auto Update: new versions are noticed sooner; updating during a battle ==restarts after the battle ends==
+  ja 自動更新：新バージョンをより早く通知。対戦中に更新すると ==対戦終了後に再起動==
+改进 紧急代查：查不到的人由服务器代查，==五个区都能用==、更快
+  tw 緊急代查：查不到的人由伺服器代查，==五個伺服器都能用==、更快
+  en Backup lookup: players we can't look up are fetched by our server, ==now on all five servers== and faster
+  ja 代理照会：取得できないプレイヤーはサーバーが代わりに照会。==5 サーバーすべてに対応==し高速化
+改进 加载：共享缓存慢的时候不再拖住阵容
+  tw 載入：共享快取慢的時候不再拖住陣容
+  en Loading: a slow shared cache no longer holds up the roster
+  ja 読み込み：共有キャッシュが遅くても編成の表示を待たせない
+改进 加载：五个区都用上共享缓存，见过的人直接出数
+  tw 載入：五個區都用上共享快取，見過的人直接出數
+  en Loading: the shared cache now covers all five regions, so players seen before show up at once
+  ja 読み込み：共有キャッシュが全 5 サーバーに対応、見たことのあるプレイヤーはすぐ表示
+新功能 战绩页、历史：按随机、排位、军团战分页，各算各的
+  tw 戰績頁、歷史：按隨機、排名、軍團戰分頁，各算各的
+  en Recent and History: separate tabs for Random, Ranked and Clan Battles, each counted on its own
+  ja 戦績・戦歴：ランダム・ランク・クラン戦をタブで分け、それぞれ別に集計
+改进 莱服：查战绩放慢节奏，不容易被拒
+  tw 萊服：查戰績放慢節奏，不容易被拒
+  en Lesta: stats are fetched at a gentler pace, so fewer lookups get refused
+  ja Lesta：戦績の取得ペースを落とし、拒否されにくく
+改进 对局信息：按你已勾的模式，把以前的对局在后台慢慢补传一次
+  tw 對局資訊：按你已勾的模式，把以前的對局在背景慢慢補傳一次
+  en Battle info: past battles of the modes you ticked are sent once, slowly in the background
+  ja 対戦情報：チェック済みのモードの過去の対戦を、バックグラウンドで一度だけゆっくり送信
+新功能 历史：按随机、排位、军团战等模式加标签
+  tw 歷史：按隨機、排名、軍團戰等模式加標籤
+  en History: battles tagged by mode (Random, Ranked, Clan Battles, …)
+  ja 戦歴：ランダム・ランク・クラン戦などモード別のタグを表示
+改进 历史：自动清掉以前误记的训练房、人机等对局
+  tw 歷史：自動清掉以前誤記的訓練房、人機等對局
+  en History: training rooms, co-op and other battles recorded by mistake are cleared out
+  ja 戦歴：誤って記録されたトレーニング・Co-op などの対戦を自動で除去
+新功能 战绩页：莱服对局也会记进来
+  tw 戰績頁：萊服對局也會記進來
+  en Recent: Lesta battles are recorded too
+  ja 戦績：Lesta サーバーの対戦も記録
+改进 莱服：船表和 WG 分开，莱服独有的船名字显示正确（感谢 VulpesStella）
+  tw 萊服：船表和 WG 分開，萊服獨有的船名稱顯示正確（感謝 VulpesStella）
+  en Lesta: its own ship table apart from WG's, so Lesta-only ships show the right names (thanks to VulpesStella)
+  ja Lesta：艦リストを WG と分け、Lesta 独自の艦名を正しく表示（VulpesStella さんに感謝）
+改进 胜率：第 5 分钟模型重新训练，修正几处计算
+  tw 勝率：第 5 分鐘模型重新訓練，修正幾處計算
+  en Win rate: the minute-5 model retrained and a few calculations corrected
+  ja 勝率：5 分時点のモデルを再学習し、いくつかの計算を修正
+改进 拐点：占点的原因写清哪个点、谁在占
+  tw 轉折點：佔點的原因寫清哪個點、誰在佔
+  en Swings: a cap cause now says which point and who is capping
+  ja 転換点：占領が原因のとき、どの拠点を誰が占領中かを表示
+改进 安全：本机接口只接受海猴通鉴自己的请求
+  tw 安全：本機介面只接受海猴通鑑自己的請求
+  en Security: the local API only answers requests from the app itself
+  ja セキュリティ：ローカル API はアプリ自身からの要求だけを受け付け
+修复 界面：设置、战绩页、阵容、小窗的一些显示问题
+  tw 介面：設定、戰績頁、陣容、小窗的一些顯示問題
+  en Display: a few display issues in Settings, Recent, Roster and Mini
+  ja 表示：設定・戦績・編成・簡易表示のいくつかの表示の不具合
+修复 自动更新：几种失败情况下的提示和处理
+  tw 自動更新：幾種失敗情況下的提示和處理
+  en Auto Update: messages and handling when an update fails
+  ja 自動更新：失敗したときの表示と処理
+修复 对局识别：旧对局文件挡住新对局、晚到的数据不更新
+  tw 對局識別：舊對局檔案擋住新對局、晚到的資料不更新
+  en Battle detection: an old battle file blocking new ones, and late data not shown
+  ja 対戦の検出：古い対戦ファイルが新しい対戦を妨げる、遅れて届いたデータが反映されない
+修复 导入录像和备份：顺序、同时写入和异常文件的问题
+  tw 匯入重播和備份：順序、同時寫入和異常檔案的問題
+  en Import Replays and backup: ordering, writes at the same time, and broken files
+  ja リプレイ取込とバックアップ：順序・同時書き込み・壊れたファイルの不具合
+修复 查战绩：国服、莱服、排位数据的几处问题
+  tw 查戰績：陸服、萊服、排名戰資料的幾處問題
+  en Stats lookup: a few issues with CN, Lesta and Ranked data
+  ja 戦績の照会：CN・Lesta・ランクのデータのいくつかの不具合
+修复 历史：没看到结算就退出的对局==不再记成负==
+  tw 歷史：沒看到結算就退出的對局==不再記成負==
+  en History: a battle left before the results screen is ==no longer marked as a loss==
+  ja 戦歴：結果画面の前に抜けた対戦を==敗北として記録しない==ように
+修复 紧急代查：不再把人机、行动里的机器人当玩家去查
+  tw 緊急代查：不再把人機、行動裡的機器人當玩家去查
+  en Backup lookup: bots in co-op and operations are no longer looked up as players
+  ja 代理照会：Co-op や作戦のボットをプレイヤーとして照会しないように
+## 0.1.13 2026-12-18
+修复 游戏卡顿：修复导入黑名单、主播模式装的好友 mod 拖慢游戏的 bug
+  tw 遊戲卡頓：修復匯入黑名單、主播模式安裝的好友 mod 拖慢遊戲的 bug
+  en Game stutter: fixed the friends mod from blacklist import and Streamer Mode slowing the game down
+  ja ゲームのカクつき：ブラックリスト取込・配信モードで入れたフレンド MOD がゲームを重くする不具合を修正
+注意 主播模式已关闭：旧版好友 mod 已自动删除，需要的请在设置里重新打开
+  tw 主播模式已關閉：舊版好友 mod 已自動刪除，需要的請在設定裡重新開啟
+  en Streamer Mode is off: the old friends mod was removed; turn it on again in Settings if you need it
+  ja 配信モードはオフになりました：旧フレンド MOD は自動で削除済み。必要なら設定で再びオンに
+新功能 删除 mod：设置里新增按钮，删掉游戏里的好友 mod
+  tw 刪除 mod：設定裡新增按鈕，刪掉遊戲裡的好友 mod
+  en Remove mod: a new button in Settings takes the friends mod out of the game
+  ja MOD を削除：設定に、ゲーム内のフレンド MOD を消すボタンを追加
+## 0.1.12 2026-12-18
+改进 左栏全程显示胜率：下面写分房优势或劣势
+  tw 左欄全程顯示勝率：下面寫分房優勢或劣勢
+  en Win rate all game long in the left column, with the MM balance under it
+  ja 左欄は試合中ずっと勝率を表示：下にマッチ運の有利・不利
+改进 伤害目标跟着胜率换：五五开或稳赢至少打多少
+  tw 傷害目標跟著勝率換：五五開或穩贏至少打多少
+  en Damage target follows the win rate: what it takes for a coin flip or a safe win
+  ja ダメージ目標は勝率に連動：五分または安全圏に必要な量
+新功能 阵容自定义：可选自定义或海猴式，六格数据随意拖
+  tw 陣容自訂：可選自訂或海猴式，六格數據隨意拖
+  en Custom roster: pick Custom or ApeRadar style and drag the six figures as you like
+  ja 編成のカスタム：カスタムか ApeRadar 式を選び、6 つの数値を自由に並べ替え
+新功能 小本本：新增给玩家贴标签、记备注
+  tw 小本本：新增替玩家貼標籤、記備註
+  en Notebook: tag players and keep notes on them
+  ja メモ帳：プレイヤーにタグとメモを付けられるように
+新功能 主播模式：新增，全场名字显示成编号
+  tw 主播模式：新增，全場名字顯示成編號
+  en Streamer Mode: every name in the battle shown as a number
+  ja 配信モード：全員の名前を番号で表示
+新功能 军团战：新增实时和赛后的失误提示（吃雷、被集火等）
+  tw 軍團戰：新增即時和賽後的失誤提示（吃雷、被集火等）
+  en Clan Battles: live and after-battle warnings of mistakes (torpedo hits, being focused, …)
+  ja クラン戦：試合中と試合後にミス（魚雷被弾、集中砲火など）を表示
+新功能 共享战绩缓存：开局更快；可选上传对局帮助改进
+  tw 共享戰績快取：開局更快；可選上傳對局幫助改進
+  en Shared stats cache for faster loading; optionally upload battles to help improve
+  ja 戦績キャッシュの共有で読み込みが高速に。対戦の送信で改善に協力も可能
+改进 个人修正：会在后台自动重学一遍
+  tw 個人修正：會在背景自動重新學習一遍
+  en Personal Adj. relearns itself once in the background
+  ja 個人補正はバックグラウンドで一度学習し直します
+## 0.1.11 2026-12-16
+新功能 国服和莱服：新增支持
+  tw 陸服和萊服：新增支援
+  en CN and Lesta servers are now supported
+  ja CN サーバーと Lesta サーバーに対応
+新功能 切换账号：战绩页、历史可切换账号
+  tw 切換帳號：戰績頁、歷史可切換帳號
+  en Switch accounts on Recent and History
+  ja 戦績と戦歴でアカウントを切り替え可能に
+改进 排位：实验性兼容（仍提示可能不准）
+  tw 排名戰：實驗性相容（仍提示可能不準）
+  en Ranked: experimental support (still marked as possibly inaccurate)
+  ja ランク戦：試験的に対応（不正確な場合がある旨は引き続き表示）
+改进 七天战绩：改成点开才查
+  tw 七天戰績：改成點開才查
+  en 7-day stats are fetched only when you open a player
+  ja 7 日間戦績はプレイヤーを開いたときだけ取得
+修复 修复了一些小问题
+  tw 修復了一些小問題
+  en Fixed a few small issues
+  ja 細かな不具合を修正
+## 0.1.10 2026-12-16
+修复 等待战斗：修复对局开始了窗口还停在「等待战斗」（装了按版本分录像文件夹的 mod 时）
+  tw 等待戰鬥：修復對局開始了視窗還停在「等待戰鬥」（裝了按版本分重播資料夾的 mod 時）
+  en Waiting for battle: fixed the window staying there after the battle began (with mods that sort replays by version)
+  ja 戦闘待ち：試合が始まっても「戦闘待ち」のままになる不具合を修正（リプレイをバージョン別に分ける MOD 使用時）
+## 0.1.9 2026-12-16
+新功能 简约开关：阵容页新加，只详列关键人
+  tw 簡約開關：陣容頁新加，只詳列關鍵人
+  en Compact switch on Roster: only the key players get two lines
+  ja 編成に簡易スイッチを追加：要注意の人だけ詳しく表示
+改进 评分到蓝色以上的人，简约版也写全
+  tw 評分到藍色以上的人，簡約版也寫全
+  en Players rated blue or better are shown in full in Compact too
+  ja 評価が青以上の人は簡易表示でも全項目を表示
+改进 标签放不下时写到玩家名后面
+  tw 標籤放不下時寫到玩家名後面
+  en Tags that don't fit go after the player name
+  ja 収まらないタグはプレイヤー名の後ろに表示
+改进 点开玩家，数字颜色和阵容行一致
+  tw 點開玩家，數字顏色和陣容列一致
+  en An opened player's figures use the same colours as his roster row
+  ja プレイヤーを開いたときの数字の色を編成の行と統一
+改进 录像在版本号文件夹里也能认出来
+  tw 重播在版本號資料夾裡也能認出來
+  en Replays inside version-numbered folders are recognised
+  ja バージョン番号のフォルダ内のリプレイも認識
+改进 遇到胜率高的三人车队，开局预判更保守
+  tw 遇到勝率高的三人組隊，開局預判更保守
+  en More careful forecast against strong three-player divisions
+  ja 勝率の高い 3 人プラがいるときは開幕予測を控えめに
+## 0.1.8 2026-12-16
+改进 阵容页改版：一人两行，评分在中轴对决
+  tw 陣容頁改版：一人兩行，評分在中軸對決
+  en New Roster: two lines a player, ratings face off on the centre line
+  ja 編成ページを刷新：1 人 2 行、評価は中央で向かい合わせ
+新功能 车队成分：新增大佬车、普通车、玩具车标记，标出核心
+  tw 組隊成分：新增大佬車、普通車、玩具車標記，標出核心
+  en Divisions marked as Carry, Normal or Weak Div, with the Core player
+  ja プラの構成：猛者プラ・普通プラ・弱プラと主軸を表示
+改进 等级格按每人对胜率的分量染色
+  tw 等級格按每人對勝率的分量染色
+  en Tier cells coloured by each player's weight on the win rate
+  ja Tier 欄を勝率への影響度で色分け
+新功能 新标签「大佬」「不如脚本」，挂机改叫脚本
+  tw 新標籤「紫表」「不如腳本」，掛機改叫腳本
+  en New tags Unicum and Sub-Bot; AFK is now Bots/AFK
+  ja 新タグ「ユニカム」「BOT未満」、放置は「BOT・放置」に改称
+新功能 界面语言：可切换简中、繁中、英文、日文
+  tw 介面語言：可切換簡中、繁中、英文、日文
+  en Interface in Simplified Chinese, Traditional Chinese, English or Japanese
+  ja 表示言語を簡体字・繁体字・英語・日本語から選択可能に
+改进 窗口加宽到 1060，左栏收窄
+  tw 視窗加寬到 1060，左欄收窄
+  en Window widened to 1060, left column narrowed
+  ja ウィンドウ幅を 1060 に広げ、左欄を狭く
+改进 有新版时顶栏显示蓝字「有新版」
+  tw 有新版時頂欄顯示藍字「有新版」
+  en A blue "Update" in the top bar when there is a new version
+  ja 新バージョンがあると上部に青字「更新あり」
+新功能 设置新增「匿名统计」开关和 QQ 反馈群
+  tw 設定新增「匿名統計」開關和 QQ 回報群
+  en Settings: Anonymous count switch and the QQ feedback group
+  ja 設定に「匿名統計」スイッチと QQ フィードバックグループを追加
+## 0.1.7 2026-12-16
+新功能 想赢至少打：「我得C」下面多一行
+  tw 想贏至少打：「我得C」下面多一行
+  en Win Floor: a new line under the carry share
+  ja 五分ライン：キャリー割合の下に 1 行追加
+改进 小窗背景改成半透明，游戏画面能透出来
+  tw 小窗背景改成半透明，遊戲畫面能透出來
+  en The mini panel is see-through, the game shows behind it
+  ja 簡易ウィンドウを半透明にし、ゲーム画面が透けるように
+新功能 小窗多两行：还得打多少、最要紧的预警
+  tw 小窗多兩行：還得打多少、最要緊的預警
+  en Two more lines in the mini panel: damage still needed and the top alert
+  ja 簡易ウィンドウに 2 行追加：残り必要ダメージと最重要の警告
+改进 改名：「开局预判」改叫「开局预判胜率」，「这天战绩」改叫「当日详情」
+  tw 改名：「開局預判」改叫「開局預判勝率」，「這天戰績」改叫「當日詳情」
+  en Renamed a few labels (Forecast, the day's details)
+  ja 表記変更：「開幕予測」を「開幕予測勝率」、「この日の戦績」を「当日詳細」に
+## 0.1.6 2026-12-15
+改进 胜率数字在 2 分钟和 5 分钟不再突然跳
+  tw 勝率數字在 2 分鐘和 5 分鐘不再突然跳
+  en The win rate no longer jumps at 2 and 5 minutes
+  ja 2 分と 5 分の時点で勝率が急に跳ねなくなりました
+改进 开局预判各页统一成同一个数
+  tw 開局預判各頁統一成同一個數
+  en The forecast is the same figure on every page
+  ja 開幕予測をどのページでも同じ値に統一
+改进 「我得C」改成占比，并写出要打多少伤害
+  tw 「我得C」改成佔比，並寫出要打多少傷害
+  en Carry share is a percentage now, with the damage it takes
+  ja キャリー割合を比率で表示し、必要なダメージも表示
+改进 连沉风险改成走势线下一行小字
+  tw 連沉風險改成走勢線下一行小字
+  en The chain-sinking risk is a small line under the trend
+  ja 連続撃沈リスクは推移グラフの下に小さく表示
+改进 转折原因更准，5 分钟处写明是模型校准
+  tw 轉折原因更準，5 分鐘處寫明是模型校準
+  en Swing reasons are more accurate; the 5-minute one says it is the model's calibration
+  ja 転換点の理由をより正確に。5 分時点はモデル補正と明記
+改进 设置页分成常用和「高级」两块
+  tw 設定頁分成常用和「進階」兩塊
+  en Settings split into common and Advanced
+  ja 設定ページを通常と「詳細設定」に分割
+改进 补了机器人的局不再进个人修正
+  tw 補了機器人的局不再進個人修正
+  en Battles filled with bots no longer feed Personal Adj.
+  ja BOT 補充の試合は個人補正に使わなくなりました
+改进 训练房录像不再被导入
+  tw 訓練房重播不再被匯入
+  en Training room replays are no longer imported
+  ja 訓練ルームのリプレイは取り込まなくなりました
+## 0.1.5 2026-12-15
+改进 实时胜率：高手沉了，胜率掉得更多
+  tw 即時勝率：高手沉了，勝率掉得更多
+  en Live WR drops further when a strong player sinks
+  ja リアルタイム勝率：上手い人が沈むと大きく下がるように
+修复 开局航母的权重不再算反
+  tw 開局航母的權重不再算反
+  en Fixed carriers counting the wrong way at the start
+  ja 序盤の空母の重みが逆になる問題を修正
+改进 5 分钟后船和点的权重对上显示的胜率
+  tw 5 分鐘後船和點的權重對上顯示的勝率
+  en After 5 minutes the ship and cap weights match the win rate shown
+  ja 5 分以降、艦と陣地の重みが表示勝率と一致
+改进 战绩页分房格子的评语换了一批
+  tw 戰績頁分房格子的評語換了一批
+  en New comments in the MM cells of Recent
+  ja 戦績ページのマッチ欄のコメントを入れ替え
+## 0.1.4 2026-12-15
+改进 战绩页分房改看分房波动和整体优劣
+  tw 戰績頁分房改看分房波動和整體優劣
+  en MM on Recent now looks at its swings and overall balance
+  ja 戦績ページのマッチ評価を、振れ幅と全体の有利不利で判定
+新功能 每天和近7天多了四个数字格
+  tw 每天和近7天多了四個數字格
+  en Four more figures for each day and the last 7 days
+  ja 日別と直近 7 日に数値欄を 4 つ追加
+改进 按分房该赢几局、实际赢几局一目了然
+  tw 按分房該贏幾局、實際贏幾局一目了然
+  en See at a glance how many wins MM gave you and how many you got
+  ja マッチ運から見た勝つべき数と実際の勝ち数がひと目で
+改进 被制裁了改按分房格子来判
+  tw 被制裁了改按分房格子來判
+  en Stacked is judged from the MM cells now
+  ja 地獄枠の判定をマッチ欄に基づくように
+## 0.1.3 2026-12-14
+改进 军备竞赛：实时胜率算上两队捡到的增益
+  tw 軍備競賽：即時勝率算上兩隊撿到的增益
+  en Arms Race: live win rate counts the buffs both teams picked up
+  ja アームズレース：リアルタイム勝率に両チームのバフ取得を反映
+改进 录像回放：改过名的录像也能直接打开
+  tw 重播回放：改過名的重播也能直接開啟
+  en Replay Playback opens renamed replays too
+  ja リプレイ再生：名前を変えたリプレイも開けるように
+## 0.1.2 2026-12-14
+改进 胜率模型用 830 局数据重新训练
+  tw 勝率模型用 830 局資料重新訓練
+  en Win model retrained on 830 battles
+  ja 勝率モデルを 830 試合のデータで再学習
+改进 国内也能更新：多条加速线路同时查
+  tw 中國大陸也能更新：多條加速線路同時查
+  en Updates work from mainland China: several mirrors asked at once
+  ja 中国本土でも更新可能に：複数のミラーに同時に問い合わせ
+改进 更新改下压缩包，下载更快
+  tw 更新改下載壓縮包，下載更快
+  en Updates download a zip, which is faster
+  ja 更新は zip をダウンロードするので速く
+改进 更新失败时可从加速站手动下载新版
+  tw 更新失敗時可從加速站手動下載新版
+  en If an update fails, download the new version from a mirror by hand
+  ja 更新に失敗したらミラーから手動でダウンロード可能
+改进 船表和船的强弱表更新到最新
+  tw 船表和船的強弱表更新到最新
+  en Ship list and ship strength table brought up to date
+  ja 艦リストと艦の強さ表を最新に
+改进 模型不再解压到数据目录
+  tw 模型不再解壓到資料目錄
+  en The model is no longer unpacked into the data folder
+  ja モデルをデータフォルダに展開しなくなりました
+## 0.1.1 2026-12-14
+改进 文案换成玩家常用说法，WG偏心率改叫分房优劣
+  tw 文案換成玩家常用說法，WG偏心率改叫分房優劣
+  en Wording changed to what players say; the WG bias is now MM Balance
+  ja 表記をプレイヤーの言い方に。WG 偏り率は「マッチ運」に
+改进 隐藏战绩的人显示按舰种估的预估 PR
+  tw 隱藏戰績的人顯示按艦種估的預估 PR
+  en Hidden profiles show a PR estimated by ship class
+  ja 戦績非公開の人に艦種から推定した PR を表示
+新功能 新增录像回放（实验），逐秒看胜率怎么变
+  tw 新增重播回放（實驗），逐秒看勝率怎麼變
+  en New Replay Playback (Beta): watch the win rate second by second
+  ja リプレイ再生（実験）を追加：勝率の変化を 1 秒ごとに確認
+改进 打完自动出赛后复盘和精彩瞬间
+  tw 打完自動出賽後複盤和精彩瞬間
+  en After a battle, a review and highlights are made by themselves
+  ja 試合後に振り返りとハイライトを自動作成
+改进 训练房、人机等不再记进历史和战绩
+  tw 訓練房、人機等不再記進歷史和戰績
+  en Training rooms, co-op and the like stay out of History and Recent
+  ja 訓練ルームや Co-op などは戦歴と戦績に記録しなくなりました
+改进 排位照记，界面提示可能不准
+  tw 排名戰照記，介面提示可能不準
+  en Ranked is still recorded, marked as possibly inaccurate
+  ja ランク戦は記録しつつ、不正確な場合がある旨を表示
+新功能 新增导入录像、导出导入数据、便携运行
+  tw 新增匯入重播、匯出匯入資料、可攜執行
+  en New: import replays, export and import your data, portable mode
+  ja リプレイ取込・データの書き出し / 読み込み・ポータブル実行を追加
+新功能 新增自动更新，有新版先问你
+  tw 新增自動更新，有新版先問你
+  en New: automatic updates, asking you first
+  ja 自動更新を追加：新バージョンがあればまず確認

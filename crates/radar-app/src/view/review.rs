@@ -140,6 +140,17 @@ fn moment(pen: &mut Pen, m: &Moment, b: &Battle, row: Rect) {
     told(pen, b, row, &m.when(), (label, m.ally), m.account, &what, (&figure, INK));
 }
 
+/// Draw `text` cut to `room`, skipping it when not even one character fits before "…".
+fn fit_ell(pen: &mut Pen, text: &str, x: f32, y: f32, room: f32, ink: Ink) {
+    if text.is_empty() || room <= 0.0 {
+        return;
+    }
+    let cut = ellipsis(pen.measure, text, room, Style::face(()), ink.0, ink.1);
+    if cut != "…" {
+        pen.put(&cut, x, y, Align::Left, ink);
+    }
+}
+
 /// A line of 精彩瞬间 or 军团战 in `row`: when, the tag in the colour of its side, the ship, who and what, the number.
 #[allow(clippy::too_many_arguments)]
 fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, bool), account: Option<i64>, what: &str, (figure, color): (&str, Color)) {
@@ -158,7 +169,7 @@ fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, 
     let p = account.and_then(|a| b.player(a));
     let w = p.map_or(0.0, |p| mid_ell(pen, p.ship_name(pen.zh), x, c, end - x, (17.0, 600, INK)) + 8.0);
     let small = p.map_or(what.to_owned(), |p| format!("{} · {what}", p.short_name()));
-    mid_ell(pen, &small, x + w, c, end - x - w, SMALL);
+    fit_ell(pen, &crate::lang::t(&small), x + w, c - SMALL.0 * 0.75 + base(SMALL.0 * 1.5, SMALL.0), end - x - w, SMALL);
 }
 
 fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
@@ -222,7 +233,7 @@ fn stood(pen: &mut Pen, s: &Stood, b: &Battle, cell: Rect) {
     let figures = s.figures();
     pen.text(&figures, right, line, Align::Right, SMALL);
     let after = x + pen.width(word, (15.0, 600, color)) + 6.0;
-    pen.cut(&p.short_name(), after, line, right - pen.width(&figures, SMALL) - 10.0 - after, Align::Left, SMALL);
+    fit_ell(pen, &p.short_name(), after, line, right - pen.width(&figures, SMALL) - 10.0 - after, SMALL);
 }
 
 /// 超常发挥 and 战犯 face to face: who carried and who is to blame, of both sides.

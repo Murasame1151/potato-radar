@@ -117,7 +117,7 @@ fn render_the_recent_pages() {
     }
     shoot(&dir, "day-720x440", &none, &d, View { size: (720.0, 440.0), ..day(false, None) }, Some(440.0));
     shoot(&dir, "hist-720x440", &none, &d, View { size: (720.0, 440.0), tab: Tab::History, ..base }, Some(440.0));
-    let waiting: Vec<String> = got.answer.battles.values().rev().filter(|b| !recent::openable(b)).take(3).map(|b| b.id.clone()).collect();
+    let waiting = waiting_ids(&got.answer);
     let importing = Got { answer: recent::Answer { import: Some(recent::Import { phase: "fill".into(), done: 3, total: 42, waiting }), ..got.answer.clone() }, down: false };
     shoot(&dir, "settings-import-840", &none, &Lists { recent: Some(&importing), games: &games[..2], game: Some(0), ..Lists::default() }, View { size: (840.0, 440.0), tab: Tab::Settings, ..base }, None);
     // a new install: the older replays wait for 导入录像
@@ -330,7 +330,7 @@ fn render_noted_players() {
         let p = &mut if team == 0 { &mut b.allies } else { &mut b.enemies }.players[i];
         p.account_id = Some(id.into());
     }
-    let at = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into() };
+    let at = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into(), lesta: false };
     let day = 1_797_400_000;
     notes.toggle("7001", "a", "好队友", day);
     notes.add("7001", "a", "会报点，跟得上", &at("16_OC_bees_to_honey", "PASB018", "Iowa"), day);
@@ -395,6 +395,22 @@ fn render_a_ranked_roster() {
     shoot(&dir, "roster-ranked-open", &before, &Lists::default(), View { open: Some((true, 0)), size: (1060.0, 700.0), ..v }, None);
 }
 
+/// The ground of a picture of the release notes (crates/radar-app/assets/news): 设置 at twice the size, 收集对局信息
+/// ticked and every mode not, as 0.1.14's note on 紧急代查 says to have it for no uploads. Cropped by hand.
+#[test]
+#[ignore = "writes a PNG; run by hand when a picture of the notes is made again"]
+fn render_the_news_ground() {
+    let dir = shots_dir();
+    for (key, lang) in [("zh", Lang::Zh), ("tw", Lang::Tw), ("en", Lang::En), ("ja", Lang::Ja)] {
+        let prefs = Prefs { lang, relay: true, uploads: [false; 4], ..Prefs::default() };
+        let v = View { scale: 2.0, size: (840.0, 1400.0), tab: Tab::Settings, prefs, ..Default::default() };
+        let p = page(&Model::default(), &Lists::default(), &v, &Approx);
+        std::fs::write(dir.join(format!("news-ground-settings-{key}.png")), kit::offscreen::png(&p.scene, v.size.0, v.scale, false).unwrap()).unwrap();
+        // where each text is, for the crop (tools: the picture's script reads the rows off it)
+        say(&dir, &format!("news-ground-settings-{key}"), &p);
+    }
+}
+
 /// 设置 with its two update rows, and the window about a newer release: asking, fetching, and refused.
 #[test]
 #[ignore = "writes PNGs; run by hand after a change of the update window"]
@@ -407,12 +423,56 @@ fn render_the_update_window() {
     let m = Model::default();
     shoot(&dir, "update-settings-latest", &m, &none, View { tab: Tab::Settings, update: Update::Latest, ..base }, None);
     shoot(&dir, "update-settings-found", &m, &found, View { tab: Tab::Settings, update: Update::Found, ..base }, None);
-    for (name, update) in [("asking", Update::Asking), ("loading", Update::Loading(3_400_000)), ("broken", Update::Broken(crate::update::BROKEN))] {
-        shoot(&dir, &format!("update-{name}"), &m, &found, View { update, ..base }, Some(440.0));
+    for (name, update) in [("asking", Update::Asking), ("loading", Update::Loading(3_400_000)), ("broken", Update::Broken(crate::update::BROKEN)), ("stuck", Update::Broken(crate::update::STUCK))] {
+        shoot(&dir, &format!("update-{name}"), &m, &found, View { update, fold: 1, ..base }, Some(440.0));
     }
+    shoot(&dir, "update-settings-stuck", &m, &found, View { tab: Tab::Settings, update: Update::Failed(crate::update::STUCK), ..base }, None);
     shoot(&dir, "update-told", &m, &none, View { told: true, ..base }, Some(440.0));
     shoot(&dir, "update-purged", &m, &none, View { purged: true, ..base }, Some(440.0));
     shoot(&dir, "update-share", &m, &none, View { share_ask: true, ..base }, Some(440.0));
+    // Argus-style release log dialogs (before update & after update, including smallest window and en/ja)
+    let r_log: crate::update::Release = serde_json::from_value(serde_json::json!({
+        "version": "0.1.13",
+        "exe": "radar-app.exe",
+        "size": 8_252_416,
+        "sha256": "",
+        "notes": notes,
+        "sig": "",
+        "changelog": crate::changelog::OWN,
+    }))
+    .unwrap();
+    let found_log = Lists { release: Some(&r_log), from_github: true, running: Some("0.1.10"), ..Lists::default() };
+    let found_mirror = Lists { from_github: false, ..found_log };
+    let news_lists = Lists { running: Some("0.1.13"), ..Lists::default() };
+    let render_at = |name: &str, d: &Lists, v: View| {
+        let p = page(&m, d, &v, &Approx);
+        let png = kit::offscreen::png(&p.scene, v.size.0, 1.0, false).unwrap();
+        std::fs::write(dir.join(format!("{name}-native.png")), png).unwrap();
+        say(&dir, &format!("{name}-native"), &p);
+    };
+    let page_v = View { size: (840.0, PAGE_H), ..base };
+    render_at("update-log-collapsed", &found_log, View { update: Update::Asking, fold: 1, ..page_v });
+    render_at("update-log-expanded", &found_log, View { update: Update::Asking, fold: u64::MAX, ..page_v });
+    let mut scrolled = Scroll::default();
+    scrolled.fit(0.0, 1e6);
+    scrolled.jump(80.0);
+    render_at("update-log-smallest", &found_mirror, View { update: Update::Asking, fold: u64::MAX, log: scrolled, size: crate::app::MIN, ..base });
+    render_at("update-news", &news_lists, View { news: Some("0.1.10"), fold: u64::MAX, ..page_v });
+    render_at("update-news-en", &news_lists, View { news: Some("0.1.10"), fold: u64::MAX, prefs: Prefs { lang: Lang::En, ..base.prefs }, ..page_v });
+    render_at("update-news-ja", &news_lists, View { news: Some("0.1.10"), fold: u64::MAX, prefs: Prefs { lang: Lang::Ja, ..base.prefs }, ..page_v });
+    // the window after the update with the release's pictures, taken from the assets as from their zip
+    let top: &'static [crate::changelog::Entry] = Box::leak(crate::changelog::parse(crate::changelog::OWN).into_boxed_slice());
+    let pictured = Lists { running: Some(top[0].version.as_str()), ..Lists::default() };
+    crate::news::fetch_over(&[&top[0]], &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/news"), &[], &Default::default());
+    for (name, lang) in [("", Lang::Zh), ("-en", Lang::En), ("-ja", Lang::Ja), ("-tw", Lang::Tw)] {
+        let prefs = Prefs { lang, ..base.prefs };
+        render_at(&format!("update-news-pictured{name}"), &pictured, View { news: Some(top[1].version.as_str()), fold: u64::MAX, prefs, ..page_v });
+        let mut scrolled = Scroll::default();
+        scrolled.fit(0.0, 1e6);
+        scrolled.jump(260.0);
+        render_at(&format!("update-news-pictured{name}-down"), &pictured, View { news: Some(top[1].version.as_str()), fold: u64::MAX, log: scrolled, prefs, ..page_v });
+    }
+    render_at("update-news-pictured-smallest", &pictured, View { news: Some(top[1].version.as_str()), fold: u64::MAX, size: crate::app::MIN, ..base });
     // 主播模式 being ticked: the window shared with 小本本 asks first; and 设置 with the friends mod's row
     use radar_core::streamer::Link;
     let asking = Lists { mod_at: r"D:\World_of_Warships\bin\13699633\res_mods\PnFMods\PotatoRadarFriends", ..none };
@@ -431,7 +491,7 @@ fn render_notebook_and_settings_tidy() {
     let dir = shots_dir();
     let mut notes = radar_core::notes::Notes::default();
     let day = 1_797_400_000u64;
-    let place = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into() };
+    let place = |map: &str, ship: &str, name: &str| radar_core::notes::Place { map: map.into(), ship: ship.into(), ship_name: name.into(), lesta: false };
     let mut groups = Vec::new();
     groups.push(radar_core::notes::Group {
         tag: "好友".into(),
@@ -480,4 +540,90 @@ fn render_notebook_and_settings_tidy() {
     let sbase = View { size: (1060.0, PAGE_H), scale: 1.0, tab: Tab::Settings, ..Default::default() };
     shoot(&dir, "settings-top-1060", &Model::default(), &sd, sbase, Some(PAGE_H));
     shoot(&dir, "settings-bottom-1060", &Model::default(), &sd, View { pane: scrolled(1e5), ..sbase }, Some(PAGE_H));
+}
+
+#[test]
+#[ignore = "writes PNGs; run by hand to inspect 帮助和反馈"]
+fn render_help_and_feedback() {
+    let dir = shots_dir();
+    let shoot_exact = |name: &str, d: &Lists, v: View| {
+        let p = page(&Model::default(), d, &v, &Approx);
+        let png = kit::offscreen::png(&p.scene, v.size.0, 1.0, false).unwrap();
+        std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+        say(&dir, name, &p);
+    };
+    let idle = FeedbackStatus::Idle;
+    let sent = FeedbackStatus::Sent("F20261218-a1b2c3d4".into());
+    let quota = FeedbackStatus::OverQuota;
+    let sample_draft = "希望能加一个按舰种筛选历史战绩的功能\n在 720 宽度下也想看清楚每局的伤害和表现。";
+    for (lang, tag) in [(Lang::Zh, "zh"), (Lang::En, "en")] {
+        for w in [720.0, 1060.0] {
+            let base = View {
+                size: (w, PAGE_H),
+                scale: 1.0,
+                tab: Tab::Help,
+                prefs: Prefs { lang, share_asked: true, ..Prefs::default() },
+                ..Default::default()
+            };
+            shoot_exact(&format!("help-{tag}-{w:.0}-closed"), &Lists::default(), base);
+            let open_d = Lists { feedback: Some(FeedbackView { open: true, draft: sample_draft, remaining: 3, status: &idle }), ..Lists::default() };
+            shoot_exact(&format!("help-{tag}-{w:.0}-open"), &open_d, base);
+            let sent_d = Lists { feedback: Some(FeedbackView { open: true, draft: "", remaining: 2, status: &sent }), ..Lists::default() };
+            shoot_exact(&format!("help-{tag}-{w:.0}-sent"), &sent_d, base);
+            let quota_d = Lists { feedback: Some(FeedbackView { open: true, draft: sample_draft, remaining: 0, status: &quota }), ..Lists::default() };
+            shoot_exact(&format!("help-{tag}-{w:.0}-quota"), &quota_d, base);
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+#[ignore = "writes 12 PNGs for 随机/排位/军团战 on 战绩 and 历史 at 720 and 1060"]
+fn render_mode_tabs() {
+    let dir = shots_dir();
+    let got = answer();
+    let history = logged(&got);
+    let d = Lists { history: Some(&history), recent: Some(&got), me: Some("gabale"), ..Lists::default() };
+    for mode in [recent::BattleMode::Pvp, recent::BattleMode::Ranked, recent::BattleMode::Clan] {
+        for (tab, tab_name, exact_h) in [(Tab::Stats, "stats", None), (Tab::History, "hist", Some(PAGE_H))] {
+            for w in [720.0, 1060.0] {
+                let v = View { tab, mode, size: (w, PAGE_H), scale: 1.0, ..Default::default() };
+                shoot(&dir, &format!("mode-{}-{tab_name}-{w:.0}", mode.key()), &Model::default(), &d, v, exact_h);
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+fn waiting_ids(a: &recent::Answer) -> Vec<String> {
+    a.battles
+        .values()
+        .rev()
+        .filter(|b| recent::BattleMode::from_key(&b.mode) == Some(recent::BattleMode::Pvp) && !recent::openable(b))
+        .take(3)
+        .map(|b| b.id.clone())
+        .collect()
+}
+
+#[test]
+fn review_mt2_6_shots_waiting_filters_pvp_only() {
+    let got = answer();
+    let waiting = waiting_ids(&got.answer);
+    assert_eq!(waiting.len(), 3);
+    for id in &waiting {
+        let b = &got.answer.battles[id];
+        assert_eq!(recent::BattleMode::from_key(&b.mode), Some(recent::BattleMode::Pvp), "{id} is {}", b.mode);
+    }
+    let history = logged(&got);
+    let importing = Got {
+        answer: recent::Answer { import: Some(recent::Import { phase: "fill".into(), done: 3, total: 42, waiting }), ..got.answer.clone() },
+        down: false,
+    };
+    let mut bottom = Scroll::default();
+    bottom.fit(0.0, 1e6);
+    bottom.jump(1e5);
+    let d = Lists { history: Some(&history), recent: Some(&importing), me: Some("gabale"), ..Lists::default() };
+    let p = page(&Model::default(), &d, &View { size: (840.0, 700.0), tab: Tab::History, list: bottom, ..Default::default() }, &Approx);
+    let badges = p.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { text, .. } if text == "待补")).count();
+    assert_eq!(badges, 3, "expected 3 待补 badges on pvp history page");
 }

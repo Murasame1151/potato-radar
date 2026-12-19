@@ -11,8 +11,8 @@ pub mod store;
 pub mod summary;
 pub mod verdict;
 
-/// One battle as the recording player's row of the results packet has it. Every mode is kept; `summary` counts
-/// random battles (`mode == "pvp"`) only.
+/// One battle as the recording player's row of the results packet has it. Random, ranked and clan battles are kept;
+/// `summary_of` counts one mode at a time (`summary` counts `"pvp"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// The replay's name prefix, `yyyymmdd_hhmmss` in the machine's local time; the app's log of the battle has the same name.

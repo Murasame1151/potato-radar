@@ -178,6 +178,9 @@ fn bursts(series: &[(f64, f64)], need: f64, most: usize) -> Vec<(f64, f64, f64)>
         for (i, (t0, h0)) in part.iter().enumerate() {
             for j in i + 1..part.len() {
                 let (t1, h1) = part[j];
+                if t1 <= *t0 {
+                    continue;
+                }
                 if t1 - t0 > BURST_S || t1 - part[j - 1].0 > 2.0 * SIGHT {
                     break;
                 }
@@ -319,14 +322,28 @@ pub fn review(players: &[Player], deeds: &Deeds, sights: &[Sight], results: &Val
     // around it are (1 = AP, 2 = SAP, 3 = HE, 0 = not known)
     let mut kind_of: HashMap<(i64, i64), u8> = HashMap::new();
     for s in &ships {
-        let fired: Vec<(i64, f64)> = by_ammo.iter().filter(|e| e.0 .0 == s.id).map(|e| (e.0 .1, e.1[2] as f64)).collect();
+        // the main guns' ammunition only (as `main_guns` counts it): the settled counts are of the main guns
+        let fired: Vec<(i64, f64)> = by_ammo.iter().filter(|e| e.0 .0 == s.id && e.1[0] >= e.1[1]).map(|e| (e.0 .1, e.1[2] as f64)).collect();
+        let mut pairs: Vec<(f64, usize, usize, i64)> = Vec::new();
         for (k, column) in col::SHOTS_MAIN.iter().enumerate() {
             let want = num(s.r, *column);
-            let nearest = fired.iter().fold(None::<(i64, f64)>, |best, f| if best.is_none_or(|b| (f.1 - want).abs() < (b.1 - want).abs()) { Some(*f) } else { best });
-            if let Some((ammo, n)) = nearest.filter(|_| want != 0.0) {
-                if (n - want).abs() <= (AP_TOL * want).max(2.0) {
-                    kind_of.insert((s.id, ammo), k as u8 + 1);
+            if want == 0.0 {
+                continue;
+            }
+            let tol = (AP_TOL * want).max(2.0);
+            for (fi, &(ammo, n)) in fired.iter().enumerate() {
+                let diff = (n - want).abs();
+                if diff <= tol {
+                    pairs.push((diff, k, fi, ammo));
                 }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut used_k = [false; 3];
+        for (_, k, _, ammo) in pairs {
+            if !used_k[k] && !kind_of.contains_key(&(s.id, ammo)) {
+                kind_of.insert((s.id, ammo), k as u8 + 1);
+                used_k[k] = true;
             }
         }
     }
@@ -386,9 +403,10 @@ pub fn review(players: &[Player], deeds: &Deeds, sights: &[Sight], results: &Val
         let took = if seen != 0.0 { worth[&i] * damage / seen } else { 0.0 };
         let series = series.entry(i).or_default();
         if let Some(sunk) = death_at.get(&i) {
+            series.retain(|p| p.0 < *sunk);
             series.push((*sunk, 0.0));
         }
-        series.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        series.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
         let sunk_by = |t: f64| death_at.get(&i).is_some_and(|d| *d <= t + 1.0);
         let mut marks = Vec::new();
 
@@ -403,7 +421,7 @@ pub fn review(players: &[Player], deeds: &Deeds, sights: &[Sight], results: &Val
                 let sank = death_at.get(&i).is_some_and(|d| (d - last.0).abs() <= 2.0);
                 // the blow that sinks has no damage record: what he had left before it goes back
                 let left = if sank { series.iter().rev().find(|p| p.0 <= salvo[0].0 && p.1 > 0.0).map_or(0.0, |p| p.1) } else { 0.0 };
-                torpedo_undo.push((last.0, Undo::Back(if lost != 0.0 { lost } else { left })));
+                torpedo_undo.push((last.0, Undo::Back(lost.max(left))));
                 salvo.clear();
             }
             salvo.extend(h);
@@ -443,7 +461,8 @@ pub fn review(players: &[Player], deeds: &Deeds, sights: &[Sight], results: &Val
             if kind == Kind::OneShip && torp_share >= TORP_BAD && hit.iter().any(|h| Some(h.1) == by.first().map(|b| b.0) && t0 - SIGHT <= h.0 && h.0 <= t1) {
                 continue;
             }
-            let had = series.iter().find(|p| p.0 == t0).map_or(full, |p| p.1);
+            // the most of that second: same-second samples sort health-first and live samples at/after death are dropped
+            let had = series.iter().filter(|p| p.0 == t0).map(|p| p.1).reduce(f64::max).unwrap_or(full);
             let by = by.into_iter().take(if kind == Kind::OneShip { 1 } else { 3 }).map(|(a, d)| (account(a), d / full)).collect();
             marks.push(Mark { kind, at: Some(t0), secs: t1 - t0, share: drop / full, n, by, sunk, undo: vec![(t1, Undo::Had(had))], ..Default::default() });
         }
@@ -775,5 +794,96 @@ mod tests {
         // the most within 30 s: the last two, by who dealt them
         let got = heaviest(&[(0.0, 1, 10.0), (20.0, 1, 30.0), (40.0, 2, 40.0)], 30.0).unwrap();
         assert_eq!(got, (70.0, 20.0, 40.0, vec![(1, 30.0), (2, 40.0)]));
+    }
+
+    #[test]
+    fn bursts_handles_same_second_samples_without_recursing() {
+        assert_eq!(bursts(&[(95.0, 100.0), (100.0, 60.0), (100.0, 0.0)], 45.0, 2), [(95.0, 100.0, 100.0)]);
+        assert!(bursts(&[(100.0, 0.0), (100.0, 0.0)], 0.0, 1).is_empty());
+    }
+
+    #[test]
+    fn torpedo_salvo_undo_and_main_gun_ammo_matching() {
+        use crate::live::decoder::RawSnap;
+        use radar_model_sys::RichShip;
+        use serde_json::json;
+
+        let mut r0 = vec![json!(0); col::WIDTH];
+        r0[col::TEAM] = json!(0);
+        r0[col::FULL] = json!(50_000);
+        r0[col::ALIVE] = json!(0);
+        r0[col::LIFE] = json!(100.0);
+        r0[col::TPD_TAKEN] = json!(2);
+        r0[col::TAKEN_TPD[0]] = json!(25_000);
+        r0[col::SHOTS_MAIN[0]] = json!(40); // AP
+        r0[col::SHOTS_MAIN[2]] = json!(35); // HE
+
+        let mut r1 = vec![json!(0); col::WIDTH];
+        r1[col::TEAM] = json!(1);
+        r1[col::FULL] = json!(50_000);
+        r1[col::ALIVE] = json!(1);
+        r1[col::LIFE] = json!(300.0);
+        r1[col::HITS_TPD] = json!(2);
+        r1[col::DAMAGE_TPD[0]] = json!(25_000);
+
+        let results = json!({
+            "accountDBID": 100,
+            "commonList": [0, 0, 0, 1, 0, 0, 0, 0, 300.0],
+            "playersPublicInfo": {
+                "100": r0,
+                "200": r1,
+            },
+        });
+        let players = [
+            Player { id: 10, account: Some(100), team: Some(0), ship: Some(1), max_hp: Some(50_000), vehicle: Some(10), ..Default::default() },
+            Player { id: 20, account: Some(200), team: Some(1), ship: Some(2), max_hp: Some(50_000), vehicle: Some(20), ..Default::default() },
+        ];
+        let mut deeds = Deeds::default();
+        // Two-torpedo lethal salvo: first torpedo deals 12,000, second sinks ship (had 25,000 left before salvo).
+        deeds.damage = vec![(100.0, 10, 20, 12_000.0)];
+        deeds.deaths = vec![(101.0, 10, 20)];
+        deeds.torpedo_hits = vec![(100.0, 20, vec![(1.0, 10)]), (101.0, 20, vec![(1.0, 10)])];
+        // Ammo 901 is secondary (more secondary calls than main) with count 40;
+        // Ammo 902 is main-gun AP (38 shots, close to both AP=40 and HE=35);
+        // Ammo 903 is main-gun HE (34 shots).
+        deeds.main.insert(10, vec![10.0, 20.0]);
+        deeds.secondary.insert(10, vec![30.0, 31.0]);
+        deeds.salvos = vec![
+            (30.0, 10, 901, 20),
+            (31.0, 10, 901, 20),
+            (10.0, 10, 902, 38),
+            (20.0, 10, 903, 34),
+        ];
+
+        let snap = RawSnap {
+            stage: Some(0),
+            left: Some(205),
+            duration: Some(300),
+            score: Vec::new(),
+            win: None,
+            lose: None,
+            hold: Vec::new(),
+            kill: Default::default(),
+            zones: Vec::new(),
+            ships: HashMap::new(),
+            rich_ships: HashMap::from([(10, RichShip { alive: true, health: 25_000.0, regen_limit: 0.0, regen_used: 0.0, burning: 0, speed: 0.0, max_speed: 0.0, pos: None })]),
+            dead: 0,
+            dealt: HashMap::new(),
+            fires: HashMap::new(),
+            credit: HashMap::new(),
+            lost: HashMap::new(),
+            picks: None,
+        };
+        let sights = [Sight {
+            clock: 95.0,
+            snap,
+            ships: HashMap::from([(10, (None, true))]),
+            zones: Vec::new(),
+        }];
+        let out = review(&players, &deeds, &sights, &results, &|_| "Cruiser".to_string()).unwrap();
+        let row0 = out.rows.iter().find(|r| r.account == 100).unwrap();
+        let torp = row0.marks.iter().find(|m| m.kind == Kind::Torpedoed).unwrap();
+        assert_eq!(torp.undo, vec![(101.0, Undo::Back(25_000.0))]);
+        assert_eq!(out.ammo, vec![(902, 1), (903, 3)]);
     }
 }

@@ -110,19 +110,22 @@ pub fn reason(b: &Brief) -> String {
         "feast" if b.dr.is_some_and(|d| d >= 1.5) => format!("赢了，伤害打到同船平均 {} 倍。", x(b.dr)),
         "feast" => format!("赢了，带走 {} 条船。", b.kills),
         "carried" if last => format!("赢了，裸经验排第 {rank}（倒数四名），躺赢。"),
-        "carried" => format!("赢了，但伤害才同船平均 {} 倍。", x(b.dr)),
+        "carried" if b.dr.is_some() => format!("赢了，但伤害才同船平均 {} 倍。", x(b.dr)),
+        "carried" => "赢了，躺赢。".into(),
         "easy" if b.wo.is_some_and(|w| w >= 0.7) => format!("赢了，分房优劣 {}，开局就顺风。", lean(b.wo)),
         "easy" => format!("赢了，4 分钟后胜率一直没低于 {}。", pc(b.pmin)),
         "win" => "赢了，正常发挥。".into(),
         "thrown" => format!("输了，胜率到过 {}，翻车了。", pc(b.pmax)),
         "tried" => format!("输了，经验排第 {rank} 尽力了。"),
         "instant" => format!("输了，才 {life} 就白给了。"),
-        "sudden" => format!("输了，{life} 就白给了，伤害仅同船场均 {} 倍。", x(b.dr)),
+        "sudden" if b.dr.is_some() => format!("输了，{life} 就白给了，伤害仅同船场均 {} 倍。", x(b.dr)),
+        "sudden" => format!("输了，{life} 就白给了。"),
         "blame" => "输了，这局背了战犯，比同水平沉得早很多、没打出作用。".into(),
         "steamrolled" => format!("输了，{} 速崩，剩 {} 比 {}。", at(b.duration), pair(b.left, 0), pair(b.left, 1)),
         "collapse" => format!("输了，前 7 分钟我方沉了 {} 条，敌方只沉 {} 条。", pair(b.lost7, 0), pair(b.lost7, 1)),
         "fed" if last => format!("输了，队内经验排第 {rank}，掉到倒数四名了。"),
-        "fed" => format!("输了，伤害才打到同船平均 {} 倍。", x(b.dr)),
+        "fed" if b.dr.is_some() => format!("输了，伤害才打到同船平均 {} 倍。", x(b.dr)),
+        "fed" => "输了，没打出作用。".into(),
         "rigged" => format!("输了，开局分房优劣才 {}。", lean(b.wo)),
         "dmg_loss" => format!("输了，伤害打了同船平均 {} 倍，可队内经验只排第 {rank}。", x(b.dr)),
         "helpless" => format!("输了，4 分钟后胜率最高也就 {}。", pc(b.pmax)),
@@ -138,7 +141,7 @@ pub type Runs = Vec<(String, bool)>;
 
 /// The sentences under a day's chart: the rooms counted, the grid cell's line, then the wins the rooms gave against
 pub fn say(c: &Card) -> Runs {
-    let k: Vec<&Brief> = c.rows.iter().filter(|r| r.wo.is_some()).collect();
+    let k: Vec<&Brief> = c.rows.iter().filter(|r| r.wo.is_some() && !r.is_draw()).collect();
     let bad: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w < 0.45)).collect();
     let good: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w > 0.55)).collect();
     let bw = bad.iter().filter(|r| r.win == 1).count();

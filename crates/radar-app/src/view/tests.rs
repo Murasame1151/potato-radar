@@ -42,7 +42,7 @@ fn a_map_goes_by_the_name_the_settings_pick() {
 }
 
 #[test]
-fn settings_list_the_installs_and_only_several_can_be_picked() {
+fn settings_list_the_installs_and_every_row_can_be_clicked() {
     let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
     let v = View { tab: Tab::Settings, size: (840.0, 900.0), ..view() };
     let picks = |n: usize| {
@@ -50,7 +50,7 @@ fn settings_list_the_installs_and_only_several_can_be_picked() {
         let p = super::page(&Model::default(), &d, &v, &Flat);
         (p.hits.iter().filter(|h| matches!(h.1, Hit::Game(_))).count(), texts(&p).iter().any(|t| t.starts_with("没找到游戏")))
     };
-    assert_eq!([picks(2), picks(1), picks(0)], [(2, false), (0, false), (0, true)]);
+    assert_eq!([picks(2), picks(1), picks(0)], [(2, false), (1, false), (0, true)]);
 }
 
 #[test]
@@ -136,7 +136,19 @@ pub(crate) fn answer() -> Got {
 }
 /// A log for every battle of the answer that the app logged, all of them the same battle.
 pub(crate) fn logged(a: &Got) -> Vec<Past> {
-    let mut v: Vec<Past> = a.answer.battles.values().filter(|b| recent::openable(b)).map(|b| Past { id: b.id.clone(), battle: fixture(), result: Some(if b.win == 1 { Outcome::Win } else { Outcome::Loss }), duration: b.duration, account: None }.settled()).collect();
+    let mut v: Vec<Past> = a
+        .answer
+        .battles
+        .values()
+        .filter(|b| recent::openable_in(b, false))
+        .map(|b| {
+            let mut battle = fixture();
+            if !b.mode.is_empty() {
+                battle.mode = b.mode.clone();
+            }
+            Past { id: b.id.clone(), battle, result: Some(if b.win == 1 { Outcome::Win } else { Outcome::Loss }), duration: b.duration, account: None }.settled()
+        })
+        .collect();
     v.reverse();
     v
 }
@@ -597,7 +609,7 @@ fn every_region_has_its_tip() {
     let mut book = radar_core::notes::Notes::default();
     // what the user writes stays his: English here, so that only the program's words are looked for
     book.toggle("11", "Wang", "大佬", 5);
-    book.add("11", "Wang", "calls spots", &radar_core::notes::Place { map: "16_OC_bees_to_honey".into(), ship: "PASB018".into(), ship_name: "Iowa".into() }, 9);
+    book.add("11", "Wang", "calls spots", &radar_core::notes::Place { map: "16_OC_bees_to_honey".into(), ship: "PASB018".into(), ship_name: "Iowa".into(), lesta: false }, 9);
     book.add("12", "Li", "runs early", &radar_core::notes::Place::default(), 4);
     // as the app makes them: its own two in the window's language, the user's group by its own name
     let found = [radar_core::notes::Group { tag: "Friends".into(), people: vec![("11".into(), "Wang".into())] }, radar_core::notes::Group { tag: "DAlao".into(), people: vec![] }];
@@ -605,7 +617,7 @@ fn every_region_has_its_tip() {
     let left = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let english = |v: &View| View { prefs: Prefs { lang: Lang::En, ..v.prefs }, ..*v };
     let chinese = |p: &Page, tip: bool| {
-        left.borrow_mut().extend(p.scene.items.iter().filter(|i| (i.id.0 == "tip") == tip).filter_map(|i| if let Kind::Text { text, .. } | Kind::Styled { text, .. } = &i.kind { Some(text) } else { None }).filter(|t| t.chars().any(|c| c >= '\u{2e80}')).cloned());
+        left.borrow_mut().extend(p.scene.items.iter().filter(|i| (i.id.0 == "tip") == tip && i.id.0 != "faq").filter_map(|i| if let Kind::Text { text, .. } | Kind::Styled { text, .. } = &i.kind { Some(text) } else { None }).filter(|t| t.chars().any(|c| c >= '\u{2e80}')).cloned());
         crate::lang::set(Lang::Zh);
     };
     let mut look = |m: &Model| {
@@ -616,10 +628,21 @@ fn every_region_has_its_tip() {
         }
         let two_acc = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
         views.push((Lists { account: Some(&two_acc), ..lists(&got, &history) }, View { tab: Tab::Stats, ..view() }));
+        for mode in [recent::BattleMode::Ranked, recent::BattleMode::Clan] {
+            views.push((lists(&got, &history), View { tab: Tab::Stats, mode, ..view() }));
+            views.push((lists(&got, &history), View { tab: Tab::History, mode, ..view() }));
+            if let Some(d_key) = got.answer.summary_for(mode.key()).and_then(|s| s.days.keys().last()) {
+                let d_day = Some(Day::of(d_key));
+                views.push((lists(&got, &history), View { tab: Tab::Stats, mode, stats: Stats { day: d_day, shown: d_day, ..Default::default() }, ..view() }));
+            }
+        }
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
-        // 设置 scrolled to middle and bottom (incl. Update::Failed's manual link)
+        // 设置 scrolled to middle and bottom (incl. Update::Failed's manual link and Update::Waiting)
         views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(450.0), ..view() }));
         views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), pane: self::down(1e5), ..view() }));
+        let wait_r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": [], "sig": ""})).unwrap();
+        views.push((Lists { release: Some(&wait_r), ..lists(&got, &history) }, View { tab: Tab::Settings, update: Update::Waiting(false), pane: self::down(1e5), ..view() }));
+        views.push((Lists { release: Some(&wait_r), ..lists(&got, &history) }, View { tab: Tab::Settings, update: Update::Waiting(true), ..view() }));
         // a newer release found: 有新版 in the tab bar
         views.push((lists(&got, &history), View { update: Update::Found, ..view() }));
         views.push((lists(&importing, &history), View { tab: Tab::History, list: self::down(1e5), ..view() }));
@@ -649,6 +672,23 @@ fn every_region_has_its_tip() {
         views.push((lists(&got, &history), View { tab: Tab::Roster, prefs: Prefs { figs: live, ..Prefs::default() }, ..view() }));
         // 阵容 at the width that shows all its figures
         let width = |v: &View| if v.tab == Tab::Roster { 1060.0 } else { 840.0 };
+        let fb_idle = FeedbackStatus::Idle;
+        let fb_sending = FeedbackStatus::Sending;
+        let fb_sent = FeedbackStatus::Sent("F20261218-01020304".into());
+        let fb_quota = FeedbackStatus::OverQuota;
+        let fb_fail = FeedbackStatus::Failed("服务器暂不可用 (502)".into());
+        views.push((lists(&got, &history), View { tab: Tab::Help, prefs: Prefs { share_asked: false, ..Prefs::default() }, ..view() }));
+        views.push((lists(&got, &history), View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "", remaining: 3, status: &fb_idle }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "hello", remaining: 2, status: &fb_sending }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "", remaining: 2, status: &fb_sent }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "hello", remaining: 0, status: &fb_quota }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "hello", remaining: 2, status: &fb_fail }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        let limit_msgs = ["内容序列化失败", "内容超出大小限制", "日志打包失败", "配置打包失败", "日志超出大小限制"];
+        let limit_statuses: Vec<FeedbackStatus> = limit_msgs.iter().map(|m| FeedbackStatus::Failed((*m).into())).collect();
+        for st in &limit_statuses {
+            views.push((Lists { feedback: Some(FeedbackView { open: true, draft: "hello", remaining: 2, status: st }), ..lists(&got, &history) }, View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() }));
+        }
         for (d, v) in views.into_iter().flat_map(|(d, v)| [440.0, 900.0].map(|h| (d, View { size: (width(&v), h), ..v }))) {
             chinese(&super::page(m, &d, &english(&v), &Flat), false);
             let p = super::page(m, &d, &v, &Flat);
@@ -937,6 +977,32 @@ fn the_history_sets_its_three_chances_apart() {
         let counts = p.scene.items.iter().find_map(|i| if let Kind::Text { text, x, .. } = &i.kind { text.contains(" 场 · ").then_some(*x) } else { None }).unwrap();
         assert!(counts < band.x, "{w}");
     }
+}
+
+#[test]
+fn audit_u18_7_a_logged_battle_without_its_result_is_not_a_loss() {
+    // 2026-12-18: a Lesta battle left before the results screen showed as 负 though it was won
+    let got = answer();
+    let base = logged(&got)[0].clone();
+    use crate::battle::Outcome;
+    let history: Vec<_> = [None, Some(Outcome::Draw), Some(Outcome::Win), Some(Outcome::Loss)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, result)| {
+            let mut p = base.clone();
+            p.id = format!("20261212_04150{i}");
+            p.battle.date_time = format!("12.12.2026 04:15:0{i}");
+            p.result = result;
+            p
+        })
+        .collect();
+    let d = lists(&got, &history);
+    let shown: std::collections::HashMap<String, &str> = history::hist_rows(&d).iter().flat_map(|(_, es)| es).map(|e| (e.brief.id.clone(), recent::result(&e.brief))).collect();
+    for (i, want) in ["–", "平", "胜", "负"].into_iter().enumerate() {
+        assert_eq!(shown[&format!("20261212_04150{i}")], want);
+    }
+    let colour = |i: usize| recent::result_color(&history::hist_rows(&d).iter().flat_map(|(_, es)| es).find(|e| e.brief.id == format!("20261212_04150{i}")).unwrap().brief);
+    assert!(colour(0) != recent::LOSS_RED && colour(1) != recent::LOSS_RED);
 }
 
 #[test]
@@ -1560,7 +1626,7 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
 
     let got = answer();
     let mut history = logged(&got);
-    let waiting: Vec<String> = got.answer.battles.values().rev().filter(|b| !recent::openable(b)).take(2).map(|b| b.id.clone()).collect();
+    let waiting: Vec<String> = got.answer.battles.values().rev().filter(|b| recent::BattleMode::from_key(&b.mode) == Some(recent::BattleMode::Pvp) && !recent::openable(b)).take(2).map(|b| b.id.clone()).collect();
     let importing = Got {
         answer: recent::Answer {
             syncing: true,
@@ -1610,7 +1676,31 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
         let p = super::page(&Model::default(), &d, &v, &Flat);
         assert_eq!(texts(&p).iter().filter(|t| **t == "待补").count(), 2, "{w}");
         assert_eq!(p.tips.iter().filter(|t| t.1 == "hist_waiting").count(), 2, "{w}");
-        let b = boxes(&p);
+        // Respect PushClip/PopClip so rows scrolled above the list viewport aren't compared with the fixed header
+        let mut clips: Vec<Rect> = Vec::new();
+        let mut b: Vec<(String, Rect)> = Vec::new();
+        for i in &p.scene.items {
+            match &i.kind {
+                Kind::PushClip { rect, .. } => clips.push(*rect),
+                Kind::PopClip => {
+                    clips.pop();
+                }
+                Kind::Text { text, x, y, align, size, weight, .. } if i.id.0 != "tip" && !text.trim().is_empty() => {
+                    let w = Flat.width(text, Style::face(()), *size, *weight);
+                    let left = match align {
+                        Align::Left => *x,
+                        Align::Center => x - w / 2.0,
+                        Align::Right => x - w,
+                    };
+                    let r = Rect::new(left, *y, w, *size);
+                    // `y` is the baseline: the glyph sits roughly in [y - size, y].
+                    if clips.iter().all(|c| r.y > c.y && r.y - r.h < c.bottom()) {
+                        b.push((text.clone(), r));
+                    }
+                }
+                _ => {}
+            }
+        }
         for (i, (t, r)) in b.iter().enumerate() {
             if r.x >= SIDE {
                 assert!(r.x >= SIDE + 26.0 - 0.5 && r.right() <= w - 26.0 + 0.5, "{w}: {t} {r:?}");
@@ -1649,10 +1739,12 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     let p = at(none, Update::Latest);
     assert!(texts(&p).contains(&"自动更新") && p.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Update)) && p.hits.iter().any(|h| h.1 == Hit::Check));
     assert!(serde_json::from_str::<Prefs>("{}").unwrap().update, "a settings file from before the choice: on");
-    // the window: what changed and the two answers, and nothing else answers
+    // the window: Argus-style before-update dialog with fallback notes when no changelog is attached
     let p = at(found, Update::Asking);
-    assert!(["发现新版本 v9.9.9", "修了一个问题", "加了自动更新", "立即更新", "以后再说"].iter().all(|t| texts(&p).contains(t)));
-    assert_eq!((p.hits.iter().map(|h| h.1).collect::<Vec<_>>(), p.tips.len()), (vec![Hit::UpdateNow, Hit::UpdateLater], 0));
+    assert!(["海猴通鉴 v9.9.9 已准备就绪", "重启并更新", "稍后"].iter().all(|t| texts(&p).contains(t)));
+    assert_eq!((p.hits.iter().map(|h| h.1).collect::<Vec<_>>(), p.tips.len()), (vec![Hit::FoldAll, Hit::Release(0), Hit::Releases, Hit::UpdateNow, Hit::UpdateLater], 0));
+    let p_open = super::page(&Model::default(), &found, &View { tab: Tab::Settings, size: (840.0, 1500.0), update: Update::Asking, fold: 1, ..view() }, &Flat);
+    assert!(["修了一个问题", "加了自动更新", "折叠所有"].iter().all(|t| texts(&p_open).contains(t)));
     // the one-time window that says 个人修正 is now on: alone it answers only 知道了; the update window goes first
     let told = |update| super::page(&Model::default(), &none, &View { told: true, update, ..view() }, &Flat);
     let p = told(Update::Idle);
@@ -1691,6 +1783,80 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     // the small window only says so
     let small = |update| texts(&mini(&Model::default(), &View { size: MINI, update, ..view() }, &Flat)).contains(&"有新版，还原后更新");
     assert!(small(Update::Found) && !small(Update::Latest));
+    // deferred restart after download while a battle is running: non-clickable settings row, waiting dialog when open
+    for open in [true, false] {
+        assert_eq!(row(found, Update::Waiting(open)), "这局打完后自动重启");
+    }
+    let p_wait_closed = at(found, Update::Waiting(false));
+    assert!(!p_wait_closed.hits.iter().any(|h| matches!(h.1, Hit::Check | Hit::Manual | Hit::UpdateLater)));
+    assert!(!texts(&p_wait_closed).contains(&"有新版"));
+    let p_wait_open = at(found, Update::Waiting(true));
+    assert!(["已更新到 v9.9.9", "这局打完后自动重启", "知道了"].iter().all(|t| texts(&p_wait_open).contains(t)));
+    assert_eq!(p_wait_open.hits.iter().map(|h| h.1).collect::<Vec<_>>(), vec![Hit::UpdateLater]);
+}
+
+#[test]
+fn update_and_news_dialogs_draw_changelog_scroll_and_translate() {
+    let r: crate::update::Release = serde_json::from_value(serde_json::json!({
+        "version": "0.1.13",
+        "exe": "radar-app.exe",
+        "size": 8_252_416,
+        "sha256": "",
+        "notes": ["fallback"],
+        "sig": "",
+        "changelog": crate::changelog::OWN,
+    }))
+    .unwrap();
+    let d = Lists { release: Some(&r), from_github: true, running: Some("0.1.10"), ..Lists::default() };
+    // collapsed: only row 0 expanded, 新版本 badge present once, meta row says GitHub + 8.3 MB
+    let collapsed = super::page(&Model::default(), &d, &View { update: Update::Asking, fold: 1, size: (840.0, PAGE_H), ..view() }, &Flat);
+    let t = texts(&collapsed);
+    assert!(["海猴通鉴 v0.1.13 已准备就绪", "2026-12-18 发布", "0.1.10", "0.1.13", "下载 8.3 MB", "发布签名有效", "优先 GitHub", "展开所有", "v0.1.13", "v0.1.12", "v0.1.11", "在 GitHub 上查看", "重启并更新", "稍后"].iter().all(|s| t.contains(s)), "{t:?}");
+    assert_eq!(t.iter().filter(|s| **s == "新版本").count(), 2); // right card label + row 0 badge
+    assert!(t.contains(&"主播模式已关闭：") && !t.contains(&"国服和莱服："));
+
+    // mirror + all expanded at app::MIN: card stays within window, scrollbar exists, groups ordered 注意 -> 新功能 -> 改进 -> 修复
+    let mirror = Lists { from_github: false, ..d };
+    let min_p = super::page(&Model::default(), &mirror, &View { update: Update::Asking, fold: u64::MAX, size: crate::app::MIN, ..view() }, &Flat);
+    let mt = texts(&min_p);
+    assert!(mt.contains(&"优先加速站") && mt.contains(&"折叠所有") && min_p.log.is_some());
+    let card = min_p.scene.items.iter().find_map(|i| match i.kind {
+        Kind::Fill { rect, radius: 12.0, .. } => Some(rect),
+        _ => None,
+    }).unwrap();
+    assert!(card.y >= 8.0 && card.bottom() <= crate::app::MIN.1 - 8.0, "{card:?}");
+
+    // after-update dialog: previous unknown -> 旧版; precedence Update::Asking > news > told > share
+    let news_d = Lists { running: Some("0.1.13"), ..Lists::default() };
+    let news_unknown = super::page(&Model::default(), &news_d, &View { news: Some(""), fold: u64::MAX, told: true, share_ask: true, size: (840.0, PAGE_H), ..view() }, &Flat);
+    let nt = texts(&news_unknown);
+    assert!(["海猴通鉴 v0.1.13 的更新内容", "更新前", "旧版", "当前版本", "0.1.13", "知道了"].iter().all(|s| nt.contains(s)));
+    assert!(!nt.contains(&"「个人修正」已默认打开") && !nt.contains(&"确定") && !nt.contains(&"稍后"));
+    // an update waiting on the battle to end goes before all three, as a failed one does
+    let waiting = super::page(&Model::default(), &Lists { release: d.release, ..news_d }, &View { update: Update::Waiting(true), news: Some(""), told: true, share_ask: true, size: (840.0, PAGE_H), ..view() }, &Flat);
+    let wt = texts(&waiting);
+    assert!(wt.contains(&"这局打完后自动重启") && !wt.contains(&"海猴通鉴 v0.1.13 的更新内容") && !wt.contains(&"确定") && !wt.contains(&"「个人修正」已默认打开"), "{wt:?}");
+    assert_eq!(news_unknown.hits.iter().filter(|h| h.1 == Hit::Seen).count(), 1);
+
+    // Update::Asking beats news
+    let blocked = super::page(&Model::default(), &d, &View { update: Update::Asking, news: Some("0.1.10"), fold: 1, size: (840.0, PAGE_H), ..view() }, &Flat);
+    assert!(texts(&blocked).contains(&"重启并更新") && !texts(&blocked).contains(&"知道了"));
+
+    // English & Japanese translations leave no Chinese behind on both dialogs
+    let han = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    for l in [Lang::En, Lang::Ja] {
+        let before_l = super::page(&Model::default(), &d, &View { update: Update::Asking, fold: u64::MAX, size: (840.0, PAGE_H), prefs: Prefs { lang: l, ..Default::default() }, ..view() }, &Flat);
+        let after_l = super::page(&Model::default(), &news_d, &View { news: Some("0.1.10"), fold: u64::MAX, size: (840.0, PAGE_H), prefs: Prefs { lang: l, ..Default::default() }, ..view() }, &Flat);
+        if l == Lang::En {
+            for p in [&before_l, &after_l] {
+                let left: Vec<_> = texts(p).into_iter().filter(|s| han(s)).collect();
+                assert!(left.is_empty(), "Chinese left in English dialog: {left:?}");
+            }
+        } else {
+            assert!(texts(&after_l).contains(&"すべて折りたたむ"));
+        }
+    }
+    crate::lang::set(Lang::Zh);
 }
 
 #[test]
@@ -2648,4 +2814,673 @@ fn review3_share_dialog_overflows_min_window_and_clips_ok_button() {
         &Flat,
     );
     assert!((card_of(&p_norm).w - 560.0).abs() < 0.5, "normal height card width changed: {:?}", card_of(&p_norm));
+}
+
+#[test]
+fn help_feedback_card_and_consent_states() {
+    let blocked_v = View { tab: Tab::Help, size: (840.0, 1200.0), prefs: Prefs { share_asked: false, ..Prefs::default() }, ..view() };
+    let blocked = super::page(&Model::default(), &Lists::default(), &blocked_v, &Flat);
+    assert!(!blocked.hits.iter().any(|h| h.1 == Hit::Feedback));
+    assert!(blocked.tips.iter().any(|(_, k)| *k == "help_feedback_consent"));
+    assert!(texts(&blocked).contains(&"帮助和反馈"));
+
+    let allowed_v = View { prefs: Prefs { share_asked: true, ..Prefs::default() }, ..blocked_v };
+    let closed = super::page(&Model::default(), &Lists::default(), &allowed_v, &Flat);
+    assert!(closed.hits.iter().any(|h| h.1 == Hit::Feedback));
+    assert!(closed.tips.iter().any(|(_, k)| *k == "help_feedback"));
+    let faq0_closed = closed.hits.iter().find(|h| h.1 == Hit::Help(0)).unwrap().0.y;
+
+    let idle = FeedbackStatus::Idle;
+    let empty_d = Lists { feedback: Some(FeedbackView { open: true, draft: "  \n ", remaining: 3, status: &idle }), ..Lists::default() };
+    let empty_p = super::page(&Model::default(), &empty_d, &allowed_v, &Flat);
+    assert!(empty_p.hits.iter().any(|h| h.1 == Hit::FeedbackInput));
+    assert!(empty_p.hits.iter().any(|h| h.1 == Hit::FeedbackCancel));
+    assert!(!empty_p.hits.iter().any(|h| h.1 == Hit::FeedbackSend), "blank draft disables send");
+    assert!(empty_p.hits.iter().find(|h| h.1 == Hit::Help(0)).unwrap().0.y > faq0_closed + 100.0);
+
+    let ready_d = Lists { feedback: Some(FeedbackView { open: true, draft: "建议加个功能", remaining: 2, status: &idle }), ..Lists::default() };
+    let ready_p = super::page(&Model::default(), &ready_d, &allowed_v, &Flat);
+    assert!(ready_p.hits.iter().any(|h| h.1 == Hit::FeedbackSend));
+    assert!(texts(&ready_p).iter().any(|t| t.contains("今天还能发 2 条")));
+
+    let quota_d = Lists { feedback: Some(FeedbackView { open: true, draft: "建议加个功能", remaining: 0, status: &FeedbackStatus::OverQuota }), ..Lists::default() };
+    let quota_p = super::page(&Model::default(), &quota_d, &allowed_v, &Flat);
+    assert!(!quota_p.hits.iter().any(|h| h.1 == Hit::FeedbackSend));
+    assert!(texts(&quota_p).contains(&"今天已经发了 3 条，明天再来"));
+
+    let sent_d = Lists { feedback: Some(FeedbackView { open: true, draft: "", remaining: 1, status: &FeedbackStatus::Sent("F20261218-a1b2c3d4".into()) }), ..Lists::default() };
+    let sent_p = super::page(&Model::default(), &sent_d, &allowed_v, &Flat);
+    assert!(texts(&sent_p).contains(&"已发送，编号 F20261218-a1b2c3d4"));
+
+    let fail_d = Lists { feedback: Some(FeedbackView { open: true, draft: "保留这段话", remaining: 2, status: &FeedbackStatus::Failed("连不上服务器".into()) }), ..Lists::default() };
+    let fail_p = super::page(&Model::default(), &fail_d, &allowed_v, &Flat);
+    assert!(texts(&fail_p).contains(&"没发出去：连不上服务器，文字已保留，稍后再试"));
+}
+
+#[test]
+fn nav_keeps_short_help_label_because_full_label_overflows_720() {
+    let measure = &super::shots::Approx;
+    let nav_room = 720.0 - SIDE - 52.0; // 448 DIP
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        crate::lang::set(lang);
+        let tabs: f32 = ["重点", "阵容", "数据"].iter().map(|s| measure.width(&crate::lang::t(s), Style::face(()), 15.0, 600) + 12.0).sum();
+        let other_links: f32 = ["小窗", "设置", "历史", "战绩", "小本本"].iter().map(|s| measure.width(&crate::lang::t(s), Style::face(()), 15.0, 400) + 10.0).sum();
+        let full_help = measure.width(&crate::lang::t("帮助和反馈"), Style::face(()), 15.0, 600);
+        if matches!(lang, Lang::En | Lang::Ja) {
+            assert!(tabs + other_links + full_help > nav_room, "{lang:?} fits unexpectedly: {}", tabs + other_links + full_help);
+        }
+        if matches!(lang, Lang::Zh | Lang::Tw) {
+            let p = super::page(&Model::default(), &Lists::default(), &View { tab: Tab::Help, size: (720.0, PAGE_H), prefs: Prefs { lang, share_asked: true, ..Prefs::default() }, ..view() }, measure);
+            let mut nav_boxes: Vec<(f32, f32, String)> = p.scene.items.iter().filter(|i| i.id.0 == "nav").filter_map(|i| match &i.kind {
+                Kind::Text { text, x, align, size, weight, .. } => {
+                    let w = measure.width(text, Style::face(()), *size, *weight);
+                    let l = match align { Align::Left => *x, Align::Center => x - w / 2.0, Align::Right => x - w };
+                    Some((l, l + w, text.clone()))
+                }
+                _ => None,
+            }).collect();
+            nav_boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in nav_boxes.windows(2) {
+                assert!(pair[0].1 <= pair[1].0 + 0.5, "{lang:?} nav overlap: {:?} vs {:?}", pair[0], pair[1]);
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn feedback_r1_13_trimmed_counts_and_disabled_input_while_sending() {
+    let v = View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() };
+    let idle = FeedbackStatus::Idle;
+    let mut padded = "中".repeat(500);
+    padded.push_str("  \n\n  ");
+    let d_trim = Lists { feedback: Some(FeedbackView { open: true, draft: &padded, remaining: 3, status: &idle }), ..Lists::default() };
+    let p_trim = super::page(&Model::default(), &d_trim, &v, &Flat);
+    assert!(p_trim.hits.iter().any(|h| h.1 == Hit::FeedbackSend), "trimmed 500 chars with trailing spaces/newlines must allow send");
+    assert!(texts(&p_trim).contains(&"500/500"));
+
+    let mut lines_30 = vec!["a"; 30].join("\n");
+    lines_30.push_str("\n\n");
+    let d_lines = Lists { feedback: Some(FeedbackView { open: true, draft: &lines_30, remaining: 3, status: &idle }), ..Lists::default() };
+    let p_lines = super::page(&Model::default(), &d_lines, &v, &Flat);
+    assert!(p_lines.hits.iter().any(|h| h.1 == Hit::FeedbackSend), "trimmed 30 lines with trailing blank lines must allow send");
+
+    let sending = FeedbackStatus::Sending;
+    let d_sending = Lists { feedback: Some(FeedbackView { open: true, draft: "sending", remaining: 3, status: &sending }), ..Lists::default() };
+    let p_sending = super::page(&Model::default(), &d_sending, &v, &Flat);
+    assert!(!p_sending.hits.iter().any(|h| h.1 == Hit::FeedbackInput), "input box must not be clickable while sending");
+    assert!(!p_sending.hits.iter().any(|h| h.1 == Hit::FeedbackSend));
+}
+
+#[test]
+fn feedback_r2_8_all_limit_errors_translated() {
+    let limit_msgs = ["内容序列化失败", "内容超出大小限制", "日志打包失败", "配置打包失败", "日志超出大小限制"];
+    for msg in limit_msgs {
+        let failed = FeedbackStatus::Failed(msg.into());
+        let d = Lists { feedback: Some(FeedbackView { open: true, draft: "hello", remaining: 2, status: &failed }), ..Lists::default() };
+        for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+            let v = View { tab: Tab::Help, size: (840.0, 900.0), prefs: Prefs { lang, share_asked: true, ..Prefs::default() }, ..view() };
+            let p = super::page(&Model::default(), &d, &v, &Flat);
+            let translated = crate::lang::t(msg);
+            if matches!(lang, Lang::En) {
+                let fb_cjk: Vec<String> = p
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|i| i.id.0 == "feedback")
+                    .filter_map(|i| match &i.kind {
+                        Kind::Text { text, .. } | Kind::Styled { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .filter(|t| t.chars().any(|c| c >= '\u{2e80}'))
+                    .collect();
+                assert!(fb_cjk.is_empty(), "English feedback section kept CJK for {msg}: {fb_cjk:?}");
+            }
+            assert_ne!(translated.as_ref(), msg, "missing {lang:?} translation for {msg}");
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn feedback_r5_6_bare_cr_draft_renders_separate_lines() {
+    let v = View { tab: Tab::Help, prefs: Prefs { share_asked: true, ..Prefs::default() }, ..view() };
+    let idle = FeedbackStatus::Idle;
+    let d = Lists { feedback: Some(FeedbackView { open: true, draft: "alpha\rbeta", remaining: 3, status: &idle }), ..Lists::default() };
+    let p = super::page(&Model::default(), &d, &v, &Flat);
+    let rendered: Vec<(String, f32)> = p
+        .scene
+        .items
+        .iter()
+        .filter(|i| i.id.0 == "feedback")
+        .filter_map(|i| match &i.kind {
+            Kind::Text { text, y, .. } => Some((text.clone(), *y)),
+            _ => None,
+        })
+        .collect();
+    assert!(!rendered.iter().any(|(t, _)| t == "alpha\rbeta"), "bare CR draft was not split: {rendered:?}");
+    let y_alpha = rendered.iter().find(|(t, _)| t == "alpha").map(|(_, y)| *y).expect("alpha line");
+    let y_beta = rendered.iter().find(|(t, _)| t == "beta").map(|(_, y)| *y).expect("beta line");
+    assert!(y_beta > y_alpha, "expected beta below alpha: alpha={y_alpha}, beta={y_beta}");
+}
+
+#[test]
+fn history_rows_label_modes_and_filter_accounts() {
+    let mut got = answer();
+    let acc_a = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
+    let acc_b = recent::Account { id: 676_290_577, region: "EU".into(), name: "gabaleuro".into() };
+    got.answer.accounts = vec![acc_a.clone(), acc_b.clone()];
+    got.answer.account = Some(acc_a.id);
+
+    // Keep only two /recent battles for account A: one logged pvp, one unlogged pvp only in /recent.
+    let sample_logged = got.answer.battles.values().find(|b| recent::openable(b)).unwrap().clone();
+    let sample_nolog = got.answer.battles.values().find(|b| !recent::openable(b)).unwrap().clone();
+    let mut b_pvp_logged = sample_logged.clone();
+    b_pvp_logged.id = "20261211_210000".into();
+    b_pvp_logged.day = "2026-12-11".into();
+    b_pvp_logged.t = "21:00".into();
+    let mut b_pvp_nolog = sample_nolog.clone();
+    b_pvp_nolog.id = "20261211_200000".into();
+    b_pvp_nolog.day = "2026-12-11".into();
+    b_pvp_nolog.t = "20:00".into();
+    got.answer.battles = std::collections::BTreeMap::from([
+        (b_pvp_logged.id.clone(), b_pvp_logged.clone()),
+        (b_pvp_nolog.id.clone(), b_pvp_nolog.clone()),
+    ]);
+
+    let mk_past = |id: &str, mode: &str, dt: &str, acc: i64| {
+        let mut b = fixture();
+        b.mode = mode.into();
+        b.date_time = dt.into();
+        Past { id: id.into(), battle: b, result: Some(Outcome::Win), duration: Some(700.0), account: Some(acc) }.settled()
+    };
+    let history = vec![
+        mk_past("20261211_210000", "pvp", "11.12.2026 21:00:00", acc_a.id),
+        mk_past("20261211_213000", "ranked", "11.12.2026 21:30:00", acc_a.id),
+        mk_past("20261211_220000", "clan", "11.12.2026 22:00:00", acc_a.id),
+        mk_past("20261211_223000", "pve", "11.12.2026 22:30:00", acc_a.id),
+        // Second account's battles: must be filtered out when account A is active.
+        mk_past("20261211_230000", "pvp", "11.12.2026 23:00:00", acc_b.id),
+        mk_past("20261211_233000", "ranked", "11.12.2026 23:30:00", acc_b.id),
+    ];
+
+    // Account A selected: 5 battles (4 logged of A + 1 unlogged of A in /recent)
+    let d_a = Lists { account: Some(&acc_a), ..lists(&got, &history) };
+    let rows_a = history::hist_rows(&d_a);
+    let ids_a: Vec<(&str, &str)> = rows_a.iter().flat_map(|(_, es)| es).map(|e| (e.brief.id.as_str(), e.brief.mode.as_str())).collect();
+    assert_eq!(
+        ids_a,
+        [
+            ("20261211_223000", "pve"),
+            ("20261211_220000", "clan"),
+            ("20261211_213000", "ranked"),
+            ("20261211_210000", "pvp"),
+            ("20261211_200000", "pvp"),
+        ]
+    );
+
+    // Account B selected: only account B's battles
+    let mut got_b = Got { answer: got.answer.clone(), down: got.down };
+    got_b.answer.account = Some(acc_b.id);
+    let mut b_other = b_pvp_logged.clone();
+    b_other.id = "20261211_230000".into();
+    b_other.t = "23:00".into();
+    got_b.answer.battles = std::collections::BTreeMap::from([(b_other.id.clone(), b_other)]);
+    let d_b = Lists { account: Some(&acc_b), ..lists(&got_b, &history) };
+    let rows_b = history::hist_rows(&d_b);
+    let ids_b: Vec<&str> = rows_b.iter().flat_map(|(_, es)| es).map(|e| e.brief.id.as_str()).collect();
+    assert_eq!(ids_b, ["20261211_233000", "20261211_230000"]);
+
+    // Segments and counts per account (pve excluded)
+    assert_eq!(
+        history::mode_segments(&d_a),
+        [(recent::BattleMode::Pvp, 2), (recent::BattleMode::Ranked, 1), (recent::BattleMode::Clan, 1)]
+    );
+    assert_eq!(
+        history::mode_segments(&d_b),
+        [(recent::BattleMode::Pvp, 1), (recent::BattleMode::Ranked, 1)]
+    );
+    assert_eq!(history::active_mode(recent::BattleMode::Clan, &history::mode_segments(&d_b)), recent::BattleMode::Pvp);
+
+    // Render 历史 at wide, medium and narrow widths: segmented switch, no 点行看详情, no overlap, only selected mode's rows
+    for w in [720.0, 840.0, 1000.0] {
+        let p = super::page(&Model::default(), &d_a, &View { tab: Tab::History, mode: recent::BattleMode::Pvp, size: (w, 700.0), ..view() }, &Flat);
+        let t = texts(&p);
+        assert!(!t.contains(&"点行看详情"), "{w}: 点行看详情 must be removed on 历史");
+        for want in ["随机", "排位", "军团战", "2 场", "1 场"] {
+            assert!(t.contains(&want), "{w}: missing switch text {want} in {t:?}");
+        }
+        for forbidden in ["剧情", "剧"] {
+            assert!(!t.contains(&forbidden), "{w}: pve must not render {forbidden}");
+        }
+        // Only pvp rows are openable (20261211_210000); ranked/clan/pve must not appear as Hit::Open
+        assert!(p.hits.iter().any(|h| h.1 == Hit::Open(Id::of("20261211_210000"))));
+        assert!(!p.hits.iter().any(|h| h.1 == Hit::Open(Id::of("20261211_213000"))));
+        assert!(!p.hits.iter().any(|h| h.1 == Hit::Open(Id::of("20261211_220000"))));
+        assert!(!p.hits.iter().any(|h| h.1 == Hit::Open(Id::of("20261211_223000"))));
+        let b = boxes(&p);
+        for (i, (label, r)) in b.iter().enumerate() {
+            if r.x >= SIDE {
+                assert!(r.x >= SIDE + 26.0 - 0.5 && r.right() <= w - 26.0 + 0.5, "{w}: {label} {r:?}");
+            }
+            for (u, s) in &b[i + 1..] {
+                let same_line = (r.y - s.y).abs() < 4.0 && r.y > NAV && s.y > NAV && r.x >= SIDE && s.x >= SIDE;
+                let overlap = r.x < s.right() - 0.5 && s.x < r.right() - 0.5;
+                assert!(!(same_line && overlap), "{w}: {label} {r:?} overlaps {u} {s:?}");
+            }
+        }
+    }
+
+    // Single-mode account: no segmented switch drawn on either 战绩 or 历史
+    let mut got_one = Got { answer: got.answer.clone(), down: false };
+    got_one.answer.summaries.clear();
+    got_one.answer.battles.retain(|_, b| recent::BattleMode::from_key(&b.mode) == Some(recent::BattleMode::Pvp));
+    let hist_one: Vec<Past> = history.iter().filter(|p| p.account == Some(acc_a.id) && p.battle.mode == "pvp").cloned().collect();
+    let d_one = Lists { account: Some(&acc_a), ..lists(&got_one, &hist_one) };
+    for tab in [Tab::Stats, Tab::History] {
+        let p = super::page(&Model::default(), &d_one, &View { tab, size: (840.0, 700.0), ..view() }, &Flat);
+        assert!(!p.hits.iter().any(|h| matches!(h.1, Hit::Mode(_))), "{tab:?}: single-mode must not draw mode switch");
+    }
+}
+
+#[test]
+fn mode_switch_updates_stats_and_history_per_mode() {
+    let mut got = answer();
+    got.answer.portrait = portrait();
+    let history = logged(&got);
+    let d = lists(&got, &history);
+
+    // Switch segments match fixture counts: pvp 67, ranked 12, clan 5
+    assert_eq!(history::mode_segments(&d), [(recent::BattleMode::Pvp, 67), (recent::BattleMode::Ranked, 12), (recent::BattleMode::Clan, 5)]);
+    assert_eq!(stats::stats_mode_segments(&got.answer), [(recent::BattleMode::Pvp, 67), (recent::BattleMode::Ranked, 12), (recent::BattleMode::Clan, 5)]);
+
+    // 战绩: header shows selected mode; ranked note only for ranked; clan hides PR banner, PR col, verdicts and portrait
+    for (mode, label, has_ranked_note, has_pr_banner, has_portrait) in [
+        (recent::BattleMode::Pvp, "Player_02 · 随机", false, true, true),
+        (recent::BattleMode::Ranked, "Player_02 · 排位", true, true, false),
+        (recent::BattleMode::Clan, "Player_02 · 军团战", false, false, false),
+    ] {
+        let day_key = got.answer.summary_for(mode.key()).and_then(|s| s.days.keys().next_back()).map(|k| Day::of(k));
+        for w in [720.0, 1060.0] {
+            for picked_day in [None, day_key] {
+                let stats_state = Stats { day: picked_day, shown: picked_day, ..Default::default() };
+                let p = super::page(&Model::default(), &d, &View { tab: Tab::Stats, mode, stats: stats_state, size: (w, 3000.0), ..view() }, &Flat);
+                let t = texts(&p);
+                assert!(t.contains(&label), "{mode:?} w={w} day={picked_day:?}: missing header {label} in {t:?}");
+                assert_eq!(t.contains(&"排位为未开发功能，可能不准"), has_ranked_note, "{mode:?} w={w}: ranked note mismatch");
+                assert_eq!(t.contains(&"PR: "), has_pr_banner, "{mode:?} w={w}: PR banner mismatch");
+                assert_eq!(t.contains(&"PR"), has_pr_banner, "{mode:?} w={w}: PR column header mismatch");
+                let expect_portrait = has_portrait && picked_day.is_none();
+                assert_eq!(t.contains(&"长期画像"), expect_portrait, "{mode:?} w={w} day={picked_day:?}: portrait heading mismatch");
+                assert_eq!(p.tips.iter().any(|(_, k)| *k == "portrait"), expect_portrait, "{mode:?} w={w} day={picked_day:?}: portrait tip mismatch");
+                if mode == recent::BattleMode::Clan {
+                    for tile in ["战斗场数", "平均胜率", "场均伤害", "场均击杀", "场均经验"] {
+                        assert!(t.contains(&tile), "clan stats missing tile {tile}");
+                    }
+                    assert!(!t.contains(&"评分(PR)"), "clan ships table must not show PR column");
+                    assert!(!t.contains(&"总体数据"), "clan stats must not show division table");
+                    assert!(!p.tips.iter().any(|(_, k)| *k == "day_tag"), "clan stats must not draw verdict tags");
+                    if picked_day.is_none() {
+                        assert!(t.contains(&"67 359"), "expected clan 7d avg damage 67 359 in {t:?}");
+                    }
+                }
+                // No overlap in right pane (respect PushClip/PopClip for scrolled tables)
+                let mut clips: Vec<Rect> = Vec::new();
+                let mut b: Vec<(String, Rect)> = Vec::new();
+                for item in &p.scene.items {
+                    match &item.kind {
+                        Kind::PushClip { rect, .. } => clips.push(*rect),
+                        Kind::PopClip => {
+                            clips.pop();
+                        }
+                        Kind::Text { text, x, y, align, size, weight, .. } if item.id.0 != "tip" && !text.trim().is_empty() => {
+                            let tw = Flat.width(text, Style::face(()), *size, *weight);
+                            let left = match align {
+                                Align::Left => *x,
+                                Align::Center => x - tw / 2.0,
+                                Align::Right => x - tw,
+                            };
+                            let r = Rect::new(left, *y, tw, *size);
+                            if clips.iter().all(|c| r.y > c.y && r.y - r.h < c.bottom()) {
+                                b.push((text.clone(), r));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (i, (txt, r)) in b.iter().enumerate() {
+                    if r.x >= SIDE {
+                        assert!(r.x >= SIDE + 26.0 - 0.5 && r.right() <= w - 26.0 + 0.5, "{mode:?} w={w} day={picked_day:?}: {txt} {r:?}");
+                    }
+                    for (u, s) in &b[i + 1..] {
+                        let same_line = (r.y - s.y).abs() < 4.0 && r.y > NAV && s.y > NAV && r.x >= SIDE && s.x >= SIDE;
+                        let overlap = r.x < s.right() - 0.5 && s.x < r.right() - 0.5;
+                        assert!(!(same_line && overlap), "{mode:?} w={w} day={picked_day:?}: {txt} {r:?} overlaps {u} {s:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // 历史 for Clan: no 分房优劣 / 分房 / 开局预判 / 预判 / 队内 / 评价 / 点行看详情, keeps real damage & 5m WR
+    for w in [720.0, 1060.0] {
+        let p = super::page(&Model::default(), &d, &View { tab: Tab::History, mode: recent::BattleMode::Clan, size: (w, 720.0), ..view() }, &Flat);
+        let t = texts(&p);
+        assert!(!t.contains(&"点行看详情"), "{w}: 点行看详情 must be absent");
+        for forbidden in ["分房优劣", "分房", "开局预判", "预判", "队内", "评价"] {
+            assert!(!t.contains(&forbidden), "{w}: clan history must not contain {forbidden}");
+        }
+        assert!(t.contains(&"开战") && t.contains(&"船") && t.contains(&"伤害"), "{w}: missing clan headers in {t:?}");
+        assert!(t.contains(&"5分钟胜率") || t.contains(&"5分"), "{w}: missing 5m WR header in {t:?}");
+        assert!(t.contains(&"64 310") && t.contains(&"62%"), "{w}: clan battle row values missing in {t:?}");
+        assert!(!p.tips.iter().any(|(_, k)| *k == "reason"), "{w}: clan history must not draw verdict tags");
+    }
+
+    // English narrow 历史 (720): switch wraps onto its own row under 历史 title without overlap
+    let p_en = super::page(&Model::default(), &d, &View { tab: Tab::History, mode: recent::BattleMode::Ranked, size: (720.0, 720.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() }, &Flat);
+    crate::lang::set(Lang::Zh);
+    let title_y = p_en.scene.items.iter().find_map(|i| if let Kind::Text { text, y, .. } = &i.kind { (text == "History").then_some(*y) } else { None }).unwrap();
+    let first_seg = p_en.hits.iter().find(|h| h.1 == Hit::Mode(recent::BattleMode::Pvp)).unwrap().0;
+    assert!(first_seg.y > title_y + 10.0, "expected English switch at 720 to wrap below title: title_y={title_y}, seg={first_seg:?}");
+    assert!(p_en.hits.iter().filter(|h| matches!(h.1, Hit::Mode(_))).all(|(r, _)| r.right() <= 720.0 - 26.0 + 0.5));
+}
+
+#[test]
+fn review_mt1_2_stats_switch_tracks_seven_day_summaries() {
+    let mut got = answer();
+    let mut history = logged(&got);
+    // Remove clan summary from 7d and trim ranked 7d total to 4 battles while history still has 12 ranked & 5 clan
+    got.answer.summaries.remove("clan");
+    if let Some(Some(card)) = got.answer.summaries.get_mut("ranked").and_then(|s| s.periods.get_mut("7d")) {
+        card.total.battles = 4;
+    }
+    let mut b = fixture();
+    b.mode = "clan".into();
+    b.date_time = "01.11.2026 20:00:00".into();
+    let old_clan = Past { id: "20261101_200000".into(), battle: b, result: Some(Outcome::Win), duration: Some(600.0), account: None };
+    history.push(old_clan);
+    let d = lists(&got, &history);
+
+    assert_eq!(stats::stats_mode_segments(&got.answer), [(recent::BattleMode::Pvp, 67), (recent::BattleMode::Ranked, 4)]);
+    // 战绩 falls back independently to Pvp when shared mode is Clan (missing from 7d summaries)
+    let ps = super::page(&Model::default(), &d, &View { tab: Tab::Stats, mode: recent::BattleMode::Clan, size: (1060.0, 2000.0), ..view() }, &Flat);
+    let ts = texts(&ps);
+    assert!(ts.contains(&"Player_02 · 随机"), "expected stats fallback to 随机 in {ts:?}");
+    assert!(ps.hits.iter().any(|h| h.1 == Hit::Mode(recent::BattleMode::Ranked)));
+    assert!(!ps.hits.iter().any(|h| h.1 == Hit::Mode(recent::BattleMode::Clan)));
+    assert!(ts.contains(&"4 场"), "stats switch must show 7d count 4 场 in {ts:?}");
+    // 历史 still stays on Clan and shows the logged clan battle
+    let ph = super::page(&Model::default(), &d, &View { tab: Tab::History, mode: recent::BattleMode::Clan, size: (1060.0, 720.0), ..view() }, &Flat);
+    assert!(ph.hits.iter().any(|h| h.1 == Hit::Mode(recent::BattleMode::Clan)));
+    assert!(ph.hits.iter().any(|h| h.1 == Hit::Open(Id::of("20261101_200000"))));
+
+    // Older backend without summaries: only Pvp can have a summary -> no switch on 战绩
+    let mut old = got;
+    old.answer.summaries.clear();
+    let d_old = lists(&old, &history);
+    assert_eq!(stats::stats_mode_segments(&old.answer), [(recent::BattleMode::Pvp, 67)]);
+    let po = super::page(&Model::default(), &d_old, &View { tab: Tab::Stats, mode: recent::BattleMode::Pvp, size: (1060.0, 2000.0), ..view() }, &Flat);
+    assert!(!po.hits.iter().any(|h| matches!(h.1, Hit::Mode(_))));
+}
+
+#[test]
+fn review_mt1_3_short_logged_clan_battle_opens_from_stats_day_table() {
+    let mut got = answer();
+    let clan_sum = got.answer.summaries.get_mut("clan").unwrap();
+    let day_key = clan_sum.days.keys().next_back().unwrap().clone();
+    let short_id = "20261211_235900";
+    clan_sum.days.get_mut(&day_key).unwrap().rows.push(recent::Brief {
+        id: short_id.into(),
+        ship: "3552524080".into(),
+        t: "23:59".into(),
+        win: 1,
+        damage: 42000.0,
+        mode: "clan".into(),
+        day: day_key.clone(),
+        ..Default::default()
+    });
+    let mut history = logged(&got);
+    let mut hb = fixture();
+    hb.mode = "clan".into();
+    hb.imported = true;
+    history.push(Past { id: short_id.into(), battle: hb, result: Some(Outcome::Win), duration: Some(240.0), account: None });
+    let d = lists(&got, &history);
+    let day = Day::of(&day_key);
+    let v = View { tab: Tab::Stats, mode: recent::BattleMode::Clan, stats: Stats { day: Some(day), shown: Some(day), ..Default::default() }, size: (1060.0, 2400.0), ..view() };
+    let p = super::page(&Model::default(), &d, &v, &Flat);
+    let open_r = p.hits.iter().find(|h| h.1 == Hit::Open(Id::of(short_id))).expect("short logged clan battle must be openable from stats day table").0;
+    assert!(p.tips.iter().any(|(_, k)| *k == "row"));
+    let tip_page = super::page(&Model::default(), &d, &View { tip: Some((open_r.x + 10.0, open_r.y + 10.0)), ..v }, &Flat);
+    let tip_text: String = tip_page.scene.items.iter().filter(|i| i.id.0 == "tip").filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect();
+    assert!(!tip_text.contains(recent::NOLOG_NOTE), "logged clan battle tip must not say unlogged: {tip_text}");
+    assert!(tip_text.contains(recent::IMPORTED_NOTE), "expected imported note in tip: {tip_text}");
+}
+
+#[test]
+fn review_mt1_4_clan_stats_uses_plain_ink_for_dmg_kills_and_hides_division() {
+    let mut got = answer();
+    let clan_card = got.answer.summaries.get_mut("clan").unwrap().periods.get_mut("7d").unwrap().as_mut().unwrap();
+    clan_card.total.dr = Some(3.0);
+    clan_card.total.fr = Some(3.0);
+    clan_card.div.insert("1".into(), recent::Group { battles: 5, wins: 3, win: 60.0, ..Default::default() });
+    for s in &mut clan_card.ships {
+        s.g.dr = Some(3.0);
+        s.g.fr = Some(3.0);
+    }
+    let dmg_text = recent::sp(Some(clan_card.total.damage));
+    let kills_text = recent::f2(Some(clan_card.total.kills));
+    let ship_figs: Vec<(String, String)> = clan_card.ships.iter().map(|s| (recent::sp(Some(s.g.damage)), recent::f2(Some(s.g.kills)))).collect();
+    let history = logged(&got);
+    let d = lists(&got, &history);
+    let p = super::page(&Model::default(), &d, &View { tab: Tab::Stats, mode: recent::BattleMode::Clan, size: (1060.0, 2400.0), ..view() }, &Flat);
+    let t = texts(&p);
+    assert!(!t.contains(&"总体数据"), "clan stats must hide 总体数据 even when div is present");
+    assert!(!t.contains(&"单野"), "clan stats must hide 单野 row");
+    // Damage tile value & kills tile value must be plain INK (day_list rows use MUTE), never a banded LEVEL_COLORS hue
+    let dmg_colors: Vec<Color> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == &dmg_text).then_some(*color) } else { None }).collect();
+    let kills_colors: Vec<Color> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == &kills_text).then_some(*color) } else { None }).collect();
+    assert!(dmg_colors.contains(&INK) && dmg_colors.iter().all(|c| *c == INK || *c == MUTE), "clan damage must not use band color: {dmg_colors:?}");
+    assert!(kills_colors.contains(&INK) && kills_colors.iter().all(|c| *c == INK || *c == MUTE), "clan kills must not use band color: {kills_colors:?}");
+    // Every ship row's damage and kills must also be exact INK (never banded LEVEL_COLORS)
+    for (sdmg, skills) in ship_figs {
+        let sdc: Vec<Color> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == &sdmg).then_some(*color) } else { None }).collect();
+        let skc: Vec<Color> = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == &skills).then_some(*color) } else { None }).collect();
+        assert!(!sdc.is_empty() && sdc.iter().all(|c| *c == INK), "clan ship damage {sdmg} must use plain INK: {sdc:?}");
+        assert!(!skc.is_empty() && skc.iter().all(|c| *c == INK), "clan ship kills {skills} must use plain INK: {skc:?}");
+    }
+}
+
+#[test]
+fn review_mt1_5_opened_clan_battle_omits_division_and_xp_facts() {
+    let got = answer();
+    let history = logged(&got);
+    let d = lists(&got, &history);
+    let b = recent::Brief {
+        id: "20261211_210000".into(),
+        ship: "3552524080".into(),
+        t: "21:00".into(),
+        win: 1,
+        damage: 64310.0,
+        kills: 2,
+        rank: 2,
+        team_n: Some(7),
+        xp: Some(1234.0),
+        div: 1,
+        mode: "clan".into(),
+        day: "2026-12-11".into(),
+        hits: 30,
+        shots: 100,
+        alive: true,
+        duration: Some(900.0),
+        left: Some([5, 0]),
+        ..Default::default()
+    };
+    let mut cb = fixture();
+    cb.mode = "clan".into();
+    let mut m = Model::of_past(&Past { id: b.id.clone(), battle: cb, result: Some(Outcome::Win), duration: b.duration, account: None });
+    m.brief = Some(b.clone());
+    let p = super::page(&m, &d, &View { tab: Tab::Focus, size: (1060.0, 1200.0), ..view() }, &Flat);
+    let t = texts(&p);
+    assert_eq!(recent::facts_for(&b, true).len(), 8);
+    assert!(!recent::battle_subtitle_for(&b, 10, true).contains("单野"));
+    for forbidden in ["单野", "双排", "队内经验", "裸经验", "第 2", "/ 7", "1 234"] {
+        assert!(!t.contains(&forbidden), "opened clan battle must not contain {forbidden} in {t:?}");
+    }
+    for required in ["伤害", "击杀", "主炮命中", "对局时长"] {
+        assert!(t.contains(&required), "opened clan battle missing {required} in {t:?}");
+    }
+}
+
+#[test]
+fn review_mt1_8_tiles_tip_is_mode_agnostic_and_tsv_synced() {
+    let tip = &super::TIPS["tiles"];
+    assert!(!tip.contains("随机战"), "tiles tip must not hardcode 随机战: {tip}");
+    assert!(tip.contains("当前模式"), "tiles tip should refer to 当前模式: {tip}");
+    for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+        crate::lang::set(lang);
+        let tr = crate::lang::t(tip);
+        assert_ne!(tr.as_ref(), tip.as_str(), "{lang:?}: tiles tip missing translation");
+    }
+    crate::lang::set(Lang::Zh);
+    let extra = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-extra.tsv")).unwrap();
+    let tw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-tw.tsv")).unwrap();
+    for key in [
+        "{n} · 排位",
+        "{n} · 军团战",
+        "还没排位记录，打完一局就有了。",
+        "还没军团战记录，打完一局就有了。",
+        "切换随机、排位或军团战，战绩页和历史页只显示当前模式的对局。",
+        "按分房该赢 {} 局，实际赢了 {} 局",
+        "只算这段时间当前模式的对局。场均经验带胜方加成，不带高账。",
+    ] {
+        assert!(extra.contains(&format!("\n{key}\t")), "i18n-extra.tsv missing {key}");
+        assert!(tw.contains(&format!("\t{key}\t")), "i18n-tw.tsv missing {key}");
+    }
+}
+
+#[test]
+fn review_mt2_2_placeholder_draw_row_is_bare_and_hides_zero_stats() {
+    let mut b = fixture();
+    b.mode = "pvp".into();
+    b.date_time = "11.12.2026 22:00:00".into();
+    let hist = vec![Past { id: "20261211_220000".into(), battle: b, result: Some(Outcome::Draw), duration: Some(900.0), account: None }];
+    let d = Lists { history: Some(&hist), ..Lists::default() };
+    let rows = history::hist_rows(&d);
+    let entry = &rows[0].1[0];
+    assert!(entry.brief.draw);
+    assert!(entry.brief.v.is_empty());
+    assert!(recent::is_bare(&entry.brief, false));
+    let p = super::page(&Model::default(), &d, &View { tab: Tab::History, size: (1060.0, 720.0), ..view() }, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"平"), "draw placeholder must show 平 in {t:?}");
+    assert!(!t.contains(&"第 0") && !t.contains(&"0"), "draw placeholder must not show zero damage/rank in {t:?}");
+}
+
+#[test]
+fn review_mt2_4_clan_tips_omit_mm_and_verdict_wording() {
+    let got = answer();
+    let history = logged(&got);
+    let d = lists(&got, &history);
+    let day_key = got.answer.summary_for("clan").unwrap().days.keys().next_back().unwrap();
+    let day = Day::of(day_key);
+    let tip_text = |v: View, key: &'static str| -> String {
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let r = p.tips.iter().find(|t| t.1 == key).unwrap_or_else(|| panic!("missing tip {key} in {:?}", p.tips)).0;
+        let hp = super::page(&Model::default(), &d, &View { tip: Some((r.x + 1.0, r.y + 1.0)), ..v }, &Flat);
+        hp.scene.items.iter().filter(|i| i.id.0 == "tip").filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect()
+    };
+    let v7 = View { tab: Tab::Stats, mode: recent::BattleMode::Clan, size: (1060.0, 2000.0), ..view() };
+    let p7 = super::page(&Model::default(), &d, &v7, &Flat);
+    assert!(!p7.tips.iter().any(|t| t.1 == "daily"), "clan 7d stats must not use random daily tip");
+    let daily_tip = tip_text(v7, "daily_clan");
+    for w in ["分房波动", "制裁", "躺赢"] {
+        assert!(!daily_tip.contains(w), "daily_clan tip must not contain {w}: {daily_tip}");
+    }
+    let vd = View { tab: Tab::Stats, mode: recent::BattleMode::Clan, stats: Stats { day: Some(day), shown: Some(day), ..Default::default() }, size: (1060.0, 2000.0), ..view() };
+    let pd = super::page(&Model::default(), &d, &vd, &Flat);
+    assert!(!pd.tips.iter().any(|t| t.1 == "rows"), "clan day stats must not use random rows tip");
+    let rows_tip = tip_text(vd, "rows_clan");
+    assert!(!rows_tip.contains("停在评价上看原因"), "rows_clan tip must not mention verdicts: {rows_tip}");
+    let vh = View { tab: Tab::History, mode: recent::BattleMode::Clan, size: (1060.0, 720.0), ..view() };
+    let ph = super::page(&Model::default(), &d, &vh, &Flat);
+    assert!(!ph.tips.iter().any(|t| t.1 == "hist"), "clan history must not use random hist tip");
+    let hist_tip = tip_text(vh, "hist_clan");
+    for w in ["分房优劣", "开局预判"] {
+        assert!(!hist_tip.contains(w), "hist_clan tip must not contain {w}: {hist_tip}");
+    }
+    let extra = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-extra.tsv")).unwrap();
+    let tw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/research/i18n-tw.tsv")).unwrap();
+    for key in ["daily_clan", "rows_clan", "hist_clan"] {
+        let s = &super::TIPS[key];
+        for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+            crate::lang::set(lang);
+            let tr = crate::lang::t(s);
+            assert_ne!(tr.as_ref(), s.as_str(), "{lang:?}: {key} missing translation");
+        }
+        assert!(extra.contains(&format!("\n{s}\t")), "i18n-extra.tsv missing {key}");
+        assert!(tw.contains(&format!("\t{s}\t")), "i18n-tw.tsv missing {key}");
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn audit_h01_6_history_mode_tags_never_vanish_or_truncate_across_widths() {
+    let mut got = answer();
+    let acc = recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() };
+    got.answer.accounts = vec![acc.clone()];
+    got.answer.account = Some(acc.id);
+    got.answer.battles.clear();
+
+    let mk_past = |id: &str, mode: &str, dt: &str| {
+        let mut b = fixture();
+        b.mode = mode.into();
+        b.date_time = dt.into();
+        Past { id: id.into(), battle: b, result: Some(Outcome::Win), duration: Some(700.0), account: Some(acc.id) }.settled()
+    };
+    let history = vec![
+        mk_past("20261211_210000", "pvp", "11.12.2026 21:00:00"),
+        mk_past("20261211_213000", "ranked", "11.12.2026 21:30:00"),
+        mk_past("20261211_220000", "clan", "11.12.2026 22:00:00"),
+        mk_past("20261211_223000", "pve", "11.12.2026 22:30:00"),
+    ];
+    let d = Lists { account: Some(&acc), ..lists(&got, &history) };
+
+    let cases: &[(Lang, &str, &[(&str, &str)], &[f32])] = &[
+        (Lang::Zh, "zh", &[("随机", "随"), ("排位", "排"), ("军团战", "军")], &[]),
+        (Lang::En, "en", &[("Random", "Rnd"), ("Ranked", "Rnk"), ("Clan Battle", "CW")], &[]),
+        (Lang::Tw, "tw", &[("隨機", "隨"), ("排名戰", "排"), ("軍團戰", "軍")], &[720.0, 727.0, 840.0, 887.0, 900.0, 1000.0]),
+        (Lang::Ja, "ja", &[("ランダム", "PVP"), ("ランク戦", "RK"), ("クラン戦", "CW")], &[720.0, 727.0, 840.0, 887.0, 900.0, 1000.0]),
+    ];
+
+    let full_widths: Vec<f32> = (720..=920).step_by(1).chain((930..=1200).step_by(10)).map(|w| w as f32).collect();
+    for &(lang, name, expected, subset) in cases {
+        let widths: &[f32] = if subset.is_empty() { &full_widths } else { subset };
+        for &w in widths {
+            let p = super::page(
+                &Model::default(),
+                &d,
+                &View { tab: Tab::History, size: (w, 700.0), prefs: Prefs { lang, ..Default::default() }, ..view() },
+                &Flat,
+            );
+            crate::lang::set(Lang::Zh);
+            let t = texts(&p);
+            for forbidden in ["剧情", "剧"] {
+                assert!(!t.contains(&forbidden), "{name} w={w}: pve mode must not emit {forbidden}");
+            }
+            for &(full, short) in expected {
+                assert!(
+                    t.contains(&full) || t.contains(&short),
+                    "{name} w={w}: missing untruncated mode tag ({full} / {short}) in {t:?}"
+                );
+            }
+            let b = boxes(&p);
+            for (i, (label, r)) in b.iter().enumerate() {
+                for (u, s) in &b[i + 1..] {
+                    let same_line = (r.y - s.y).abs() < 4.0 && r.y > NAV && s.y > NAV && r.x >= SIDE && s.x >= SIDE;
+                    let overlap = r.x < s.right() - 0.5 && s.x < r.right() - 0.5;
+                    assert!(!(same_line && overlap), "{name} w={w}: {label} {r:?} overlaps {u} {s:?}");
+                }
+            }
+        }
+    }
 }

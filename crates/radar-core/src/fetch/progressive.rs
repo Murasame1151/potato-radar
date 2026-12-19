@@ -1,6 +1,7 @@
 //! The roster's lookups, reported player by player as they land.
-use super::parse::{karma_of, parse_deep, parse_ids, parse_search, parse_vortex_clan, parse_vortex_ships, parse_wg_clan_account, is_hidden};
-use super::requests::{account_list, accounts, player_clan, ship_stats, wg_account_clans, yuyuko_recent};
+use super::evidence;
+use super::parse::{karma_of, parse_ids, parse_search, parse_vortex_ships, parse_wg_clan_account, is_hidden};
+use super::requests::{account_list, accounts, player_clan, ship_stats, vortex_clan, wg_account_clans, yuyuko_recent};
 use super::{Clients, Combat, Options, Plan, PlayerClan, RawPlayer, Status, Update};
 use crate::api::{self, vortex_base, wg_base, Http};
 use crate::game::Region;
@@ -24,9 +25,13 @@ const ALONE_PATIENCE: Duration = Duration::from_secs(30);
 /// After this many failed lookups in one fetch vortex counts as down, and the rest go straight to the public API. Where
 /// there is none only errors count: a slow lookup is waited for.
 const VORTEX_GIVE_UP: u32 = 3;
+/// Lesta: this many players' stats at once, two requests each, which is `http`'s six for it (`api::LESTA_SLOTS`); and
+/// how often a lookup's clock looks whether a request of its is on the wire (user, 2026-12-19: "莱服客户端下载参数改一下").
+const LESTA_TURNS: usize = 3;
+const LESTA_TICK: Duration = Duration::from_millis(100);
 
 /// The account, its ships and (in `Mode::Full`) its clan; None when nobody has that name.
-type Found = Result<Option<(Value, HashMap<String, Combat>, Option<PlayerClan>)>>;
+type Found = Result<Option<(Value, Option<u64>, HashMap<String, Combat>, Option<PlayerClan>, evidence::ShipEvidence)>>;
 
 struct Vortex<'a> {
     http: &'a Http,
@@ -39,6 +44,33 @@ struct Vortex<'a> {
     sink: Option<std::sync::Arc<std::sync::Mutex<crate::relay::Sink>>>,
 }
 
+const MAX_SEARCH_NAME_BYTES: usize = 128;
+const MAX_WG_BATCH: usize = 50;
+
+/// Builds `{base}search/{name}/` with `name` percent-encoded as a single path segment; skips empty/whitespace-only
+/// names, names over 128 bytes, ASCII control characters, `.` / `..`, or anything that collapses path segments.
+fn vortex_search_url(base: &str, name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || name.len() > MAX_SEARCH_NAME_BYTES || trimmed == "." || trimmed == ".." || name.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(base).ok()?;
+    {
+        let mut segs = url.path_segments_mut().ok()?;
+        segs.pop_if_empty().push("search").push(name).push("");
+    }
+    let segs: Vec<&str> = url.path_segments()?.collect();
+    let [.., prev, seg, tail] = segs.as_slice() else { return None };
+    if *prev != "search" || seg.is_empty() || !tail.is_empty() {
+        return None;
+    }
+    Some(url.into())
+}
+
+fn wg_listable(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= MAX_SEARCH_NAME_BYTES && !name.contains(',') && !name.bytes().any(|b| b.is_ascii_control())
+}
+
 impl Vortex<'_> {
     async fn ask<T>(&self, lookup: impl Future<Output = Result<T>>) -> Result<T> {
         let _turn = self.turns.acquire().await?;
@@ -46,9 +78,9 @@ impl Vortex<'_> {
             return Err(api::busy("战绩服务连接失败：Vortex 暂时不可用"));
         }
         let alone = api::wg_base(self.region).is_none();
-        let (result, slow) = match tokio::time::timeout(self.patience, lookup).await {
-            Ok(r) => (r, false),
-            Err(_) => (Err(api::busy("战绩服务连接失败：Vortex 超时")), true),
+        let (result, slow) = match self.within_patience(lookup).await {
+            Some(r) => (r, false),
+            None => (Err(api::busy("战绩服务连接失败：Vortex 超时")), true),
         };
         // an unknown name or account says nothing about the service
         if result.as_ref().is_err_and(api::transient) && !(slow && alone) {
@@ -57,32 +89,104 @@ impl Vortex<'_> {
         result
     }
 
+    /// `lookup`'s answer, None once it took `patience`. On Lesta only the time one of its requests is on the wire
+    /// counts: what it spends in `http`'s queue, behind the karma and deep stats of the players from the cache, does not.
+    async fn within_patience<T>(&self, lookup: impl Future<Output = T>) -> Option<T> {
+        if self.region != Region::Ru {
+            return tokio::time::timeout(self.patience, lookup).await.ok();
+        }
+        let timed = async {
+            tokio::pin!(lookup);
+            let mut left = self.patience;
+            while !left.is_zero() {
+                let tick = tokio::time::Instant::now();
+                if let Ok(r) = tokio::time::timeout(left.min(LESTA_TICK), &mut lookup).await {
+                    return Some(r);
+                }
+                if api::ON_WIRE.with(std::cell::Cell::get) > 0 {
+                    left = left.saturating_sub(tick.elapsed());
+                }
+            }
+            None
+        };
+        api::ON_WIRE.scope(std::cell::Cell::new(0), timed).await
+    }
+
     /// Looks one player up: the account id first unless it is known (the search matches prefixes), then `/{id}/`
     /// and every ship of `/{id}/ships/pvp/`; no ships for a hidden profile. With `full` also `/{id}/clans/`, whose
     /// failure never fails the stats. The id comes back even when the rest fails.
-    async fn player(&self, name: &str, mut id: Option<String>, full: bool) -> (Option<String>, Found) {
+    /// With `one` (his ships from before and the ship he plays now) only that one ship is asked for at first
+    /// (`/{id}/ships/{ship}/pvp/`, ~2 KB against 100-700 KB): kept with the rest when the account's totals add up, and
+    /// sent up as a `ShipDelta`; else every ship after all.
+    async fn player(&self, name: &str, mut id: Option<String>, full: bool, ship_id: Option<u64>, before: Option<HashMap<String, Combat>>) -> (Option<String>, Found) {
         let base = vortex_base(self.region);
+        let search_url = if id.is_none() {
+            let Some(url) = vortex_search_url(base, name) else { return (None, Ok(None)) };
+            Some(url)
+        } else {
+            None
+        };
         let found = self
             .ask(async {
                 if id.is_none() {
                     anyhow::ensure!(self.region != Region::Cn, "国服只能按录像里的账号编号查，名单还没读到");
-                    let search = self.http.wg_json(&format!("{base}search/{name}/")).await?;
+                    let Some(url) = search_url.as_deref() else { return Ok(None) };
+                    let search = self.http.wg_json(url).await?;
                     id = parse_search(&search, name)?;
                 }
                 let Some(id) = id.as_deref() else { return Ok(None) };
                 let (account_url, ships_url) = (format!("{base}{id}/"), format!("{base}{id}/ships/pvp/"));
-                let stats = async { tokio::try_join!(self.http.wg_json(&account_url), self.http.wg_json(&ships_url)) };
-                let clan = async { if full { self.http.wg_json(&format!("{base}{id}/clans/")).await.ok().map(|v| parse_vortex_clan(&v)) } else { None } };
+                let one = before.zip(ship_id);
+                let ships_first = match &one {
+                    Some((_, ship)) => format!("{base}{id}/ships/{ship}/pvp/"),
+                    None => ships_url.clone(),
+                };
+                // Timestamp each completed response independently, before waiting for its sibling or clan.
+                let timed = |url| async move { self.http.wg_json(url).await.map(|v| (v, evidence::now())) };
+                let stats = async { tokio::try_join!(timed(&account_url), timed(&ships_first)) };
+                let clan = async { if full { vortex_clan(self.region, self.http.wg_json(&format!("{base}{id}/clans/")).await) } else { None } };
                 let (stats, clan) = tokio::join!(stats, clan);
-                let (mut account, ships) = stats?;
+                let ((mut account, at), (mut response, mut ship_at)) = stats?;
                 let account = account.get_mut("data").and_then(|d| d.get_mut(id)).context("战绩服务返回了未知内容")?.take();
-                let ships = if is_hidden(&account) { HashMap::new() } else { parse_vortex_ships(&ships["data"][id]).context("战绩服务返回了未知内容")? };
-                if let (Some(sink), Some(record), Ok(n)) = (&self.sink, relay_proto::Account::from_vortex(&account), id.parse::<u64>()) {
+                let record = relay_proto::Account::from_vortex(&account);
+                let n = id.parse::<u64>().ok();
+                let ships_of = |v: &Value| parse_vortex_ships(&v["data"][id]).context("战绩服务返回了未知内容");
+                let mut delta = None;
+                let ships = if is_hidden(&account) {
+                    HashMap::new()
+                } else if let Some((before, ship)) = one {
+                    let merged = record.as_ref().zip(n).and_then(|(record, n)| {
+                        let d = relay_proto::ShipDelta { id: n, account: record.clone(), ship: ships_of(&response).ok()?.remove_entry(&ship.to_string()) };
+                        relay_proto::check::merge_single_ship(&relay_proto::Stats { account: record.clone(), ships: before }, &d).map(|m| (m.ships, d))
+                    });
+                    match merged {
+                        Some((ships, d)) => {
+                            delta = Some(d);
+                            ships
+                        }
+                        // he played another ship since: all of them after all
+                        None => {
+                            (response, ship_at) = timed(&ships_url).await?;
+                            ships_of(&response)?
+                        }
+                    }
+                } else {
+                    ships_of(&response)?
+                };
+                let stats = response["data"][id]["statistics"].as_object().filter(|m| m.len() <= 2048 && !is_hidden(&account));
+                let complete = delta.is_none() && stats.is_some_and(|m| m.iter().all(|(id, v)| {
+                    evidence::positive_id(id).is_some() && (v["pvp"].as_object().is_some_and(|p| p.is_empty()) || evidence::five(&v["pvp"]))
+                }));
+                let ship = evidence::ShipEvidence::read(ship_id.and_then(|n| stats?.get(&n.to_string())), ship_at, complete);
+                if let (Some(sink), Some(record), Some(n)) = (&self.sink, record, n) {
                     let mut sink = sink.lock().unwrap();
-                    sink.stats.push((n, relay_proto::Stats { account: record, ships: ships.clone() }));
+                    match delta {
+                        Some(d) => sink.deltas.push(d),
+                        None => sink.stats.push((n, relay_proto::Stats { account: record, ships: ships.clone() })),
+                    }
                     sink.clans.extend(clan.clone().map(|c| (n, c)));
                 }
-                Ok(Some((account, ships, clan)))
+                Ok(Some((account, at, ships, clan, ship)))
             })
             .await;
         (id, found)
@@ -99,13 +203,16 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
         Vortex(usize, Option<String>, Found),
         /// The public API's answers for the players in `listing` and in `asking`.
         Ids(Result<Value>),
-        Accounts(Result<Value>, Option<Value>),
-        Ships(usize, Result<HashMap<String, Combat>>),
+        Accounts(Result<(Value, Option<u64>)>, Option<Value>),
+        Ships(usize, Result<(HashMap<String, Combat>, evidence::ShipEvidence)>),
         Extras(usize, Update),
     }
     let Clients { vortex, wg, yuyuko, .. } = clients;
-    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(vortex.config.concurrency), failures: AtomicU32::new(0), patience: if api::wg_base(region).is_some() { VORTEX_PATIENCE } else { ALONE_PATIENCE } * clients.patience, sink: clients.sink.clone() };
+    let turns = if region == Region::Ru { LESTA_TURNS.min(vortex.config.concurrency) } else { vortex.config.concurrency };
+    let vortex = &Vortex { http: vortex, region, turns: Semaphore::new(turns), failures: AtomicU32::new(0), patience: if api::wg_base(region).is_some() { VORTEX_PATIENCE } else { ALONE_PATIENCE } * clients.patience, sink: clients.sink.clone() };
     let full = opts.mode == Mode::Full;
+    // Lesta: the clans wait for `fetch_full_inputs`, after the stats, which then have `http`'s slots to themselves
+    let clan_now = full && region != Region::Ru;
     let mut players = plan.players.clone();
     let mut extras_left = plan.need_extras.clone();
     let mut work: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
@@ -117,7 +224,7 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
         // a player whose stats are being fetched gets the karma with them
         let karma = opts.karma && !plan.need_stats[i] && p.karma.is_none();
         let need_deep = full && !plan.need_stats[i] && p.deep.is_none() && matches!(p.status, Status::Ready | Status::Hidden);
-        let need_clan = full && !plan.need_stats[i] && p.clan.is_none();
+        let need_clan = clan_now && !plan.need_stats[i] && p.clan.is_none();
         let id = p.account_id.clone().unwrap_or_default();
         async move {
             let account = async {
@@ -126,11 +233,11 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
                 }
                 if let Ok(v) = vortex.http.wg_json(&format!("{}{id}/", vortex_base(region))).await {
                     let acc = &v["data"][&id];
-                    return (karma_of(acc).filter(|_| karma), if need_deep { parse_deep(acc) } else { None });
+                    return (karma_of(acc).filter(|_| karma), if need_deep { evidence::DeepRefresh::read(acc, "vortex") } else { None });
                 }
                 if need_deep {
                     if let Ok(v) = accounts(wg, region, &id, true).await {
-                        return (None, parse_deep(&v["data"][&id]));
+                        return (None, evidence::DeepRefresh::read(&v["data"][&id], "wg"));
                     }
                 }
                 (None, None)
@@ -138,20 +245,28 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
             let recent = async { if opts.yuyuko { yuyuko_recent(yuyuko, region, &id).await.ok() } else { None } };
             let clan = async { if need_clan { player_clan(vortex.http, wg, region, &id).await } else { None } };
             let ((karma, deep), recent, clan) = tokio::join!(account, recent, clan);
-            let update = if full && (deep.is_some() || clan.is_some()) { Update::ExtrasFull { karma, recent, deep, clan } } else { Update::Extras(karma, recent) };
+            let (deep, deep_refresh) = deep.unzip();
+            let update = if full && (deep.is_some() || clan.is_some()) { Update::ExtrasFull { karma, recent, deep, deep_refresh, clan } } else { Update::Extras(karma, recent) };
             Step::Extras(i, update)
         }
         .boxed()
     };
     let vortex_job = |i: usize, p: &RawPlayer| {
         let (name, id) = (p.name.clone(), p.account_id.clone());
+        let ship_id = plan.ship_ids.get(i).copied().flatten().or(p.evidence.ship_id);
+        let before = plan.bases.get(i).cloned().flatten();
         async move {
-            let (id, found) = vortex.player(&name, id, full).await;
+            let (id, found) = vortex.player(&name, id, clan_now, ship_id, before).await;
             Step::Vortex(i, id, found)
         }
         .boxed()
     };
-    let ships_job = |i: usize, id: String| async move { Step::Ships(i, ship_stats(wg, region, &id).await) }.boxed();
+    let ships_job = |i: usize, id: String| async move { Step::Ships(i, ship_stats(wg, region, &id, plan.players[i].evidence.ship_id).await) }.boxed();
+    let report_stats = |p: &RawPlayer| {
+        let mut fresh = p.clone();
+        fresh.evidence.received_at = evidence::now();
+        fresh
+    };
     let fail = |p: &mut RawPlayer, e: &anyhow::Error| {
         p.status = Status::Unavailable;
         (p.error, p.transient) = (Some(e.to_string()), api::transient(e));
@@ -173,6 +288,7 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
         let done = match step {
             Step::Vortex(i, id, found) => {
                 let p = &mut players[i];
+                p.evidence.source = Some("vortex");
                 if p.account_id.is_none() && id.is_some() {
                     p.account_id = id;
                     if extras_left[i] {
@@ -180,9 +296,11 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
                     }
                 }
                 match (found, p.account_id.clone()) {
-                    (Ok(Some((account, ships, clan))), _) if p.read_account(&account, opts) => {
+                    (Ok(Some((account, at, ships, clan, ship))), _) if p.read_account(&account, opts) => {
+                        p.evidence.account(&account, "vortex", at);
+                        p.evidence.ships(ship);
                         p.ships = ships;
-                        if full {
+                        if clan_now {
                             p.clan = clan;
                         }
                         Some(i)
@@ -194,6 +312,11 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
                     // China and Lesta have no public API to fall back on: vortex's own error stands, transient or not
                     (Err(e), _) if wg_base(region).is_none() => {
                         fail(p, &e);
+                        Some(i)
+                    }
+                    // nor for an answer read_account refused: as the public API's refused one below
+                    (Ok(Some(_)), _) if wg_base(region).is_none() => {
+                        p.error = Some("账号统计暂不可用".into());
                         Some(i)
                     }
                     (_, None) => {
@@ -213,8 +336,9 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
             }
             Step::Ids(Err(e)) => {
                 for i in listing.drain(..) {
+                    players[i].evidence.source = Some("wg");
                     fail(&mut players[i], &e);
-                    on(i, Update::Stats(players[i].clone()));
+                    on(i, Update::Stats(report_stats(&players[i])));
                 }
                 None
             }
@@ -222,10 +346,11 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
                 let ids = parse_ids(&found);
                 for i in listing.drain(..) {
                     let p = &mut players[i];
+                    p.evidence.source = Some("wg");
                     p.account_id = ids.get(&p.name.to_lowercase()).cloned();
                     if p.account_id.is_none() {
                         p.not_found();
-                        on(i, Update::Stats(p.clone()));
+                        on(i, Update::Stats(report_stats(p)));
                         continue;
                     }
                     if extras_left[i] {
@@ -237,31 +362,42 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
             }
             Step::Accounts(Err(e), _) => {
                 for i in asking.drain(..) {
+                    players[i].evidence.source = Some("wg");
                     fail(&mut players[i], &e);
-                    on(i, Update::Stats(players[i].clone()));
+                    on(i, Update::Stats(report_stats(&players[i])));
                 }
                 None
             }
-            Step::Accounts(Ok(accounts), clans) => {
+            Step::Accounts(Ok((accounts, at)), clans) => {
                 for i in asking.drain(..) {
+                    players[i].evidence.source = Some("wg");
                     let id = players[i].account_id.clone().unwrap_or_default();
                     if let Some(c) = clans.as_ref().filter(|_| full).map(|v| parse_wg_clan_account(&v["data"][&id])) {
                         players[i].clan.get_or_insert(c);
                     }
-                    if !players[i].read_account(&accounts["data"][&id], opts) {
+                    let account = &accounts["data"][&id];
+                    let accepted = players[i].read_account(account, opts);
+                    if !accepted {
                         players[i].error = Some("账号统计暂不可用".into());
-                    } else if players[i].status == Status::Ready {
+                    } else {
+                        players[i].evidence.account(account, "wg", at);
+                    }
+                    if accepted && players[i].status == Status::Ready {
                         // the row is complete only with its per-ship stats (PR, average tier and the ship score need them)
                         work.push(ships_job(i, id));
                         continue;
                     }
-                    on(i, Update::Stats(players[i].clone()));
+                    on(i, Update::Stats(report_stats(&players[i])));
                 }
                 None
             }
             Step::Ships(i, ships) => {
+                players[i].evidence.source = Some("wg");
                 match ships {
-                    Ok(ships) => (players[i].ships, players[i].status) = (ships, Status::Ready),
+                    Ok((ships, ship)) => {
+                        players[i].evidence.ships(ship);
+                        (players[i].ships, players[i].status) = (ships, Status::Ready);
+                    }
                     Err(e) => fail(&mut players[i], &e),
                 }
                 Some(i)
@@ -273,21 +409,36 @@ pub async fn fetch_progressive(clients: &Clients, region: Region, plan: &Plan, o
             }
         };
         if let Some(i) = done {
-            on(i, Update::Stats(players[i].clone()));
+            on(i, Update::Stats(report_stats(&players[i])));
         }
         // one call of each kind at a time: whoever fails meanwhile shares the next one
         if listing.is_empty() && !unnamed.is_empty() {
-            listing = std::mem::take(&mut unnamed);
-            let names = listing.iter().map(|i| players[*i].name.as_str()).collect::<Vec<_>>().join(",");
-            work.push(async move { Step::Ids(account_list(wg, region, &names).await) }.boxed());
+            let mut rest = Vec::new();
+            for i in unnamed.drain(..) {
+                if !wg_listable(&players[i].name) {
+                    players[i].not_found();
+                    on(i, Update::Stats(report_stats(&players[i])));
+                } else if listing.len() < MAX_WG_BATCH {
+                    listing.push(i);
+                } else {
+                    rest.push(i);
+                }
+            }
+            unnamed = rest;
+            if !listing.is_empty() {
+                let names = listing.iter().map(|i| players[*i].name.as_str()).collect::<Vec<_>>().join(",");
+                work.push(async move { Step::Ids(account_list(wg, region, &names).await) }.boxed());
+            }
         }
         if asking.is_empty() && !waiting.is_empty() {
-            asking = std::mem::take(&mut waiting);
+            let take = waiting.len().min(MAX_WG_BATCH);
+            asking = waiting.drain(..take).collect();
             let ids = asking.iter().filter_map(|i| players[*i].account_id.clone()).collect::<Vec<_>>().join(",");
             work.push(
                 async move {
                     let clans = async { if full { wg_account_clans(wg, region, &ids).await.ok() } else { None } };
-                    let (acc, clans) = tokio::join!(accounts(wg, region, &ids, full), clans);
+                    let stats = async { accounts(wg, region, &ids, full).await.map(|v| (v, evidence::now())) };
+                    let (acc, clans) = tokio::join!(stats, clans);
                     Step::Accounts(acc, clans)
                 }
                 .boxed(),
@@ -312,9 +463,59 @@ mod tests {
         let mut http = Http::new(ApiConfig::vortex()).unwrap();
         http.answer = Some(std::sync::Arc::new(|_| (Duration::ZERO, Some(serde_json::json!({"status":"ok", "data":[]})))));
         let vortex = Vortex { http: &http, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE, sink: None };
-        let (id, result) = paused().block_on(vortex.player("p1", Some("1".into()), false));
+        let (id, result) = paused().block_on(vortex.player("p1", Some("1".into()), false, None, None));
         assert_eq!(id.as_deref(), Some("1"));
         assert!(result.is_err());
+    }
+
+    /// A player with ships from before is refreshed by his one ship when the account's totals add up (no
+    /// `ships/pvp/`, a delta sent up), and by all of them when he has played another ship since.
+    #[test]
+    fn a_refresh_asks_for_one_ship_when_the_totals_add_up() {
+        use std::sync::{Arc, Mutex};
+        let c = |b: u64| Combat { battles: b, wins: b, damage: b * 1_000, frags: b, survived: b };
+        let run = |account: u64| {
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = log.clone();
+            let mut http = Http::new(ApiConfig::vortex()).unwrap();
+            http.answer = Some(Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_string());
+                let v = |b: u64| serde_json::json!({"battles_count": b, "wins": b, "damage_dealt": b * 1_000, "frags": b, "survived": b});
+                let data = if url.ends_with("/ships/99/pvp/") {
+                    serde_json::json!({"1": {"statistics": {"99": {"pvp": v(11)}}}})
+                } else if url.ends_with("/ships/pvp/") {
+                    let mut updated = v(11);
+                    updated["xp"] = 1234.into();
+                    serde_json::json!({"1": {"statistics": {"99": {"pvp": updated}, "98": {"pvp": v(account - 11)}}}})
+                } else {
+                    serde_json::json!({"1": {"statistics": {"pvp": v(account), "pvp_solo": v(0), "basic": {"karma": 3}}}})
+                };
+                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let sink = Arc::new(Mutex::new(crate::relay::Sink::default()));
+            let vortex = Vortex { http: &http, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE, sink: Some(sink.clone()) };
+            let before = HashMap::from([("99".to_string(), c(10)), ("98".to_string(), c(5))]);
+            let (_, found) = paused().block_on(vortex.player("p1", Some("1".into()), false, Some(99), Some(before)));
+            let (_, at, ships, _, ship) = found.unwrap().unwrap();
+            assert!(at.is_some());
+            let raw = ship.raw.unwrap();
+            assert_eq!(raw["battles"], 11);
+            assert_eq!(raw["xp"].as_u64(), (account == 17).then_some(1234));
+            let sink = std::mem::take(&mut *sink.lock().unwrap());
+            let urls = log.lock().unwrap().clone();
+            (ships, sink, urls)
+        };
+        // 10 + 5 before, one more in 99: the one ship is enough
+        let (ships, sink, urls) = run(16);
+        assert_eq!((ships["99"].battles, ships["98"].battles), (11, 5));
+        assert!(!urls.iter().any(|u| u.ends_with("/ships/pvp/")), "{urls:?}");
+        assert_eq!((sink.deltas.len(), sink.stats.len()), (1, 0));
+        assert_eq!(sink.deltas[0].ship.as_ref().map(|(id, c)| (id.as_str(), c.battles)), Some(("99", 11)));
+        // one more in 98 too: every ship after all, sent up whole
+        let (ships, sink, urls) = run(17);
+        assert_eq!((ships["99"].battles, ships["98"].battles), (11, 6));
+        assert!(urls.iter().any(|u| u.ends_with("/ships/pvp/")), "{urls:?}");
+        assert_eq!((sink.deltas.len(), sink.stats.len()), (0, 1));
     }
 
     /// Fetches players p1..=pN (ids 1..=N) from servers that fail every URL containing one of `down`. Returns the
@@ -359,6 +560,128 @@ mod tests {
         assert!(updates.iter().all(|n| *n == 1) && rows.iter().all(|p| p.pending.is_empty()));
         let sent = log.lock().unwrap().clone();
         (rows, sent)
+    }
+
+    #[test]
+    fn research_distinguishes_sources_without_changing_the_row_or_requests() {
+        let catalog = crate::ships::Catalog::load(None);
+        let (rows, sent) = fetch(2, &["accounts/2/ships"], "", Options::default());
+        let direct = rows[0].research("99", &catalog);
+        assert_eq!(direct["source"], "vortex");
+        assert!(direct["received_at"].as_u64().is_some_and(|n| n > 0));
+        assert_eq!(direct["pvp"]["battles"], 10);
+        assert_eq!(direct["solo"]["wins"], 5);
+        assert_eq!(direct["ship"]["wins"], 5);
+        assert!(direct["pvp"]["damage"].is_null());
+        assert_eq!(rows[1].research("99", &catalog)["source"], "wg");
+        let wg = rows[1].research("99", &catalog);
+        assert!(wg["ship_fetched_at"].is_u64() && wg["original_fetched_at"].is_u64());
+        assert!(wg["account_updated_at"].is_null() && wg["ship_stats_updated_at"].is_null());
+        assert_eq!(wg["ship_coverage"], "unverified");
+        assert!(wg["experience_counts"].is_null());
+        assert_eq!(sent.iter().filter(|u| u.contains("ships/stats")).count(), 1);
+        let cached = serde_json::to_value(&rows[0]).unwrap();
+        assert!(cached.get("evidence").is_none());
+        assert_eq!(cached["overall"]["damage"], 0);
+    }
+
+    #[test]
+    fn research_separates_source_clocks_and_preserves_them_when_cached() {
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(|url: &str| {
+            let pvp = serde_json::json!({"battles_count":10,"wins":5,"frags":2,"damage_dealt":3500,"survived":1,
+                "original_exp":0,"premium_exp":5000,"art_agro":4_000_000_001_u64,"damage_scouting":0});
+            let v = if url.contains("ships/pvp") {
+                serde_json::json!({"statistics":{"99":{"updated_at":1700000200,"last_battle_time":1700000000,"pvp":pvp}}})
+            } else {
+                serde_json::json!({"updated_at":1700000150,"statistics":{"basic":{"last_battle_time":1700000100},"pvp":pvp,"pvp_solo":{"battles_count":10}}})
+            };
+            (Duration::ZERO, Some(serde_json::json!({"status":"ok","data":{"1":v}})))
+        }));
+        let mut cache = crate::cache::PlayerCache::load(None);
+        let mut plan = cache.plan(Region::Asia, &["p1".into()], Options::default(), 0);
+        let arena = crate::arena::parse_arena_bytes(br#"{"vehicles":[{"id":10,"name":"p1","shipId":99,"relation":0}]}"#).unwrap();
+        plan.mark_bots(&arena);
+        plan.players[0].account_id = Some("1".into());
+        let mut row = plan.players[0].clone();
+        let catalog = crate::ships::Catalog::load(None);
+        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |_, u| row.apply(u)));
+        let direct = row.research("99", &catalog);
+        assert_eq!(direct["account_updated_at"], 1700000150);
+        assert_eq!(direct["last_battle_time"], 1700000100);
+        assert_eq!(direct["ship_stats_updated_at"], 1700000200);
+        assert_eq!(direct["ship_last_battle_time"], 1700000000);
+        assert!(direct["ship_fetched_at"].as_u64().is_some());
+        assert_eq!(direct["ship_coverage"], "matched");
+        assert_eq!(direct["experience_counts"], serde_json::json!([[2,1,10,5,3500,2,1]]));
+        cache.store(Region::Asia, &plan, &[row], Options::default(), true);
+        let local = cache.plan(Region::Asia, &["p1".into()], Options::default(), u64::MAX);
+        let hit = local.players[0].research("99", &catalog);
+        assert_eq!(hit["source"], "local");
+        assert_eq!(hit["origin_source"], "vortex");
+        assert_eq!(hit["account_updated_at"], direct["account_updated_at"]);
+        assert_eq!(hit["original_fetched_at"], direct["fetched_at"]);
+        assert_eq!(hit["pvp"]["missing_mask"], direct["pvp"]["missing_mask"]);
+        assert_eq!(hit["pvp"]["capped_mask"], 256);
+        assert_eq!(hit["ship"]["missing_mask"], direct["ship"]["missing_mask"]);
+        assert!(local.players[0].research("100", &catalog)["ship_last_battle_time"].is_null());
+        let mut partial = local.players[0].clone();
+        partial.ships.clear();
+        let missing = partial.research("99",&catalog);
+        assert_eq!(missing["ship_coverage"], "mismatch");
+        assert!(missing["nation_counts"].is_null() && missing["experience_counts"].is_null());
+    }
+
+    #[test]
+    fn research_only_retains_whitelisted_counters_for_this_ship() {
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(|url: &str| {
+            let stats = if url.contains("ships/pvp") {
+                serde_json::json!({"99":{"pvp":{"battles_count":0, "wins":0, "frags":-1, "original_exp":0, "private":"secret"}},
+                                   "101":{"pvp":{"battles_count":9,"wins":4,"damage_dealt":7000,"frags":5,"survived":1,"private":"secret"}}})
+            } else {
+                serde_json::json!({"pvp":{"battles_count":9,"wins":4,"premium_exp":8000,"art_agro":4_000_000_001_u64, "private":"secret",
+                                        "ships_spotted":7,"control_captured_points":18,"control_dropped_points":0,"updated_at":1700000100},
+                                   "basic":{"updated_at":1700000000000_u64,"last_battle_time":-1},
+                                   "pve":{"battles_count":34,"wins":29,"private":"secret"},
+                                   "pvp_div2":{"battles_count":3,"wins":2,"damage_dealt":4000,"frags":2,"survived":1,"original_exp":2000}})
+            };
+            (Duration::ZERO, Some(serde_json::json!({"status":"ok","data":{"1":{"statistics":stats}}})))
+        }));
+        let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["p1".into()], Options::default(), 0);
+        let arena = crate::arena::parse_arena_bytes(br#"{"vehicles":[{"id":10,"name":"p1","shipId":99,"relation":0}]}"#).unwrap();
+        plan.mark_bots(&arena);
+        plan.players[0].account_id = Some("1".into());
+        let mut row = plan.players[0].clone();
+        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |_, u| row.apply(u)));
+        let catalog = crate::ships::Catalog::load(None);
+        let out = row.research("99", &catalog);
+        assert_eq!(out["pvp"]["capped_mask"], 256);
+        assert_eq!(out["pvp"]["spotted"],7);
+        assert_eq!(out["pvp"]["control_captured_points"],18);
+        assert_eq!(out["pvp"]["control_dropped_points"],0);
+        assert_eq!(out["pvp"]["updated_at"],1700000100);
+        assert_eq!(out["pve"]["wins"],29);
+        assert!(out["account_updated_at"].is_null() && out["last_battle_time"].is_null());
+        assert_eq!(out["div2"]["base_xp"], 2000);
+        assert_eq!(out["ship"]["wins"], 0);
+        assert_eq!(out["ship"]["missing_mask"], (1u32 << 20) - 1 - 67);
+        assert_eq!(out["ship_status"], "zero");
+        assert_eq!(out["class_tier_counts"], serde_json::json!([["Unknown",0,[9,4,7000,5,1]]]));
+        assert!(!out.to_string().contains("secret"));
+        assert!(!row.ships.contains_key("99"));
+        let mut cache = crate::cache::PlayerCache::load(None);
+        cache.store(Region::Asia, &plan, &[row.clone()], Options::default(), true);
+        let cached = cache.plan(Region::Asia, &["p1".into()], Options::default(), u64::MAX);
+        assert_eq!(cached.players[0].research("99",&catalog)["ship_status"],"zero");
+        assert_ne!(cached.players[0].research("111",&catalog)["ship_status"],"zero");
+        row.ships.insert("100".into(), Combat { battles: u64::MAX, ..Default::default() });
+        assert!(row.research("0", &catalog)["class_tier_counts"].is_null());
+        for bad in ["0", "-1", "01", "+99","18446744073709551616"] {
+            assert!(row.research(bad, &catalog)["ship"].is_null());
+        }
+        row.status = Status::Hidden;
+        assert!(row.research("99", &catalog)["pvp"].is_null());
     }
 
     #[test]
@@ -422,8 +745,18 @@ mod tests {
         let sink = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::Sink::default()));
         let clients = Clients { sink: Some(sink.clone()), ..clients(http) };
         let names: Vec<String> = ["p1", "p2"].map(String::from).to_vec();
+        let arena = crate::arena::Arena {
+            vehicles: names.iter().enumerate().map(|(i, n)| crate::arena::Vehicle { id: i as i64 + 1, name: n.clone(), relation: 1, ship_id: "1".into() }).collect(),
+            match_group: Some("pvp".into()),
+            players_per_team: Some(12),
+            date_time: None,
+            map_name: None,
+            map_display_name: None,
+            player_name: None,
+            client_version_from_xml: None,
+        };
         let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
-        plan.know(&HashMap::from([("p1".to_string(), 1), ("p2".to_string(), 2)]));
+        plan.know(&arena, &HashMap::from([("p1".to_string(), crate::live::replay::RosterAccount { human: Some(1), has_bot: false }), ("p2".to_string(), crate::live::replay::RosterAccount { human: Some(2), has_bot: false })]));
         let mut rows = plan.players.clone();
         paused().block_on(fetch_progressive(&clients, Region::Asia, &plan, Options::default(), |i, u| rows[i].apply(u)));
         assert!(rows.iter().all(|p| p.status == Status::Ready));
@@ -456,8 +789,18 @@ mod tests {
                 (Duration::from_millis(100), Some(serde_json::json!({"status": "ok", "data": data})))
             }));
             let names: Vec<String> = ["p1", "p2"].map(String::from).to_vec();
+            let arena = crate::arena::Arena {
+                vehicles: names.iter().enumerate().map(|(i, n)| crate::arena::Vehicle { id: i as i64 + 1, name: n.clone(), relation: 1, ship_id: "1".into() }).collect(),
+                match_group: Some("pvp".into()),
+                players_per_team: Some(12),
+                date_time: None,
+                map_name: None,
+                map_display_name: None,
+                player_name: None,
+                client_version_from_xml: None,
+            };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
-            plan.know(&ids.iter().map(|(n, id)| (n.to_string(), *id)).collect());
+            plan.know(&arena, &ids.iter().map(|(n, id)| (n.to_string(), crate::live::replay::RosterAccount { human: Some(*id), has_bot: false })).collect());
             let mut rows = plan.players.clone();
             paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
             let sent = log.lock().unwrap().clone();
@@ -492,8 +835,18 @@ mod tests {
                 (Duration::from_secs(12), Some(serde_json::json!({"status": "ok", "data": data})))
             }));
             let names: Vec<String> = (1..=24).map(|n| format!("p{n}")).collect();
+            let arena = crate::arena::Arena {
+                vehicles: names.iter().enumerate().map(|(i, n)| crate::arena::Vehicle { id: i as i64 + 1, name: n.clone(), relation: 1, ship_id: "1".into() }).collect(),
+                match_group: Some("pvp".into()),
+                players_per_team: Some(12),
+                date_time: None,
+                map_name: None,
+                map_display_name: None,
+                player_name: None,
+                client_version_from_xml: None,
+            };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
-            plan.know(&(1..=24).map(|n| (format!("p{n}"), n)).collect());
+            plan.know(&arena, &(1..=24).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), has_bot: false })).collect());
             let mut rows = plan.players.clone();
             paused().block_on(fetch_progressive(&clients(http), region, &plan, Options::default(), |i, u| rows[i].apply(u)));
             rows
@@ -503,6 +856,48 @@ mod tests {
         // where the public API is there the 10 s stand: vortex is left after three, and the rest are asked there
         let rows = run(Region::Asia);
         assert!(rows.iter().all(|p| p.status != Status::Ready), "{rows:?}");
+    }
+
+    /// Lesta (user, 2026-12-19: "莱服客户端下载参数改一下"): three players' stats at once, their clans left for later, and
+    /// a lookup's 30 s do not run while its requests queue behind those of the 24 players from the cache.
+    #[test]
+    fn lesta_looks_three_players_up_at_once_and_does_not_time_their_queueing() {
+        const TOOK: Duration = Duration::from_secs(14);
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = starts.clone();
+        let mut http = Http::new(ApiConfig { retry_attempts: 0, ..ApiConfig::vortex() }).unwrap();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            log.lock().unwrap().push((tokio::time::Instant::now(), url.to_string()));
+            let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default().to_string();
+            let pvp = serde_json::json!({"battles": 10, "wins": 5});
+            let data = if url.contains("ships/pvp") { serde_json::json!({id: {"statistics": {"99": {"pvp": pvp}}}}) } else { serde_json::json!({id: {"statistics": {"pvp": pvp}}}) };
+            (TOOK, Some(serde_json::json!({"status": "ok", "data": data})))
+        }));
+        let new = (1..=6).map(|n| RawPlayer { account_id: Some(n.to_string()), ..RawPlayer::new(&format!("p{n}")) });
+        let cached = (101..=124).map(|n| RawPlayer { account_id: Some(n.to_string()), status: Status::Ready, overall: Combat { battles: 9, ..Default::default() }, ..RawPlayer::new(&format!("p{n}")) });
+        let need_stats: Vec<bool> = (0..30).map(|i| i < 6).collect();
+        let plan = Plan { players: new.chain(cached).collect(), need_extras: need_stats.iter().map(|s| !s).collect(), need_stats, roster_human: vec![false; 30], ship_ids: vec![], bases: vec![] };
+        let opts = Options { karma: true, yuyuko: false, mode: Mode::Full };
+        let mut rows = plan.players.clone();
+        paused().block_on(fetch_progressive(&clients(http), Region::Ru, &plan, opts, |i, u| rows[i].apply(u)));
+        assert!(rows[..6].iter().all(|p| p.status == Status::Ready && p.overall.battles == 10), "{rows:?}");
+        let starts = starts.lock().unwrap().clone();
+        assert!(starts.iter().all(|(_, url)| !url.contains("/clans/")), "{starts:?}");
+        // each new player's lookup, from its first request's start to its last one's answer
+        let mut spans: Vec<_> = (1..=6)
+            .map(|n| {
+                let at: Vec<_> = starts.iter().filter(|(_, url)| url.contains(&format!("accounts/{n}/"))).map(|(t, _)| *t).collect();
+                assert_eq!(at.len(), 2, "{n}: {starts:?}");
+                (at[0], at[1] + TOOK)
+            })
+            .collect();
+        let at_once = spans.iter().map(|(from, _)| spans.iter().filter(|(a, b)| a <= from && from < b).count()).max();
+        assert_eq!(at_once, Some(LESTA_TURNS));
+        // the fourth lookup got its turn when one of the first three ended, and then queued for longer than the 30 s
+        // it gets before its first request went out: nobody was given up on for that (the rows above)
+        spans.sort();
+        let turn = spans[..3].iter().map(|(_, end)| *end).min().unwrap();
+        assert!(spans[3].0 - turn > ALONE_PATIENCE, "{spans:?}");
     }
 
     #[test]
@@ -517,7 +912,7 @@ mod tests {
         }));
         let clients = clients(http);
         let cached = (1..=24).map(|n| RawPlayer { account_id: Some(n.to_string()), status: Status::Ready, overall: Combat { battles: 9, ..Default::default() }, ..RawPlayer::new(&format!("p{n}")) }).collect();
-        let shown = Plan { players: cached, need_stats: vec![false; 24], need_extras: vec![false; 24] };
+        let shown = Plan { players: cached, need_stats: vec![false; 24], need_extras: vec![false; 24], roster_human: vec![false; 24], ship_ids: vec![], bases: vec![] };
         let (refresh, again) = (shown.refresh(Options::default()).unwrap(), shown.refresh(Options::default()).unwrap());
         let run = async { tokio::join!(fetch_progressive(&clients, Region::Asia, &refresh, Options::default(), |_, _| ()), fetch_progressive(&clients, Region::Asia, &again, Options::default(), |_, _| ())) };
         paused().block_on(run);
@@ -526,5 +921,336 @@ mod tests {
         assert_eq!(most, Some(12));
         // vortex failed for player 3: the public API is asked for the account too, not only for the ships
         assert!(starts.iter().any(|(_, url)| url.contains("account/info")));
+    }
+
+    #[test]
+    fn vortex_search_percent_encodes_path_segment() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = Http::new(ApiConfig::vortex()).unwrap();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": []})))
+        }));
+        let vortex = Vortex { http: &http, region: Region::Asia, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: VORTEX_PATIENCE, sink: None };
+        let (_, res) = paused().block_on(vortex.player("../x?y#z", None, false, None, None));
+        assert!(matches!(res, Ok(None)));
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let parsed = reqwest::Url::parse(&sent[0]).unwrap();
+        assert!(parsed.query().is_none() && parsed.fragment().is_none(), "unexpected query/fragment in {}", sent[0]);
+        let segs: Vec<&str> = parsed.path_segments().unwrap().collect();
+        assert_eq!(segs, ["api", "accounts", "search", "..%2Fx%3Fy%23z", ""]);
+
+        for skip in ["", ".", "..", " . ", " .. ", ".\t.", ".\n.", ".\r.", "\n", "   "] {
+            assert!(vortex_search_url("https://vortex.worldofwarships.asia/api/accounts/", skip).is_none(), "expected None for {skip:?}");
+            let (_, res) = paused().block_on(vortex.player(skip, None, false, None, None));
+            assert!(matches!(res, Ok(None)), "expected Ok(None) for {skip:?}");
+        }
+        assert_eq!(log.lock().unwrap().len(), 1, "`.` / `..` / empty / whitespace / control must not trigger a search request");
+
+        for (raw, expected_seg) in [("%2e%2e", "%252e%252e"), ("%2f", "%252f"), ("a\\b", "a%5Cb")] {
+            let u = vortex_search_url("https://vortex.worldofwarships.asia/api/accounts/", raw).unwrap();
+            let parsed = reqwest::Url::parse(&u).unwrap();
+            assert!(parsed.query().is_none() && parsed.fragment().is_none(), "unexpected query/fragment in {u}");
+            let segs: Vec<&str> = parsed.path_segments().unwrap().collect();
+            assert_eq!(segs, ["api", "accounts", "search", expected_seg, ""]);
+        }
+    }
+
+    #[test]
+    fn vortex_breaker_open_still_skips_unsearchable_names_and_wg_batch_omits_empty() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            (Duration::ZERO, None)
+        }));
+        let vortex = Vortex {
+            http: &http,
+            region: Region::Asia,
+            turns: Semaphore::new(1),
+            failures: AtomicU32::new(VORTEX_GIVE_UP),
+            patience: VORTEX_PATIENCE,
+            sink: None,
+        };
+        for bad in ["", "   ", ".\n.", "\t"] {
+            let (_, res) = paused().block_on(vortex.player(bad, None, false, None, None));
+            assert!(matches!(res, Ok(None)), "breaker-open player({bad:?}) must return Ok(None), got {res:?}");
+        }
+        assert!(log.lock().unwrap().is_empty(), "breaker-open unsearchable names must send no request");
+
+        assert!(!wg_listable(""));
+        assert!(!wg_listable("   "));
+        assert!(!wg_listable("a\nb"));
+        assert!(!wg_listable("a,b"));
+        assert!(wg_listable("p1"));
+
+        let sent_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_sent = sent_log.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen_sent.lock().unwrap().push(url.to_string());
+            if url.contains("vortex") {
+                return (Duration::from_millis(10), None);
+            }
+            let pvp = serde_json::json!({"battles": 10, "wins": 5});
+            let data = if url.contains("account/list") {
+                serde_json::json!([
+                    {"nickname": "p1", "account_id": 1},
+                    {"nickname": "p2", "account_id": 2},
+                    {"nickname": "p3", "account_id": 3},
+                    {"nickname": "p4", "account_id": 4}
+                ])
+            } else if url.contains("account/info") {
+                (1..=4).map(|n| (n.to_string(), serde_json::json!({"statistics": {"pvp": pvp, "pvp_solo": pvp}}))).collect::<serde_json::Map<_, _>>().into()
+            } else if url.contains("ships/stats") {
+                (1..=4).map(|n| (n.to_string(), serde_json::json!([{"ship_id": 99, "pvp": pvp}]))).collect::<serde_json::Map<_, _>>().into()
+            } else {
+                serde_json::json!({})
+            };
+            (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+        }));
+        let names: Vec<String> = ["p1", "p2", "p3", "p4", "", "   ", "\n"].iter().map(|s| (*s).to_string()).collect();
+        let plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
+        let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
+        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |i, u| {
+            updates[i] += 1;
+            rows[i].apply(u);
+        }));
+        assert!(updates.iter().all(|&n| n == 1), "every player must receive one update: {updates:?}");
+        for (i, row) in rows.iter().take(4).enumerate() {
+            assert_eq!(row.status, Status::Ready, "real player p{} must be Ready: {row:?}", i + 1);
+        }
+        for (row, name) in rows[4..].iter().zip(&names[4..]) {
+            assert_eq!(row.status, Status::NotFound, "unsearchable name {name:?} must be NotFound");
+        }
+        let sent = sent_log.lock().unwrap().clone();
+        let lists: Vec<String> = sent.into_iter().filter(|u| u.contains("account/list")).collect();
+        assert!(!lists.is_empty(), "real players must fall back to account/list");
+        for list_url in lists {
+            let parsed = reqwest::Url::parse(&list_url).unwrap();
+            let search = parsed.query_pairs().find(|(k, _)| k == "search").map(|(_, v)| v.into_owned()).unwrap();
+            assert!(!search.bytes().any(|b| b.is_ascii_control()), "account/list search must have no control chars: {search:?}");
+            assert!(search.split(',').all(|t| !t.trim().is_empty()), "account/list search must have no empty terms: {search:?}");
+        }
+    }
+
+    #[test]
+    fn wg_account_list_batch_omits_names_with_commas() {
+        let run = |names: &[&str]| {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = log.clone();
+            let mut http = quick_http();
+            http.answer = Some(std::sync::Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_string());
+                if url.contains("vortex") && url.contains("search/") {
+                    return (Duration::from_millis(10), None);
+                }
+                let pvp = serde_json::json!({"battles": 10, "wins": 5});
+                let data = if url.contains("account/list") {
+                    serde_json::json!([{"nickname": "p1", "account_id": 1}])
+                } else if url.contains("ships/pvp") {
+                    serde_json::json!({"1": {"statistics": {"99": {"pvp": pvp}}}})
+                } else {
+                    serde_json::json!({"1": {"statistics": {"pvp": pvp}}})
+                };
+                (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let names: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+            let plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
+            let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
+            paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |i, u| {
+                updates[i] += 1;
+                rows[i].apply(u);
+            }));
+            assert!(updates.iter().all(|&n| n == 1), "every player must receive one update: {updates:?}");
+            let sent = log.lock().unwrap().clone();
+            (rows, sent)
+        };
+
+        let (rows, sent) = run(&["p1", "a,b"]);
+        assert_eq!(rows[0].status, Status::Ready);
+        assert_eq!(rows[1].status, Status::NotFound);
+        let lists: Vec<String> = sent.into_iter().filter(|u| u.contains("account/list")).collect();
+        assert_eq!(lists.len(), 1);
+        let parsed = reqwest::Url::parse(&lists[0]).unwrap();
+        let search = parsed.query_pairs().find(|(k, _)| k == "search").map(|(_, v)| v.into_owned());
+        assert_eq!(search.as_deref(), Some("p1"));
+
+        let (only_comma, sent_comma) = run(&["a,b"]);
+        assert_eq!(only_comma[0].status, Status::NotFound);
+        assert!(!sent_comma.iter().any(|u| u.contains("account/list")), "comma-only batch must not call account/list: {sent_comma:?}");
+    }
+
+    #[test]
+    fn names_over_128_bytes_skip_vortex_search_and_wg_list() {
+        let max_ok = "a".repeat(128);
+        let too_long = "a".repeat(129);
+        assert!(vortex_search_url("https://vortex.worldofwarships.asia/api/accounts/", &max_ok).is_some());
+        assert!(vortex_search_url("https://vortex.worldofwarships.asia/api/accounts/", &too_long).is_none());
+        assert!(wg_listable(&max_ok));
+        assert!(!wg_listable(&too_long));
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            if url.contains("vortex") && url.contains("search/") {
+                return (Duration::from_millis(10), None);
+            }
+            let pvp = serde_json::json!({"battles": 10, "wins": 5});
+            let data = if url.contains("account/list") {
+                serde_json::json!([{"nickname": "p1", "account_id": 1}])
+            } else if url.contains("account/info") {
+                serde_json::json!({"1": {"statistics": {"pvp": pvp, "pvp_solo": pvp}}})
+            } else if url.contains("ships/stats") {
+                serde_json::json!({"1": [{"ship_id": 99, "pvp": pvp}]})
+            } else {
+                serde_json::json!({})
+            };
+            (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+        }));
+        let names = vec!["p1".to_string(), too_long.clone()];
+        let plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
+        let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
+        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |i, u| {
+            updates[i] += 1;
+            rows[i].apply(u);
+        }));
+        assert!(updates.iter().all(|&n| n == 1), "every player must receive one update: {updates:?}");
+        assert_eq!(rows[0].status, Status::Ready);
+        assert_eq!(rows[1].status, Status::NotFound);
+
+        let sent = log.lock().unwrap().clone();
+        assert!(!sent.iter().any(|u| u.contains(&too_long)), "over-128-byte name must not appear in any request: {sent:?}");
+        let lists: Vec<String> = sent.into_iter().filter(|u| u.contains("account/list")).collect();
+        assert_eq!(lists.len(), 1);
+        let parsed = reqwest::Url::parse(&lists[0]).unwrap();
+        let search = parsed.query_pairs().find(|(k, _)| k == "search").map(|(_, v)| v.into_owned());
+        assert_eq!(search.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn wg_account_list_chunks_large_rosters_to_most_50_names() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            if url.contains("vortex") && url.contains("search/") {
+                return (Duration::from_millis(10), None);
+            }
+            let pvp = serde_json::json!({"battles": 10, "wins": 5});
+            let id = url.split("accounts/").nth(1).and_then(|u| u.split('/').next()).unwrap_or_default();
+            let data = if url.contains("account/list") {
+                (1..=110).map(|n| serde_json::json!({"nickname": format!("P{n}"), "account_id": n})).collect()
+            } else if url.contains("account/info") {
+                (1..=110).map(|n| (n.to_string(), serde_json::json!({"statistics": {"pvp": pvp, "pvp_solo": pvp}}))).collect::<serde_json::Map<_, _>>().into()
+            } else if url.contains("ships/stats") {
+                (1..=110).map(|n| (n.to_string(), serde_json::json!([{"ship_id": 99, "pvp": pvp}]))).collect::<serde_json::Map<_, _>>().into()
+            } else if url.contains("ships/pvp") {
+                serde_json::json!({id: {"statistics": {"99": {"pvp": pvp}}}})
+            } else {
+                serde_json::json!({id: {"statistics": {"pvp": pvp, "pvp_solo": pvp}}})
+            };
+            (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+        }));
+        let names: Vec<String> = (1..=110).map(|n| format!("p{n}")).collect();
+        let plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
+        let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
+        paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, Options::default(), |i, u| {
+            updates[i] += 1;
+            rows[i].apply(u);
+        }));
+        assert!(updates.iter().all(|&n| n == 1));
+        assert!(rows.iter().all(|p| p.status == Status::Ready));
+        let sent = log.lock().unwrap().clone();
+        let lists: Vec<String> = sent.into_iter().filter(|u| u.contains("account/list")).collect();
+        assert!(lists.len() >= 3, "expected >= 3 chunked account/list calls for > 100 names, got {}", lists.len());
+        for list_url in lists {
+            let parsed = reqwest::Url::parse(&list_url).unwrap();
+            let search = parsed.query_pairs().find(|(k, _)| k == "search").map(|(_, v)| v.into_owned()).unwrap();
+            let count = search.split(',').count();
+            assert!(count <= MAX_WG_BATCH, "batch exceeded {MAX_WG_BATCH}: {count}");
+        }
+    }
+
+    #[test]
+    fn wg_account_info_and_clans_chunk_large_rosters_when_vortex_is_down() {
+        let query_ids = |url: &str, key: &str| -> usize {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            parsed.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.split(',').count()).unwrap_or(0)
+        };
+        let run = |known_ids: bool| {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = log.clone();
+            let mut http = quick_http();
+            http.answer = Some(std::sync::Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_string());
+                if url.contains("vortex") {
+                    return (Duration::from_millis(10), None);
+                }
+                let pvp = serde_json::json!({"battles": 10, "wins": 5});
+                let data = if url.contains("account/list") {
+                    (1..=110).map(|n| serde_json::json!({"nickname": format!("P{n}"), "account_id": n})).collect()
+                } else if url.contains("account/info") {
+                    (1..=110).map(|n| (n.to_string(), serde_json::json!({"statistics": {"pvp": pvp, "pvp_solo": pvp}}))).collect::<serde_json::Map<_, _>>().into()
+                } else if url.contains("clans/accountinfo") {
+                    (1..=110).map(|n| (n.to_string(), serde_json::json!({"clan": {"tag": "CLAN"}, "clan_id": 77, "role": "private", "joined_at": 100}))).collect::<serde_json::Map<_, _>>().into()
+                } else if url.contains("ships/stats") {
+                    (1..=110).map(|n| (n.to_string(), serde_json::json!([{"ship_id": 99, "pvp": pvp}]))).collect::<serde_json::Map<_, _>>().into()
+                } else {
+                    serde_json::Value::Null
+                };
+                (Duration::from_millis(10), Some(serde_json::json!({"status": "ok", "data": data})))
+            }));
+            let names: Vec<String> = (1..=110).map(|n| format!("p{n}")).collect();
+            let arena = crate::arena::Arena {
+                vehicles: names.iter().enumerate().map(|(i, n)| crate::arena::Vehicle { id: i as i64 + 1, name: n.clone(), relation: 1, ship_id: "1".into() }).collect(),
+                match_group: Some("pvp".into()),
+                players_per_team: Some(12),
+                date_time: None,
+                map_name: None,
+                map_display_name: None,
+                player_name: None,
+                client_version_from_xml: None,
+            };
+            let opts = Options { mode: Mode::Full, ..Options::default() };
+            let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, opts, crate::cache::KEEP_SECS);
+            if known_ids {
+                plan.know(&arena, &(1..=110).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), has_bot: false })).collect());
+            }
+            let (mut rows, mut updates) = (plan.players.clone(), vec![0usize; names.len()]);
+            paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, opts, |i, u| {
+                if matches!(u, Update::Stats(_)) {
+                    updates[i] += 1;
+                }
+                rows[i].apply(u);
+            }));
+            assert!(updates.iter().all(|&n| n == 1), "known_ids={known_ids}: missing stats update");
+            assert!(rows.iter().all(|p| p.status == Status::Ready), "known_ids={known_ids}: not all ready");
+            let sent = log.lock().unwrap().clone();
+            let infos: Vec<&String> = sent.iter().filter(|u| u.contains("account/info")).collect();
+            let clans: Vec<&String> = sent.iter().filter(|u| u.contains("clans/accountinfo")).collect();
+            assert!(infos.len() >= 3, "known_ids={known_ids}: expected >= 3 chunked account/info calls, got {}", infos.len());
+            assert!(clans.len() >= 3, "known_ids={known_ids}: expected >= 3 chunked clans/accountinfo calls, got {}", clans.len());
+            for u in infos.into_iter().chain(clans) {
+                let count = query_ids(u, "account_id");
+                assert!(count > 0 && count <= MAX_WG_BATCH, "known_ids={known_ids}: batch exceeded {MAX_WG_BATCH}: {count} in {u}");
+            }
+            if !known_ids {
+                let lists: Vec<&String> = sent.iter().filter(|u| u.contains("account/list")).collect();
+                assert!(lists.len() >= 3);
+                for u in lists {
+                    let count = query_ids(u, "search");
+                    assert!(count > 0 && count <= MAX_WG_BATCH, "account/list exceeded {MAX_WG_BATCH}: {count} in {u}");
+                }
+            }
+        };
+        run(false);
+        run(true);
     }
 }

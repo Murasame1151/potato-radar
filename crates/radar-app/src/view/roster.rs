@@ -387,7 +387,7 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
     let middle = at.x + at.w / 2.0;
     let Some(&hex) = BLOCK.get(band as usize) else {
         pen.item(Kind::PushClip { rect: at, radius: 4.0 });
-        pen.item(Kind::Image { image: (), rect: at, opacity: if faint { 0.3 } else { 1.0 } });
+        pen.item(Kind::Image { image: Picture::Rainbow, rect: at, opacity: if faint { 0.3 } else { 1.0 } });
         pen.item(Kind::PopClip);
         if !faint {
             pen.text(text, middle + 1.0, line + 1.0, Align::Center, (15.0, 600, Color { a: 0.7, ..INK })); // the kit has no outline
@@ -530,7 +530,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
     let (mut marks, mut later) = (Vec::new(), Vec::new());
     let mut all = tags(p, core, alone(m, p));
     // 海猴式 has no line naming the division: its kind goes with the marks, but for a plain one
-    if let Some((_, color, Some(kind @ ("大佬车" | "玩具车")))) = chip {
+    if !short && let Some((_, color, Some(kind @ ("大佬车" | "玩具车")))) = chip {
         all.push((kind, color, "division"));
     }
     for m in all {
@@ -613,19 +613,19 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
                 pen.text(&int(eq.xp.or(r.rank.avg(r.rank.xp))), right(2), two, Align::Right, plain(13.0, LABEL));
                 pen.tip(Rect::new(right(0) - GRID[0], y, GRID.iter().sum::<f32>() + 2.0 * GAP, 40.0), "ranked_row");
             }
-            // the heads say 本船 / 联赛: random numbers under them would read as ranked ones
-            (Some(_), _) if c.ranked => {
-                for k in 0..3 {
-                    dash(pen, k, one, 14.0);
-                    dash(pen, k, two, 13.0);
-                }
-            }
             // a hidden profile the local table has seen: what it saw, where his figures would be
             (None, _) if p.seen_text(true).is_some_and(|t| !t.starts_with('约')) => {
                 let text = p.seen_text(true).unwrap_or_default();
                 let ink = (13.0, 400, or_dead(MUTE));
                 let tw = pen.ell(&text, right(2), one, GRID.iter().sum::<f32>(), Align::Right, ink);
                 pen.tip(Rect::new(right(2) - tw, y, tw, 20.0), "seen");
+            }
+            // the heads say 本船 / 联赛: random numbers under them would read as ranked ones
+            (_, _) if c.ranked => {
+                for k in 0..3 {
+                    dash(pen, k, one, 14.0);
+                    dash(pen, k, two, 13.0);
+                }
             }
             // the picked figures, three over three (A 主次, user 2026-12-17: "用A"): line one 14/600 in ink or its level,
             // line two 12 in grey, coloured only at the ends of the scale, so the eye reads line one first
@@ -843,7 +843,7 @@ fn tone(m: &Model, p: &Player, name: &str) -> Color {
         "单排胜率" => lt(level(o.and_then(|o| o.solo_win_rate), &WIN)),
         "PR" => lt(level(o.and_then(|o| o.pr), &PR)),
         "近7天胜率" => lt(level(p.recent.as_ref().map(|r| r.win_rate), &WIN)),
-        "加权胜率" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.ship_win_rate), &WIN)),
+        "加权胜率" => lt(level(p.ranked.as_ref().and_then(|r| r.eq.and_then(|e| e.ship_win_rate).or(r.ship.map(|s| s.win_rate))), &WIN)),
         "折算胜率" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.win_rate), &WIN)),
         "折算PR" => lt(level(p.ranked.as_ref().and_then(|r| r.eq?.pr), &PR)),
         _ => INK,
@@ -906,7 +906,7 @@ fn detail(pen: &mut Pen, m: &Model, p: &Player, v: &View, notes: Option<&Notes>,
         let (x, y) = (x + col * (i % per) as f32, y + 51.0 * (i / per) as f32);
         pen.text(name, x, y + base(19.5, 14.0), Align::Left, (14.0, 400, MUTE));
         let tip = match *name {
-            "剩余血量" | "本局伤害" | "本局经验" | "沉没时间" | "同水平沉于" | "同水平伤害" | "同期沉没经验" => "detail_battle",
+            "剩余血量" | "本局伤害" | "本局经验" | "点亮伤害" | "沉没时间" | "同水平沉于" | "同水平伤害" | "同期沉没经验" => "detail_battle",
             "按他平时" | "按同船平均" | "应得经验" | "表现" => "due",
             "人品" => "detail_karma",
             "本船排位" | "加权胜率" | "加权场均" | "折算胜率" | "折算PR" | "折算裸经验" => "ranked_row",

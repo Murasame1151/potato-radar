@@ -1,29 +1,13 @@
 //! What the services answer, read into the types of `fetch`.
 // moved to relay-proto, which the client, a verifier and the server all read vortex with
-pub use relay_proto::vortex::{is_hidden, karma_of, parse_clan_info, parse_combat, parse_deep, parse_vortex_ships};
+pub use relay_proto::vortex::{is_hidden, karma_of, parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_vortex_ships};
 use super::{Combat, PlayerClan, Recent};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Civil date-time `YYYY-MM-DDTHH:MM:SS...` to Unix seconds.
-pub fn parse_iso_unix(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    Some(crate::civil::unix(num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?))
-}
-
 fn joined_at(v: &Value) -> Option<i64> {
     v["joined_at"].as_i64().or_else(|| v["joined_at"].as_str().and_then(parse_iso_unix))
-}
-
-/// Vortex `accounts/{id}/clans/`.
-pub fn parse_vortex_clan(v: &Value) -> PlayerClan {
-    let d = &v["data"];
-    PlayerClan { clan_id: d["clan_id"].as_i64(), tag: d["clan"]["tag"].as_str().filter(|s| !s.is_empty()).map(str::to_owned), role: d["role"].as_str().map(str::to_owned), joined_at: joined_at(d) }
 }
 
 /// WG `clans/accountinfo/` `data[id]`.
@@ -91,6 +75,90 @@ mod tests {
     fn malformed_iso_seconds_are_rejected() {
         assert_eq!(parse_iso_unix("2026-12-12T08:00:1猫"), None);
         assert_eq!(parse_iso_unix("2024-01-01T00:00:00"), Some(1_704_067_200));
+    }
+
+    #[test]
+    fn research_does_not_report_an_impossible_row_as_five_real_cache_zeros() {
+        let input = serde_json::json!({"statistics":{"pvp":{"battles_count":8,"wins":9,"survived":1,"frags":0,"damage_dealt":0}}});
+        let mut p = RawPlayer::new("A");
+        assert!(p.read_account(&input, Options::default()));
+        p.evidence.account(&input, "vortex", Some(1700001000));
+        let catalog = crate::ships::Catalog::load(None);
+        let raw = p.research("99", &catalog);
+        assert_eq!(raw["pvp"]["wins"], 9);
+        assert_eq!(raw["pvp"]["default_mask"], 31);
+        let mut cache = crate::cache::PlayerCache::load(None);
+        let region = crate::game::Region::Asia;
+        cache.refreshed(region,&p,Options::default(),true);
+        let plan = cache.plan(region,&["A".into()],Options::default(),u64::MAX);
+        let cached = plan.players[0].research("99", &catalog);
+        assert_eq!(cached["pvp"]["wins"], 0);
+        assert_eq!(cached["pvp"]["default_mask"],31);
+        assert_ne!(cached["ship_coverage"],"matched");
+    }
+
+    #[test]
+    fn audit_x19_cb2_cached_ship_keeps_status_and_masks() {
+        use serde_json::json;
+        let catalog = crate::ships::Catalog::load(None);
+        let region = crate::game::Region::Asia;
+        let opts = Options::default();
+        for (pvp, status, defaults) in [
+            (json!({"battles_count":8,"wins":9,"survived":1,"damage_dealt":5,"frags":1}), "invalid", 31),
+            (json!({"battles":0,"wins":5}), "invalid", 31),
+            (json!({"battles":2,"survived_battles":3}), "invalid", 31),
+            (json!({}), "unknown", 31),
+            (json!({"battles":0}), "zero", 30),
+        ] {
+            let mut p = RawPlayer::new("A");
+            let account = json!({"statistics":{"pvp":{"battles_count":8}}});
+            assert!(p.read_account(&account, opts));
+            p.evidence.ship_id = Some(99);
+            p.evidence.account(&account, "vortex", Some(1700001000));
+            let ships = json!({"statistics":{"99":{"pvp":pvp}}});
+            p.ships = parse_vortex_ships(&ships).unwrap();
+            p.evidence.ships(crate::fetch::evidence::ShipEvidence::read(Some(&ships["statistics"]["99"]), Some(1700001000), false));
+            let raw = p.research("99", &catalog);
+            let mut cache = crate::cache::PlayerCache::load(None);
+            cache.refreshed(region, &p, opts, true);
+            let plan = cache.plan(region, &["A".into()], opts, u64::MAX);
+            let hit = plan.players[0].research("99", &catalog);
+            assert_eq!(hit["ship_status"], status, "{pvp}");
+            assert_eq!(raw["ship_status"], status);
+            assert_eq!(hit["ship"]["default_mask"], defaults);
+            for key in ["missing_mask", "capped_mask", "default_mask"] {
+                assert_eq!(hit["ship"][key], raw["ship"][key]);
+            }
+            assert_eq!(plan.players[0].research("100", &catalog)["ship_status"], "no_record");
+        }
+    }
+
+    #[test]
+    fn research_keeps_the_origin_of_retained_values_and_zeros() {
+        let catalog = crate::ships::Catalog::load(None);
+        let first = serde_json::json!({"last_battle_time":1700000001,"statistics":{"pvp":{
+            "battles_count":12,"wins":5,"original_exp":12000,"art_agro":0,"torpedo_agro":4000000001_u64
+        }}});
+        let second = serde_json::json!({"updated_at":1700001100,"statistics":{"pvp":{"battles":12,"wins":5}}});
+        let mut p = RawPlayer::new("A");
+        let mut fresh = RawPlayer::new("A");
+        assert!(p.read_account(&first, Options { mode: Mode::Full, ..Default::default() }));
+        p.evidence.account(&first, "vortex", Some(1700001000));
+        let before = p.research("99", &catalog);
+        assert_eq!(before["deep_origin"]["kind"],"account");
+        assert_eq!(before["deep_origin"]["default_mask"],(1 << 18) - 1 - 25);
+        assert_eq!(before["deep_origin"]["capped_mask"],16);
+        assert!(fresh.read_account(&second, Options::default()));
+        fresh.evidence.account(&second, "wg", Some(1700001300));
+        p.apply(crate::fetch::Update::Stats(fresh));
+        let got = p.research("99", &catalog);
+        assert_eq!(got["deep_origin"]["kind"],"retained");
+        assert_eq!(got["deep_origin"]["last_battle_time"], 1700000001);
+        assert_eq!(got["base_xp_retained"]["source"], "vortex");
+        assert_eq!(got["base_xp_retained"]["fetched_at"],1700001000);
+        assert_eq!(got["account_updated_at"],1700001100);
+        assert_eq!(got["base_xp_applied"], 12000);
+        assert!(got["last_battle_time"].is_null());
     }
 
     #[test]

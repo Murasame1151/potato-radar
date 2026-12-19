@@ -1,7 +1,7 @@
 //! Players already seen, kept for 7 days under region + lower-case name and persisted as JSON between runs.
 //! The cache is a way to fill rows at once, not a source of truth: `radar-cli serve` shows what it has, however
 //! old, and fetches those players again during the battle (`Plan::refresh`, `PlayerCache::refreshed`).
-use crate::fetch::{fetch_progressive, ClanInfo, Clients, Options, Plan, RawPlayer, Recent, Status};
+use crate::fetch::{CacheHint, ClanInfo, Options, Plan, RawPlayer, Recent, Status};
 use crate::game::Region;
 use crate::plan_a::Mode;
 use anyhow::Result;
@@ -12,16 +12,37 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Replace the old cache only after its complete successor has been written.
+/// Each write has a temp file of its own (process and counter in the name): two writers of one file (the window and
+/// serve, one_battle and an import) would otherwise truncate each other's half-written successor.
 pub fn replace(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, mut file) = (0..64)
+        .find_map(|_| {
+            let tmp = path.with_extension(format!("{pid}.{}.tmp", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => Some(Ok((tmp, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .unwrap_or_else(|| Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "临时文件名冲突")))?;
+    let written = std::io::Write::write_all(&mut file, bytes.as_ref());
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = crate::own::remove_file(&tmp);
+    }
+    written
 }
+
+/// One read-merge-write of a cache file at a time in this process (`PlayerCache::merge_save`, `ClanCache::save`).
+static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Older entries are dropped.
 pub const KEEP_SECS: u64 = 7 * 24 * 3600;
 /// The one-shot CLI cannot update what it has printed, so it fetches anything older than this first.
-const FRESH_SECS: u64 = 6 * 3600;
+pub const FRESH_SECS: u64 = 6 * 3600;
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -31,6 +52,8 @@ struct Entry {
     yuyuko: bool,
     #[serde(default)]
     full: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "CacheHint::deserialize")]
+    hint: Option<CacheHint>,
     player: RawPlayer,
 }
 
@@ -55,6 +78,11 @@ fn full_known(p: &RawPlayer, opts: Options) -> bool {
     opts.mode == Mode::Full && p.clan.is_some() && (p.deep.is_some() || p.status == Status::Hidden)
 }
 
+/// The cache can outlive many battles. Do not keep their pack-only evidence in memory.
+fn cached_row(p: &RawPlayer) -> RawPlayer {
+    RawPlayer { evidence: Default::default(), ..p.clone() }
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -72,7 +100,12 @@ impl PlayerCache {
     fn get(&self, region: Region, name: &str, opts: Options, max_age: u64, at: u64) -> Option<RawPlayer> {
         let e = self.entries.get(&key(region, name))?;
         let fresh = at.saturating_sub(e.at) < max_age;
-        (fresh && (e.karma || !opts.karma) && (e.yuyuko || !opts.yuyuko) && (e.full || opts.mode != Mode::Full)).then(|| e.player.clone())
+        (fresh && (e.karma || !opts.karma) && (e.yuyuko || !opts.yuyuko) && (e.full || opts.mode != Mode::Full)).then(|| {
+            let mut p = e.player.clone();
+            p.evidence = crate::fetch::Evidence::cached("local", at, at.checked_sub(e.at));
+            p.evidence.hint = e.hint.unwrap_or_default();
+            p
+        })
     }
 
     /// The stats are usable whatever optional sources came with them.
@@ -94,7 +127,7 @@ impl PlayerCache {
             need_extras.push(p.status != Status::Bot && if hit.is_some() { p.account_id.is_some() && self.get(region, name, opts, max_age, at).is_none() } else { opts.yuyuko });
             players.push(p);
         }
-        Plan { players, need_stats, need_extras }.marked()
+        Plan { roster_human: vec![false; players.len()], players, need_stats, need_extras, ship_ids: vec![], bases: vec![] }.marked()
     }
 
     /// Keeps what was fetched under `plan`. Call it once the stats are in (`extras_done` false: the entries
@@ -107,13 +140,14 @@ impl PlayerCache {
             if *fresh_stats {
                 if matches!(p.status, Status::Ready | Status::Hidden) {
                     self.dirty = true;
-                    self.entries.insert(key(region, &p.name), Entry { at, karma: karma_known(p, opts), yuyuko: extras_done && opts.yuyuko, full, player: p.clone() });
+                    self.entries.insert(key(region, &p.name), Entry { at, karma: karma_known(p, opts), yuyuko: extras_done && opts.yuyuko, full, hint: p.cache_hint(), player: cached_row(p) });
                 }
             } else if *fresh_extras && extras_done {
                 // stats from the cache: the entry keeps its age
                 if let Some(e) = self.entries.get_mut(&key(region, &p.name)) {
                     self.dirty = true;
-                    (e.karma, e.yuyuko, e.full, e.player) = (e.karma || opts.karma, e.yuyuko || opts.yuyuko, e.full || full, p.clone());
+                    (e.karma, e.yuyuko, e.full, e.player) = (e.karma || opts.karma, e.yuyuko || opts.yuyuko, e.full || full, cached_row(p));
+                    e.hint = p.cache_hint();
                 }
             }
         }
@@ -123,13 +157,14 @@ impl PlayerCache {
     /// `stats` a new age. A failed lookup never comes here, so it leaves the entry as it was.
     pub fn refreshed(&mut self, region: Region, p: &RawPlayer, opts: Options, stats: bool) {
         let new = stats && matches!(p.status, Status::Ready | Status::Hidden);
-        let e = if new { self.entries.entry(key(region, &p.name)).or_insert_with(|| Entry { at: now(), karma: false, yuyuko: false, full: false, player: p.clone() }) } else if let Some(e) = self.entries.get_mut(&key(region, &p.name)) { e } else { return };
+        let e = if new { self.entries.entry(key(region, &p.name)).or_insert_with(|| Entry { at: now(), karma: false, yuyuko: false, full: false, hint: None, player: cached_row(p) }) } else if let Some(e) = self.entries.get_mut(&key(region, &p.name)) { e } else { return };
         if stats {
             e.at = now();
             e.karma |= karma_known(p, opts);
         }
         e.full |= full_known(p, opts);
-        e.player = p.clone();
+        e.player = cached_row(p);
+        e.hint = p.cache_hint();
         self.dirty = true;
     }
 
@@ -139,6 +174,19 @@ impl PlayerCache {
             e.at = e.at.min(now().saturating_sub(secs));
             self.dirty = true;
         }
+    }
+
+    /// `save`, after taking in what another writer saved since this was loaded (an entry newer there than here): a
+    /// battle and the replay import keep the same file, through the same `.tmp`, one at a time.
+    pub fn merge_save(&mut self) -> Result<()> {
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: HashMap<String, Entry> = read(self.path.as_ref());
+        for (k, e) in saved {
+            if self.entries.get(&k).is_none_or(|mine| mine.at < e.at) {
+                self.entries.insert(k, e);
+            }
+        }
+        self.save()
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -195,6 +243,14 @@ impl ClanCache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
+        // what a battle or the import saved meanwhile stays (both keep clans.json)
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: HashMap<String, ClanEntry> = read(Some(path));
+        for (k, e) in saved.into_iter().filter(|(_, e)| at.saturating_sub(e.at) < KEEP_SECS) {
+            if self.entries.get(&k).is_none_or(|mine| mine.at < e.at) {
+                self.entries.insert(k, e);
+            }
+        }
         replace(path, serde_json::to_vec(&self.entries)?)?;
         Ok(())
     }
@@ -236,16 +292,6 @@ pub fn seven_days(path: &Path, region: Region, id: &str, ask: impl FnOnce() -> R
     Ok(recent)
 }
 
-/// The whole roster at once (the one-shot CLI): only asks the network for what was not stored in the
-/// last 6 hours, or for everything when `force`. One entry per input name, in the same order.
-pub async fn fetch_cached(clients: &Clients, region: Region, names: &[String], opts: Options, cache: &mut PlayerCache, force: bool) -> Vec<RawPlayer> {
-    let plan = cache.plan(region, names, opts, if force { 0 } else { FRESH_SECS });
-    let mut players = plan.players.clone();
-    fetch_progressive(clients, region, &plan, opts, |i, update| players[i].apply(update)).await;
-    cache.store(region, &plan, &players, opts, true);
-    players
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,42 +301,112 @@ mod tests {
         RawPlayer { account_id: Some("1".into()), status: Status::Ready, ..RawPlayer::new(name) }
     }
 
+    /// `path` held open with no sharing: nothing can be moved in its place until the handle goes.
+    #[cfg(windows)]
+    fn held(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_failed_write_keeps_the_previous_file() {
         let dir = std::env::temp_dir().join(format!("potato-cache-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("old.json");
-        let tmp = file.with_extension("tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(&file, "old").unwrap();
+        let hold = held(&file);
         assert!(replace(&file, "new").is_err());
+        drop(hold);
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
-        std::fs::remove_dir(tmp).unwrap();
+        // and no temp file left behind
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         replace(&file, "new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn unchanged_players_are_not_written_again() {
         let dir = std::env::temp_dir().join(format!("potato-clean-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("players.json");
-        std::fs::create_dir_all(path.with_extension("tmp")).unwrap();
         std::fs::write(&path, "{}").unwrap();
         let mut c = PlayerCache::load(Some(path.clone()));
+        let hold = held(&path);
         c.save().unwrap();
         let plan = c.plan(Region::Asia, &["abc".into()], Options::default(), KEEP_SECS);
         c.store(Region::Asia, &plan, &[player("abc")], Options::default(), true);
         assert!(c.save().is_err());
-        std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+        drop(hold);
         c.save().unwrap();
         assert!(PlayerCache::load(Some(path)).stats(Region::Asia, "abc", KEEP_SECS, now()).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
+    fn research_cache_age_is_not_a_claim_about_the_original_api_or_fields() {
+        let mut c = PlayerCache::load(None);
+        let catalog = crate::ships::Catalog::load(None);
+        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: 1_000, karma: false, yuyuko: false, full: false, hint: None, player: player("Abc") });
+        let hit = |t| c.stats(Region::Asia, "abc", KEEP_SECS, t).unwrap().research("99", &catalog);
+        let p = hit(1_035);
+        assert_eq!(p["source"], "local");
+        assert_eq!(p["fetched_at"], 1_000);
+        assert_eq!(p["received_at"], 1_035);
+        assert_eq!(p["cache_age"], 35);
+        assert_eq!(p["pvp"]["battles"], 0);
+        assert!(p["pvp"]["missing_mask"].is_null());
+        assert!(p["ship"].is_null());
+        assert!(hit(999)["cache_age"].is_null());
+        let mut p = player("Abc");
+        p.evidence = crate::fetch::Evidence::cached("relay", 1_000, Some(5));
+        c.refreshed(Region::Asia, &p, Options::default(), true);
+        assert!(c.entries[&key(Region::Asia, "Abc")].player.research("99", &catalog)["source"].is_null());
+    }
+
+    #[test]
+    fn research_cache_roundtrips_only_the_hint_and_ignores_bad_metadata() {
+        use serde_json::json;
+        let mut c = PlayerCache::load(None);
+        let catalog = crate::ships::Catalog::load(None);
+        let fresh = player("A");
+        let mut entry = json!({"at":1700002000,"player":fresh,"full":false,"karma":false,"yuyuko":false,
+            "hint":{"source":"wg","at":1700001000,"times":[1700000000,1700000010],"ship_at":1700001009,
+                "ship_id":99,"ship_times":[null,null],"pvp":[12,0],"solo":[31,0],
+                "deep":{"kind":"account","source":"wg","times":[1700000000,1700000010],
+                    "fetched_at":1700001000,"default_mask":3,"capped_mask":0},
+                "raw_data":"private"}});
+        let record: Entry = serde_json::from_value(entry.clone()).unwrap();
+        let saved = serde_json::to_string(&record).unwrap();
+        assert!(!saved.contains("private"));
+        c.entries.insert(key(Region::Asia,"A"),serde_json::from_str(&saved).unwrap());
+        let hit = c.stats(Region::Asia,"A",KEEP_SECS,1700002005).unwrap().research("99",&catalog);
+        assert_eq!(hit["pvp"]["missing_mask"],12);
+        assert_eq!(hit["origin_source"],"wg");
+        assert_eq!(hit["original_fetched_at"],1700001000);
+        assert_eq!(hit["ship_fetched_at"],1700001009);
+        assert_eq!(hit["account_updated_at"],1700000000);
+        assert_eq!(hit["last_battle_time"],1700000010);
+        assert_eq!(hit["fetched_at"],1700002000);
+        for (k,invalid) in [("source",json!("secret")),("at",json!(u64::MAX)),("pvp",json!([1,1])),("times",json!([0,1])),("deep",json!(false))] {
+            let mut broken = entry.clone();
+            broken["hint"][k]=invalid;
+            let read: Entry = serde_json::from_value(broken).unwrap();
+            assert_eq!(read.player.status, Status::Ready);
+            assert!(read.hint.is_none());
+        }
+        entry.as_object_mut().unwrap().remove("hint");
+        assert!(serde_json::from_value::<Entry>(entry).unwrap().hint.is_none());
+    }
+
+    #[test]
     fn ttl_and_options() {
         let mut c = PlayerCache::load(None);
-        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: 1_000, karma: false, yuyuko: true, full: false, player: player("Abc") });
+        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: 1_000, karma: false, yuyuko: true, full: false, hint: None, player: player("Abc") });
         let opts = Options { karma: false, yuyuko: true, mode: Mode::NoApi };
         assert!(c.get(Region::Asia, "abc", opts, KEEP_SECS, 1_000 + KEEP_SECS - 1).is_some());
         assert!(c.get(Region::Asia, "abc", opts, KEEP_SECS, 1_000 + KEEP_SECS).is_none());
@@ -301,7 +417,7 @@ mod tests {
 
     #[test]
     fn caches_written_with_clan_tags_still_load() {
-        let mut entry = serde_json::to_value(Entry { at: 1, karma: true, yuyuko: true, full: false, player: player("Abc") }).unwrap();
+        let mut entry = serde_json::to_value(Entry { at: 1, karma: true, yuyuko: true, full: false, hint: None, player: player("Abc") }).unwrap();
         entry["player"]["clan_tag"] = "HOOD".into();
         assert_eq!(serde_json::from_value::<Entry>(entry).unwrap().player.name, "Abc");
     }
@@ -312,7 +428,7 @@ mod tests {
         let both = Options { karma: true, yuyuko: true, mode: Mode::NoApi };
         let names: Vec<String> = ["Abc", "New", ":Bot:"].map(String::from).into();
         // Abc was stored when its stats landed, before karma and seven-day stats did
-        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: now(), karma: false, yuyuko: false, full: false, player: player("Abc") });
+        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: now(), karma: false, yuyuko: false, full: false, hint: None, player: player("Abc") });
 
         let plan = c.plan(Region::Asia, &names, both, KEEP_SECS);
         assert_eq!((plan.need_stats.as_slice(), plan.need_extras.as_slice()), (&[false, true, false][..], &[true, true, false][..]));
@@ -380,7 +496,7 @@ mod tests {
         let mut c = PlayerCache::load(None);
         for (name, days) in [("Old", 3), ("Expired", 8)] {
             let p = RawPlayer { overall: fought(10), karma: Some(5), recent: Some(recent(2)), ..player(name) };
-            c.entries.insert(key(Region::Asia, name), Entry { at: now() - days * DAY, karma: true, yuyuko: true, full: false, player: p });
+            c.entries.insert(key(Region::Asia, name), Entry { at: now() - days * DAY, karma: true, yuyuko: true, full: false, hint: None, player: p });
         }
 
         // the three-day-old row is there, waits for nothing, and is the only one asked for again afterwards
@@ -423,13 +539,14 @@ mod tests {
     #[test]
     fn full_mode_upgrades_noapi_cache_and_clan_cache_roundtrips() {
         let mut c = PlayerCache::load(None);
-        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: now(), karma: true, yuyuko: true, full: false, player: player("Abc") });
+        c.entries.insert(key(Region::Asia, "Abc"), Entry { at: now(), karma: true, yuyuko: true, full: false, hint: None, player: player("Abc") });
         let full = Options { karma: true, yuyuko: true, mode: Mode::Full };
         let names = ["Abc".to_string()];
         let plan = c.plan(Region::Asia, &names, full, KEEP_SECS);
         assert_eq!((plan.need_stats[0], plan.need_extras[0]), (false, true));
         let mut players = plan.players.clone();
         players[0].apply(Update::ExtrasFull {
+            deep_refresh: None,
             karma: None,
             recent: None,
             deep: Some(DeepStats { has_pvp: true, pvp_battles: 10, ..Default::default() }),

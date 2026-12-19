@@ -10,7 +10,7 @@ use crate::recent::digest::Columns;
 use crate::recent::Row;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Where the opening ends and where the end begins, in battle seconds: the opening is the seven minutes `Row::lost7`
 /// counts. A stage shorter than `SHORT` belongs to the one before it.
@@ -36,11 +36,17 @@ const STOOD_OUT: f64 = due::CUTS[4];
 /// Rows of 精彩瞬间, and of 超常发挥 and 战犯 per side.
 const MOMENTS: usize = 5;
 const PER_SIDE: usize = 3;
+/// A log whose first frame is past this second began mid-battle (e.g. rewritten after a disconnect). Bursts count from
+/// minute 5 (`Thresholds::from`), so a reconnect before it jumps by little, while a radar opened late is not taken for one.
+/// Melts share the rule: a radar opened past it misses a melt by the user's first salvo, his first exact frame being a baseline.
+const LATE_START: f64 = 300.0;
 /// 融化: this share of a ship's health gone within this many seconds, the other side having dealt `MELT_DEALT` of it
 /// meanwhile. Without the last an enemy that comes back into view with all it lost while unseen would count.
 const MELT: f64 = 0.6;
 const MELT_S: f64 = 5.0;
 const MELT_DEALT: f64 = 0.7;
+/// Frames come every half second while the replay grows, so a longer gap is a disconnect.
+const GAP_S: f64 = 10.0;
 /// 占点: a zone taken from the enemy that went on to bring this many points.
 const ZONE: f64 = 60.0;
 /// 点亮王 and 挨打王: the most spotting damage, and the most potential damage, of the battle, from these on.
@@ -109,11 +115,25 @@ pub struct Afloat {
 pub struct Did {
     pub account: Option<i64>,
     pub damage: Option<f64>,
+    pub credit: Option<f64>,
     pub xp: Option<f64>,
     pub sunk: Option<f64>,
     pub ratio: Option<f64>,
     pub band: Option<u8>,
     pub blame: Value,
+    #[serde(deserialize_with = "or_default")]
+    pub exact: bool,
+}
+
+impl Did {
+    /// As `Seen::dealt` counts it: damage plus sinking credit unless exact; None when neither is present.
+    pub fn dealt(&self) -> Option<f64> {
+        let credit = if self.exact { None } else { self.credit };
+        match (self.damage, credit) {
+            (None, None) => None,
+            (d, c) => Some(d.unwrap_or(0.0) + c.unwrap_or(0.0)),
+        }
+    }
 }
 
 /// A third of the battle: where the live chance stood at its start and its end, and the ships [we, they] lost in it.
@@ -317,7 +337,7 @@ fn classes(who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>, length: f64) -> Ve
         let side = |ally: bool| {
             let ships: Vec<&Did> = who.iter().filter(|(_, w)| w.ally == ally && w.kind == kind).filter_map(|(a, _)| did.get(a).copied()).collect();
             let n = ships.len();
-            (n, ships.iter().filter_map(|d| d.damage).sum::<f64>(), ships.iter().map(|d| d.sunk.unwrap_or(length)).sum::<f64>() / n.max(1) as f64)
+            (n, ships.iter().filter_map(|d| d.dealt()).sum::<f64>(), ships.iter().map(|d| d.sunk.unwrap_or(length)).sum::<f64>() / n.max(1) as f64)
         };
         let (ours, theirs) = (side(true), side(false));
         if ours.0 == 0 || theirs.0 == 0 || ours.1 + theirs.1 <= 0.0 {
@@ -369,7 +389,7 @@ fn own(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Option<O
     let d = did.get(account)?;
     let stats = i.battle["allies"]["players"].as_array()?.iter().find(|p| p["is_self"] == true).map(|p| &p["ship_stats"])?;
     let known = stats["battles"].as_f64().is_some_and(|b| b >= USUAL as f64);
-    let damage = d.damage.zip(stats["avg_damage"].as_f64().filter(|a| known && *a > 0.0)).map(|(now, usual)| [now, usual]);
+    let damage = d.dealt().zip(stats["avg_damage"].as_f64().filter(|a| known && *a > 0.0)).map(|(now, usual)| [now, usual]);
     // random battles in this ship before this one, and this one
     let before: Vec<&Row> = i.rows.iter().filter(|r| r.ship == me.ship && r.mode == "pvp" && r.id.as_str() < i.id).collect();
     let this = i.rows.iter().find(|r| r.id == i.id);
@@ -389,7 +409,7 @@ fn own(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Option<O
 fn stood(who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> (Vec<Stood>, Vec<Stood>) {
     let all = |blamed: bool| {
         let mut v: Vec<Stood> = did.iter().filter(|(_, d)| d.blame.is_null() != blamed).filter_map(|(a, d)| {
-            Some(Stood { account: *a, ally: who.get(a)?.ally, damage: d.damage?, xp: d.xp, ratio: d.ratio?, band: d.band? })
+            Some(Stood { account: *a, ally: who.get(a)?.ally, damage: d.dealt()?, xp: d.xp, ratio: d.ratio?, band: d.band? })
         }).collect();
         v.retain(|s| blamed || s.ratio >= STOOD_OUT);
         v.sort_by(|x, y| (if blamed { x.ratio.total_cmp(&y.ratio) } else { y.ratio.total_cmp(&x.ratio) }).then(x.account.cmp(&y.account)));
@@ -414,7 +434,7 @@ fn moments(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Vec<
     }
     melts(&frames, who, did, &mut found);
     zones(&frames, &mut found);
-    if let Some((results, c)) = i.results.filter(|(_, c)| c.damage == c.raw_exp + KNOWN) {
+    if let Some((results, c)) = i.results.filter(|(_, c)| !c.own_full && c.damage == c.raw_exp + KNOWN) {
         told(results, c.damage, who, &mut found);
     }
     found.sort_by(|x: &(f64, Moment), y| y.0.total_cmp(&x.0));
@@ -434,19 +454,56 @@ fn moments(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Vec<
     first.into_iter().map(|f| f.1).collect()
 }
 
+/// Skips not-exact frames of an account that has exact ones (the user), after its first exact frame or in a log that
+/// began past `LATE_START`: after a reconnect decoder damage restarts near 0.
+struct ExactFilter {
+    own: HashSet<i64>,
+    late: bool,
+    had_exact: HashSet<i64>,
+}
+
+impl ExactFilter {
+    fn new(frames: &[(f64, &Frame)]) -> Self {
+        Self {
+            own: frames.iter().flat_map(|(_, f)| &f.players).filter(|p| p.exact).filter_map(|p| p.account).collect(),
+            late: frames.first().is_some_and(|f| f.0 > LATE_START),
+            had_exact: HashSet::new(),
+        }
+    }
+
+    /// After a disconnect or decoder restart, skip not-exact frames of `own` accounts so the next exact frame is only a baseline.
+    fn restart(&mut self) {
+        self.had_exact.extend(self.own.iter().copied());
+    }
+
+    fn skip(&mut self, p: &Seen) -> bool {
+        let Some(account) = p.account else { return false };
+        if p.exact {
+            self.had_exact.insert(account);
+            false
+        } else {
+            self.own.contains(&account) && (self.late || self.had_exact.contains(&account))
+        }
+    }
+}
+
 /// 爆发, by the alerts' own rule (`alerts::judge`) for everyone, the user too: the most a player dealt within `span`
-/// seconds, when it is `burst` of what a whole battle is worth of him.
+/// seconds, when it is `burst` of what a whole battle is worth of him. For an account with exact frames (the user),
+/// not-exact frames after an exact one or in a log that began past `LATE_START` are skipped.
 #[allow(clippy::too_many_arguments)]
 fn bursts(frames: &[(f64, &Frame)], battle: &Value, ctx: &due::Ctx, a: &Thresholds, who: &HashMap<i64, Who>, found: &mut Vec<(f64, Moment)>) {
     let (span, burst, from) = (a.span, a.burst, a.from);
     let seats = due::seats(battle, &ctx.expected);
+    let mut filter = ExactFilter::new(frames);
     // account -> (second, dealt so far, the level a burst is measured by then)
     let mut series: HashMap<i64, Vec<(f64, f64, f64)>> = HashMap::new();
     for (sec, f) in frames {
         for p in &f.players {
             let Some((account, seat)) = p.account.and_then(|a| Some((a, seats.get(&a)?))) else { continue };
-            let team = f.my_team.map(|t| if seat.ally { t } else { 1 - t });
-            let named = team.and_then(|t| *f.named.get(usize::try_from(t).ok()?)?).unwrap_or(1.0);
+            if filter.skip(p) {
+                continue;
+            }
+            let named = f.named.get(usize::from(!seat.ally)).copied().flatten().unwrap_or(1.0);
             let level = seat.whole * if p.exact { 1.0 } else { named.max(a.named_floor) };
             series.entry(account).or_default().push((*sec, p.dealt(), level));
         }
@@ -488,19 +545,28 @@ fn fires(frames: &[(f64, &Frame)], fires: f64, span: f64, found: &mut Vec<(f64, 
 fn kills(i: &Input, frames: &[(f64, &Frame)], who: &HashMap<i64, Who>) -> Vec<(f64, i64)> {
     if let Some((results, c)) = i.results {
         let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
-        return rows.filter_map(|r| Some((r[22].as_f64().filter(|_| r[21] == false)?, r[c.killer_db_id].as_i64().filter(|k| who.contains_key(k))?))).collect();
+        return rows.filter_map(|r| Some((r[c.life].as_f64().filter(|_| r[c.alive] == false)?, r[c.killer_db_id].as_i64().filter(|k| who.contains_key(k))?))).collect();
     }
     let mut out = Vec::new();
     let mut before: HashMap<i64, &Seen> = HashMap::new();
     for (sec, f) in frames.iter().filter(|f| !f.1.players.is_empty()) {
         let now: HashMap<i64, &Seen> = f.players.iter().filter_map(|p| Some((p.account?, p))).collect();
-        for (victim, p) in &now {
-            if p.sunk.is_none() || before.get(victim).is_none_or(|b| b.sunk.is_some()) {
+        for side in [false, true] {
+            let any_sunk = now.iter().any(|(v, p)| {
+                who.get(v).is_some_and(|w| w.ally == side)
+                    && p.sunk.is_some()
+                    && before.get(v).is_some_and(|b| b.sunk.is_none())
+            });
+            if !any_sunk {
                 continue;
             }
-            let side = who.get(victim).map(|w| w.ally);
-            let rose = |a: &i64, q: &Seen| before.get(a).is_some_and(|b| q.credit.unwrap_or(0.0) > b.credit.unwrap_or(0.0)) && who.get(a).map(|w| w.ally) != side;
-            out.extend(now.iter().filter(|(a, q)| rose(a, q)).map(|(a, _)| (*sec, *a)));
+            for (a, q) in &now {
+                if who.get(a).is_some_and(|w| w.ally != side)
+                    && before.get(a).is_some_and(|b| q.credit.unwrap_or(0.0) > b.credit.unwrap_or(0.0))
+                {
+                    out.push((*sec, *a));
+                }
+            }
         }
         before = now;
     }
@@ -533,7 +599,10 @@ fn streaks(kills: &[(f64, i64)], least: f64, span: f64, who: &HashMap<i64, Who>,
 fn melts(frames: &[(f64, &Frame)], who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>, found: &mut Vec<(f64, Moment)>) {
     let Some(end) = frames.last().map(|f| f.0) else { return };
     let mut health: HashMap<i64, Vec<(f64, f64)>> = HashMap::new();
-    // what each side has dealt so far, by the client's count: [allies, enemies]
+    let mut filter = ExactFilter::new(frames);
+    // running [allies, enemies] dealt from per-account increments so a late-start first kept frame does not count
+    let mut sum = [0.0; 2];
+    let mut prev: HashMap<i64, f64> = HashMap::new();
     let mut dealt: Vec<(f64, [f64; 2])> = Vec::new();
     for (sec, f) in frames {
         for s in &f.ship_weights {
@@ -542,11 +611,32 @@ fn melts(frames: &[(f64, &Frame)], who: &HashMap<i64, Who>, did: &HashMap<i64, &
             }
         }
         if !f.players.is_empty() {
-            let mut sum = [0.0; 2];
+            // a long gap or any non-user decoder total dropping below half its prior value means the feed restarted
+            let restart = dealt.last().is_some_and(|d| *sec - d.0 > GAP_S)
+                || f.players.iter().any(|p| {
+                    p.account.is_some_and(|a| {
+                        !filter.own.contains(&a) && prev.get(&a).is_some_and(|&b| b > 1_000.0 && p.dealt() < b * 0.5)
+                    })
+                });
+            if restart {
+                prev.clear();
+                filter.restart();
+            }
             for p in &f.players {
-                if let Some(w) = p.account.and_then(|a| who.get(&a)) {
-                    sum[usize::from(!w.ally)] += p.dealt();
+                let Some((account, w)) = p.account.and_then(|a| Some((a, who.get(&a)?))) else { continue };
+                if filter.skip(p) {
+                    // damage dealt during a disconnect gap would otherwise all land in the first exact frame after reconnect
+                    prev.remove(&account);
+                    continue;
                 }
+                let now = p.dealt();
+                // a total never truly goes down, so it only counts above the most it has shown (a credit overestimate then a lower exact number is not counted twice)
+                prev.entry(account)
+                    .and_modify(|before| {
+                        sum[usize::from(!w.ally)] += (now - *before).max(0.0);
+                        *before = before.max(now);
+                    })
+                    .or_insert(now);
             }
             dealt.push((*sec, sum));
         }
@@ -559,21 +649,27 @@ fn melts(frames: &[(f64, &Frame)], who: &HashMap<i64, Who>, did: &HashMap<i64, &
         if let Some(sunk) = did.get(&account).and_then(|d| d.sunk).filter(|t| *t <= end + 2.0) {
             s.push((sunk.max(s.last().map_or(sunk, |l| l.0)), 0.0));
         }
+        let full = specs.get(&w.ship).map_or(0.0, |s| s.hull_top_hp);
+        if full <= 0.0 {
+            continue;
+        }
         let (mut j, mut best) = (0, (0.0, 0.0, 0.0));
         for k in 0..s.len() {
             while s[j].0 < s[k].0 - MELT_S {
                 j += 1;
             }
             for back in &s[j..k] {
-                if back.1 - s[k].1 > best.0 {
-                    best = (back.1 - s[k].1, back.0, s[k].0);
+                let drop = back.1 - s[k].1;
+                if drop >= MELT && drop > best.0 {
+                    let answered = dealt_by(w.ally, s[k].0 + 1.0) - dealt_by(w.ally, back.0 - 1.0);
+                    if answered >= MELT_DEALT * drop * full {
+                        best = (drop, back.0, s[k].0);
+                    }
                 }
             }
         }
         let (drop, t0, t1) = best;
-        let full = specs.get(&w.ship).map_or(0.0, |s| s.hull_top_hp);
-        let answered = dealt_by(w.ally, t1 + 1.0) - dealt_by(w.ally, t0 - 1.0);
-        if drop >= MELT && full > 0.0 && answered >= MELT_DEALT * drop * full {
+        if drop >= MELT {
             found.push((drop / MELT, Moment { kind: "melt", sec: Some(t1), account: Some(account), ally: w.ally, value: drop, span: Some((t1 - t0).max(1.0)), zone: None }));
         }
     }
@@ -655,7 +751,7 @@ mod tests {
     }
 
     fn did(n: i64, damage: f64, sunk: Option<f64>, ratio: f64) -> Did {
-        Did { account: Some(acc(n)), damage: Some(damage), xp: Some(1000.0), sunk, ratio: Some(ratio), band: Some(due::band(ratio, false)), blame: Value::Null }
+        Did { account: Some(acc(n)), damage: Some(damage), xp: Some(1000.0), sunk, ratio: Some(ratio), band: Some(due::band(ratio, false)), blame: Value::Null, ..Default::default() }
     }
 
     fn at_p(sec: f64, p: f64) -> Frame {
@@ -817,6 +913,149 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_is_no_burst() {
+        let (b, c) = (battle(), ctx());
+        let run = |frames: &[Frame]| kinds(&Input { battle: &b, frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c), clan: None });
+        let not_exact = |damage, credit| Seen { exact: false, ..seen(1, damage, credit, None) };
+        // a. kept-log reconnect (starts at 10 s so `late` is false and the post-exact filter does the work)
+        let kept = [
+            with_players(10.0, vec![not_exact(0.0, 0.0)]),
+            with_players(500.0, vec![seen(1, 150000.0, 0.0, None)]),
+            with_players(560.0, vec![not_exact(300.0, 0.0)]),
+            with_players(570.0, vec![seen(1, 151000.0, 0.0, None)]),
+            with_players(700.0, vec![seen(1, 151000.0, 0.0, None)]),
+        ];
+        // b. kept-log reconnect with a smaller named share on the reconnect frame
+        let smaller = [
+            with_players(10.0, vec![not_exact(0.0, 0.0)]),
+            with_players(400.0, vec![seen(1, 120000.0, 0.0, None)]),
+            with_players(500.0, vec![seen(1, 150000.0, 0.0, None)]),
+            Frame { named: vec![Some(0.4), Some(0.5)], ..with_players(560.0, vec![not_exact(300.0, 0.0)]) },
+            Frame { named: vec![Some(0.4), Some(0.5)], ..with_players(570.0, vec![seen(1, 151000.0, 0.0, None)]) },
+        ];
+        // c. rewritten log starting mid-battle at 560 s (`&kept[2..]`)
+        assert_eq!((run(&kept), run(&smaller), run(&kept[2..])), (vec![], vec![], vec![]));
+    }
+
+    #[test]
+    fn a_reconnect_is_no_melt() {
+        let b = battle();
+        let run = |frames: &[Frame]| kinds(&Input { battle: &b, frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: None, clan: None });
+        let not_exact = |damage| Seen { exact: false, ..seen(1, damage, 0.0, None) };
+        let ship = |hp| vec![Afloat { account: Some(acc(5)), hp }];
+        // a. kept-log reconnect: 559 s frame puts the post-reconnect decoder drop inside `dealt_by(..., 560 - 1)`
+        let kept = [
+            with_players(10.0, vec![not_exact(0.0)]),
+            with_players(500.0, vec![seen(1, 150000.0, 0.0, None)]),
+            with_players(559.0, vec![not_exact(300.0)]),
+            Frame { ship_weights: ship(1.0), ..with_players(560.0, vec![not_exact(300.0)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(563.0, vec![seen(1, 151000.0, 0.0, None)]) },
+        ];
+        // b. rewritten log starting mid-battle at 560 s (`&kept[3..]`); positive control: genuine 50,000 allied damage
+        let genuine = [
+            Frame { ship_weights: ship(1.0), ..with_players(560.0, vec![seen(1, 150000.0, 0.0, None)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(563.0, vec![seen(1, 200000.0, 0.0, None)]) },
+        ];
+        // c. damage dealt during the disconnect gap must not all land in the first exact frame after reconnect
+        let gap = [
+            with_players(10.0, vec![not_exact(0.0)]),
+            with_players(500.0, vec![seen(1, 100000.0, 0.0, None)]),
+            with_players(559.0, vec![not_exact(0.0)]),
+            Frame { ship_weights: ship(1.0), ..with_players(560.0, vec![not_exact(0.0)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(563.0, vec![seen(1, 140000.0, 0.0, None)]) },
+        ];
+        // d. normal-start positive control: first exact frame after pre-exact frames still counts
+        let normal = [
+            with_players(99.0, vec![not_exact(0.0)]),
+            Frame { ship_weights: ship(1.0), ..with_players(100.0, vec![not_exact(0.0)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(103.0, vec![seen(1, 50000.0, 0.0, None)]) },
+        ];
+        let melt = vec![("melt", Some(acc(5)), 1.0 - 0.2)];
+        assert_eq!(
+            (run(&kept), run(&kept[3..]), run(&gap), run(&genuine), run(&normal)),
+            (vec![], vec![], vec![], melt.clone(), melt),
+        );
+        // e. M-1: after reconnect other players' decoder totals restart at 0, which must not subtract from side sums and swallow real melts
+        let both = |hp| vec![Afloat { account: Some(acc(5)), hp }, Afloat { account: Some(acc(3)), hp }];
+        let after_reset = [
+            with_players(10.0, vec![not_exact(0.0), seen(2, 0.0, 0.0, None), seen(6, 0.0, 0.0, None)]),
+            // 555 s, within `GAP_S` of the reconnect frame: only the drop rule keeps the totals
+            with_players(555.0, vec![seen(1, 150000.0, 0.0, None), seen(2, 80000.0, 0.0, None), seen(6, 70000.0, 0.0, None)]),
+            Frame { ship_weights: both(1.0), ..with_players(560.0, vec![not_exact(300.0), seen(2, 0.0, 0.0, None), seen(6, 0.0, 0.0, None)]) },
+            Frame { ship_weights: both(0.2), ..with_players(563.0, vec![seen(1, 151000.0, 0.0, None), seen(2, 50000.0, 0.0, None), seen(6, 25000.0, 0.0, None)]) },
+        ];
+        // f. M-2: first frame after a disconnect gap already exact must not count the gap's damage
+        let exact_after_gap = [
+            with_players(10.0, vec![not_exact(0.0)]),
+            with_players(500.0, vec![seen(1, 100000.0, 0.0, None)]),
+            Frame { ship_weights: ship(1.0), ..with_players(560.0, vec![seen(1, 140000.0, 0.0, None)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(563.0, vec![seen(1, 141000.0, 0.0, None)]) },
+        ];
+        let mut reset_melts = run(&after_reset);
+        reset_melts.sort_by_key(|m| m.1);
+        assert_eq!(
+            (reset_melts, run(&exact_after_gap)),
+            (vec![("melt", Some(acc(3)), 1.0 - 0.2), ("melt", Some(acc(5)), 1.0 - 0.2)], vec![]),
+        );
+        // g. M2-3: decoder restart within `GAP_S` (another player's total drops below half) resets like a gap
+        let m2_3 = [
+            with_players(551.0, vec![seen(1, 100000.0, 0.0, None), seen(2, 80000.0, 0.0, None)]),
+            Frame { ship_weights: ship(1.0), ..with_players(560.0, vec![seen(1, 140000.0, 0.0, None), seen(2, 0.0, 0.0, None)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(563.0, vec![seen(1, 141000.0, 0.0, None)]) },
+        ];
+        // h. M2-1: after a gap reset without a prior exact frame, post-gap not-exact frames must not seed `prev`
+        let m2_1 = [
+            with_players(10.0, vec![not_exact(0.0)]),
+            with_players(120.0, vec![not_exact(0.0)]),
+            Frame { ship_weights: ship(1.0), ..with_players(180.0, vec![not_exact(0.0)]) },
+            Frame { ship_weights: ship(0.2), ..with_players(182.0, vec![seen(1, 45000.0, 0.0, None)]) },
+        ];
+        // i. M2-2: a credit overestimate followed by a lower exact report must not let later damage count twice
+        let m2_2 = [
+            with_players(99.0, vec![not_exact(0.0)]),
+            Frame { ship_weights: ship(1.0), ..with_players(100.0, vec![Seen { exact: false, ..seen(1, 0.0, 25000.0, None) }]) },
+            with_players(100.5, vec![seen(1, 2000.0, 0.0, None)]),
+            Frame { ship_weights: ship(0.2), ..with_players(103.0, vec![seen(1, 17000.0, 0.0, None)]) },
+        ];
+        assert_eq!((run(&m2_3), run(&m2_1), run(&m2_2)), (vec![], vec![], vec![]));
+    }
+
+    #[test]
+    fn a_normal_start_or_wobble_keeps_only_real_bursts() {
+        let (b, c) = (battle(), ctx());
+        let run = |frames: &[Frame]| kinds(&Input { battle: &b, frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c), clan: None });
+        let not_exact = |damage, credit| Seen { exact: false, ..seen(1, damage, credit, None) };
+        // d. normal start keeps the first salvo
+        let first_salvo = [
+            with_players(10.0, vec![not_exact(0.0, 0.0)]),
+            with_players(250.0, vec![not_exact(0.0, 0.0)]),
+            with_players(260.0, vec![seen(1, 25000.0, 0.0, None)]),
+            with_players(350.0, vec![seen(1, 55000.0, 0.0, None)]),
+        ];
+        // e. credit overestimate before the first exact report is no burst
+        let credit_over = [
+            with_players(10.0, vec![not_exact(0.0, 0.0)]),
+            with_players(250.0, vec![not_exact(0.0, 0.0)]),
+            with_players(300.0, vec![not_exact(0.0, 50000.0)]),
+            with_players(301.0, vec![seen(1, 2000.0, 0.0, None)]),
+            with_players(310.0, vec![seen(1, 3000.0, 0.0, None)]),
+        ];
+        // f. a 1-point wobble changes nothing (61,000 -> burst of 51,000; 60,999 -> no burst)
+        let wobble = |end| [
+            with_players(250.0, vec![seen(1, 10000.0, 0.0, None)]),
+            with_players(320.0, vec![seen(1, 39995.0, 0.0, None)]),
+            with_players(330.0, vec![seen(1, 39994.0, 0.0, None)]),
+            with_players(400.0, vec![seen(1, end, 0.0, None)]),
+        ];
+        assert_eq!(
+            (run(&first_salvo), run(&credit_over), run(&wobble(61000.0)), run(&wobble(60999.0))),
+            (vec![("burst", Some(acc(1)), 55000.0)], vec![], vec![("burst", Some(acc(1)), 51000.0)], vec![]),
+        );
+        // a radar opened late (its first frame at 250 s) is no reconnect: the first salvo still counts
+        assert_eq!(run(&first_salvo[1..]), [("burst", Some(acc(1)), 55000.0)]);
+    }
+
+    #[test]
     fn fires_and_streaks() {
         let (b, c) = (battle(), ctx());
         let fire = |n: i64, value: f64| Alert { account: acc(n), ally: n <= 4, kind: Kind::Fire, value };
@@ -907,6 +1146,30 @@ mod tests {
     }
 
     #[test]
+    fn audit_b18_13_a_lesta_layout_never_reads_told_columns() {
+        let b = battle();
+        let dmg = 31 + KNOWN;
+        let mut rows = serde_json::Map::new();
+        for (n, spot, tank) in [(1, 0.0, 2_100_000.0), (4, 90_000.0, 0.0)] {
+            let mut r = vec![json!(0); 124];
+            (r[0], r[dmg - SPOT_BACK], r[dmg - 10]) = (json!(acc(n)), json!(spot), json!(tank));
+            rows.insert(acc(n).to_string(), json!(r));
+        }
+        let results = json!({ "playersPublicInfo": rows });
+        let cols = |own_full: bool| -> Columns {
+            serde_json::from_value(json!({
+                "len": 124, "hits_main_ap": 206, "raw_exp": 31, "killer_db_id": 37, "killer_weapon": 39,
+                "damage": dmg, "alive": 29, "life": 20, "kills": 26, "shots_main": 163,
+                "own_full": own_full, "full_len": 602
+            })).unwrap()
+        };
+        let (lesta, wg) = (cols(true), cols(false));
+        let base = Input { battle: &b, frames: &[], players: &[], end: None, results: None, rows: &[], id: "", ctx: None, clan: None };
+        assert!(kinds(&Input { results: Some((&results, &lesta)), ..base }).is_empty());
+        assert_eq!(kinds(&Input { results: Some((&results, &wg)), ..base }), [("spot", Some(acc(4)), 90000.0), ("tank", Some(ME), 2100000.0)]);
+    }
+
+    #[test]
     fn five_moments_at_most_and_one_of_each_kind_first() {
         let b = battle();
         // six zones' worth of captures on a four-zone map would crowd out the rest: one zone first, then the melt
@@ -917,5 +1180,28 @@ mod tests {
         assert_eq!(found.len(), 5);
         assert_eq!(found.iter().filter(|m| m.0 == "zone").count(), 4);
         assert_eq!(found.last().unwrap().0, "melt");
+    }
+
+    #[test]
+    fn audit_b18_28_the_review_counts_the_credit_of_players_not_exact() {
+        let players: Vec<Did> = serde_json::from_value(json!([
+            { "account": acc(1), "damage": 50000.0, "credit": 15000.0, "exact": true, "xp": 1000.0, "ratio": 2.0, "band": 6 },
+            { "account": acc(2), "damage": 25000.0, "credit": 45000.0, "exact": false, "xp": 1000.0, "ratio": 1.8, "band": 5 },
+            { "account": acc(5), "damage": 20000.0, "credit": 10000.0, "exact": null, "xp": 1000.0, "ratio": 0.3, "band": 0, "blame": [600.0, 30000.0] },
+            { "account": acc(6), "damage": 15000.0, "credit": 5000.0, "xp": 1000.0, "ratio": 1.0, "band": 3 },
+        ])).unwrap();
+        let frames = [at_p(1.0, 0.5), at_p(900.0, 0.8), settled()];
+        let r = told_of(&frames, &players, Some(("win", 900.0)));
+        assert_eq!(r.classes, [Class { kind: "Battleship".into(), damage: [120000.0, 50000.0], alive: [900.0, 900.0], won: Some(true) }]);
+        assert_eq!(r.own.and_then(|o| o.damage), Some([50000.0, 50000.0]));
+        assert_eq!(r.best.iter().map(|s| (s.account, s.damage)).collect::<Vec<_>>(), [(acc(1), 50000.0), (acc(2), 70000.0)]);
+        assert_eq!(r.blamed.iter().map(|s| (s.account, s.damage)).collect::<Vec<_>>(), [(acc(5), 30000.0)]);
+
+        let not_exact_me = [Did { account: Some(acc(1)), damage: Some(40000.0), credit: Some(12000.0), exact: false, ..Default::default() }];
+        assert_eq!(told_of(&frames, &not_exact_me, Some(("win", 900.0))).own.and_then(|o| o.damage), Some([52000.0, 50000.0]));
+
+        assert_eq!(Did::default().dealt(), None);
+        assert_eq!(Did { damage: None, credit: Some(8000.0), exact: false, ..Default::default() }.dealt(), Some(8000.0));
+        assert_eq!(Did { damage: None, credit: Some(8000.0), exact: true, ..Default::default() }.dealt(), None);
     }
 }

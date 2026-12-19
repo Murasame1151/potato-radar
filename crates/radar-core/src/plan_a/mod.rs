@@ -50,6 +50,9 @@ impl Mode {
 pub const M5_S: f64 = 300.0;
 
 pub fn forecast(mode: Mode, view: &crate::battle::BattleView, session: &seat::Session, personal: Option<Personal>) -> Option<f64> {
+    if view.allies.players.is_empty() || view.enemies.players.is_empty() {
+        return None;
+    }
     call(op::FORECAST, &ForecastIn { mode: mode.index(), view: seat::plan_view(view, session), personal }).flatten()
 }
 
@@ -103,5 +106,22 @@ mod tests {
         let p_pers_with = forecast(Mode::NoApi, &view, &sess, Some(personal.clone())).unwrap();
         let p_pers_none = forecast(Mode::NoApi, &view, &seat::Session::default(), Some(personal)).unwrap();
         assert!((p_pers_with - p_pers_none).abs() > 1e-6, "personal forecast dropped session: {p_pers_with} vs {p_pers_none}");
+    }
+
+    #[test]
+    fn forecast_returns_none_when_either_side_has_no_seats() {
+        let catalog = Catalog::load(None);
+        let personal = Some(Personal::new(Mode::NoApi.hyper()));
+        for (json, name, empty_allies) in [
+            (br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240}],"matchGroup":"pvp"}"#.as_slice(), "me", false),
+            (br#"{"vehicles":[{"id":1,"name":"foe","relation":2,"shipId":3248404240}],"matchGroup":"pvp"}"#.as_slice(), "foe", true),
+        ] {
+            let arena = parse_arena_bytes(json).unwrap();
+            let view = battle::build(&arena, Region::Asia, vec![RawPlayer::new(name)], &catalog, &ExpectedMap::default());
+            assert_eq!(view.allies.players.is_empty(), empty_allies);
+            assert_eq!(view.enemies.players.is_empty(), !empty_allies);
+            assert!(forecast(Mode::NoApi, &view, &seat::Session::default(), None).is_none());
+            assert!(forecast(Mode::NoApi, &view, &seat::Session::default(), personal.clone()).is_none());
+        }
     }
 }

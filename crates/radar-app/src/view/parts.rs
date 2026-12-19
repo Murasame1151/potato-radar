@@ -232,8 +232,94 @@ pub(super) enum Rows {
     Pick,
     Hist,
 }
+pub(super) const SEG_TRACK_H: f32 = 34.0;
+const SEG_H: f32 = 28.0;
+const SEG_TRACK_PAD: f32 = 3.0;
+const SEG_GAP: f32 = 2.0;
+const SEG_PAD_X: f32 = 14.0;
+const SEG_INNER_GAP: f32 = 4.0;
+const SEG_LABEL: f32 = 14.0;
+const SEG_COUNT: f32 = 12.0;
+const SEG_TRACK: Color = Color::hex(0xe2e5e8, 1.0);
+const SEG_LABEL_OFF: Color = Color::hex(0x565c62, 1.0);
+
+fn seg_metrics(pen: &Pen, segments: &[(recent::BattleMode, usize)], pad_x: f32, label_sz: f32, count_sz: f32) -> (Vec<f32>, f32) {
+    let widths: Vec<f32> = segments
+        .iter()
+        .map(|(m, n)| {
+            let lw = pen.width(m.label(), (label_sz, 600, INK));
+            let cw = pen.width(&format!("{n} 场"), (count_sz, 500, NOLOG));
+            2.0 * pad_x + lw + SEG_INNER_GAP + cw
+        })
+        .collect();
+    let total = 2.0 * SEG_TRACK_PAD + widths.iter().sum::<f32>() + SEG_GAP * widths.len().saturating_sub(1) as f32;
+    (widths, total)
+}
+
+/// Natural width of the segmented mode switch track in DIPs.
+pub(super) fn mode_switch_width(pen: &Pen, segments: &[(recent::BattleMode, usize)]) -> f32 {
+    seg_metrics(pen, segments, SEG_PAD_X, SEG_LABEL, SEG_COUNT).1
+}
+
+/// Segmented mode switch (approved mock variant B). Shrinks padding then font sizes if wider than `max_w`
+/// so labels never clip or ellipsize in tight widths or longer languages. Returns its bottom.
+pub(super) fn mode_switch(
+    pen: &mut Pen,
+    segments: &[(recent::BattleMode, usize)],
+    active: recent::BattleMode,
+    v: &View,
+    x: f32,
+    top: f32,
+    max_w: f32,
+) -> f32 {
+    let (mut pad_x, mut label_sz, mut count_sz) = (SEG_PAD_X, SEG_LABEL, SEG_COUNT);
+    let (mut widths, mut total) = seg_metrics(pen, segments, pad_x, label_sz, count_sz);
+    if total > max_w {
+        let slack = total - max_w;
+        let shrink = (slack / (2.0 * segments.len() as f32)).clamp(0.0, SEG_PAD_X - 8.0);
+        pad_x -= shrink;
+        (widths, total) = seg_metrics(pen, segments, pad_x, label_sz, count_sz);
+    }
+    if total > max_w {
+        let fixed = 2.0 * SEG_TRACK_PAD + segments.len() as f32 * (2.0 * pad_x + SEG_INNER_GAP) + SEG_GAP * segments.len().saturating_sub(1) as f32;
+        let text_w = (total - fixed).max(1.0);
+        let ratio = ((max_w - fixed) / text_w).clamp(11.0 / SEG_LABEL, 1.0);
+        label_sz = (SEG_LABEL * ratio).clamp(11.0, SEG_LABEL);
+        count_sz = (SEG_COUNT * ratio).clamp(10.0, SEG_COUNT);
+        (widths, total) = seg_metrics(pen, segments, pad_x, label_sz, count_sz);
+    }
+    pen.fill(x, top, total, SEG_TRACK_H, 8.0, SEG_TRACK);
+    let mut sx = x + SEG_TRACK_PAD;
+    for ((m, count), seg_w) in segments.iter().copied().zip(widths) {
+        let r = Rect::new(sx, top + SEG_TRACK_PAD, seg_w, SEG_H);
+        let on = m == active;
+        let hover = v.hover == Some(Hit::Mode(m));
+        if on {
+            pen.fill(r.x, r.y, r.w, r.h, 6.0, WHITE);
+            pen.item(Kind::Border { rect: r, radius: 6.0, color: RULE, width: 1.0 });
+        }
+        let label_ink = (label_sz, if on { 600 } else { 500 }, if on || hover { INK } else { SEG_LABEL_OFF });
+        let count_ink = (count_sz, 500, NOLOG);
+        let line = r.y + base(SEG_H, label_sz);
+        let lw = pen.width(m.label(), label_ink);
+        pen.text(m.label(), sx + pad_x, line, Align::Left, label_ink);
+        pen.text(&format!("{count} 场"), sx + pad_x + lw + SEG_INNER_GAP, line, Align::Left, count_ink);
+        pen.hit(r, Hit::Mode(m));
+        pen.tip(r, "mode_switch");
+        sx += seg_w + SEG_GAP;
+    }
+    top + SEG_TRACK_H
+}
+
 pub(super) fn row_grid(kind: Rows, cols: &[Col], w: f32) -> (&'static [f32], f32) {
     let (narrow, wide) = (narrowest(w), wide(w));
+    if !cols.contains(&Col::Tag) {
+        return match (narrow, wide) {
+            (true, _) => (&[40.0, 20.0, 0.0, 52.0, 70.0], 6.0),
+            (_, false) => (&[44.0, 22.0, 0.0, 56.0, 74.0], 6.0),
+            (_, true) => (&[46.0, 22.0, 0.0, 82.0, 82.0], 6.0),
+        };
+    }
     let wo = cols.contains(&Col::Wo);
     match (kind, narrow, wide) {
         (Rows::Day, true, _) => (&[38.0, 18.0, 0.0, 70.0, 56.0, 42.0], 4.0),
@@ -281,10 +367,12 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
     let (widths, gap) = row_grid(kind, cols, w);
     let spans = grid(row.x + pad, row.right() - pad, widths, gap);
     let id = Id::of(&b.id);
-    let bare = b.v.is_empty();
-    let grey = !recent::openable(b) && !logged;
+    let clan = !cols.contains(&Col::Tag) || b.mode == "clan";
+    let bare = recent::is_bare(b, clan);
+    let openable = recent::openable_in(b, clan);
+    let grey = !openable && !logged;
     let hit = Hit::Open(id);
-    if logged || recent::openable(b) {
+    if logged || openable {
         if v.hover == Some(hit) {
             pen.fill(row.x, row.y, row.w, row.h, 0.0, SOFT);
         }
@@ -298,14 +386,16 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
     let size = if narrow { 15.0 } else { 16.0 };
     let paint = |c: Color| if grey { NOLOG } else { c };
     let (big, quiet) = ((size, 600, paint(INK)), (15.0, 500, paint(MUTE)));
-    let ship = recent::ship_name(&b.ship, &a.ships, pen.zh);
+    let ship = recent::brief_ship_name(b, &a.ships, pen.zh);
     let result = hex(recent::result_color(b));
     let floor = if kind == Rows::Hist { pen.clip.y + 38.0 } else { NAV - 17.0 };
+    let has_pre = cols.contains(&Col::Margin);
+    let mut tag_rect = None;
     for (col, &(x0, x1)) in cols.iter().zip(&spans) {
         if kind == Rows::Hist && waiting && matches!(col, Col::Wo | Col::Margin | Col::P5) {
             continue;
         }
-        let set = (kind == Rows::Hist && matches!(col, Col::Wo | Col::Margin | Col::P5)).then(|| chance(pen, *col, w, (x0, x1), gap, size));
+        let set = (kind == Rows::Hist && has_pre && matches!(col, Col::Wo | Col::Margin | Col::P5)).then(|| chance(pen, *col, w, (x0, x1), gap, size));
         let x = if left_col(*col) { x0 } else { x1 - set.map_or(0.0, |s| s.0) };
         let align = if left_col(*col) { Align::Left } else { Align::Right };
         let text = if bare && matches!(col, Col::Damage | Col::Rank) { "–".to_string() } else { recent::cell(b, *col, &ship, narrow) };
@@ -320,30 +410,36 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
             Col::Time => mid(pen, &text, x, c, align, quiet),
             Col::Result => mid(pen, &text, x, c, align, (size, 600, paint(result))),
             Col::Ship => {
-                mid_ell(pen, &text, x, c, x1 - x0, big);
+                mid_ell(pen, &text, x, c, x1 - x, big);
             }
             Col::Tag if bare => {}
             Col::Tag => {
-                let t = tag(pen, x, c, &text, recent::battle_tone(&b.v), if narrow { 5.0 } else { 8.0 }, grey, x1 - x0);
-                pen.say(t, "reason", Words::Text(recent::reason(b)), true, floor);
+                tag_rect = Some(tag(pen, x, c, &text, recent::battle_tone(&b.v), if narrow { 5.0 } else { 8.0 }, grey, x1 - x0));
             }
             Col::Rank if !bare => {
                 let n = format!(" {}", b.rank);
                 mid(pen, &n, x, c, Align::Right, big);
                 mid(pen, "第", x - pen.width(&n, big), c, Align::Right, (size, 500, paint(MUTE)));
             }
-            Col::Open => mid(pen, &text, x, c, align, if text == "没记录" { quiet } else { big }),
+            Col::Open => {
+                let text = if logged || openable { "打开 ›" } else { "没记录" };
+                mid(pen, text, x, c, align, if logged || openable { big } else { quiet });
+            }
             _ => mid(pen, &text, x, c, align, if text == "–" || text == "没记录" { (size, 500, paint(MUTE)) } else { big }),
         }
         if let (Col::P5, Some((_, line))) = (col, set) {
             pen.fill(line, c - size * 0.75, pen.hair, size * 1.5, 0.0, RULE);
         }
     }
-    let mut tip = recent::battle_tip(b, &ship);
+    let mut tip = recent::battle_tip_for(b, &ship, clan);
     if logged {
         tip.note = imported.then_some(recent::IMPORTED_NOTE);
     }
     pen.say(row, "row", Words::Table(tip, false), true, floor);
+    // after "row" so hovering the verdict tag picks its own reason tip
+    if let Some(t) = tag_rect {
+        pen.say(t, "reason", Words::Text(recent::reason(b)), true, floor);
+    }
     // after "row" so hovering the badge picks its own tip
     if kind == Rows::Hist
         && waiting
@@ -364,6 +460,7 @@ pub(super) fn battle_heads(pen: &mut Pen, cols: &[Col], kind: Rows, top: f32, v:
     let (left, right) = pen.pane;
     let (widths, gap) = row_grid(kind, cols, w);
     let spans = grid(left + 12.0, right - 12.0 - BAR, widths, gap);
+    let has_pre = cols.contains(&Col::Margin);
     let ink = HEAD;
     for (col, &(x0, x1)) in cols.iter().zip(&spans) {
         let text = recent::head(*col, f64::from(w));
@@ -377,8 +474,9 @@ pub(super) fn battle_heads(pen: &mut Pen, cols: &[Col], kind: Rows, top: f32, v:
             let lh = ink.0 * 1.5;
             pen.ell(text, x, top + 16.0 - lh / 2.0 + base(lh, ink.0), room, Align::Right, ink);
         }
-        if kind == Rows::Hist && *col == Col::P5 {
-            let line = chance(pen, *col, w, (x0, x1), gap, 16.0).1;
+        if kind == Rows::Hist && has_pre && *col == Col::P5 {
+            let size = if narrowest(w) { 15.0 } else { 16.0 };
+            let line = chance(pen, *col, w, (x0, x1), gap, size).1;
             pen.fill(line, top + 16.0 - 11.25, pen.hair, 22.5, 0.0, RULE);
         }
         if let Some(t) = recent::head_tip(*col, kind == Rows::Hist) {

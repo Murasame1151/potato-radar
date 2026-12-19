@@ -13,9 +13,20 @@ fn pick(exe: Option<&Path>, local: Option<OsString>) -> PathBuf {
     beside.unwrap_or_else(|| PathBuf::from(local.unwrap_or_default()).join("potato-radar"))
 }
 
+/// `"portable"` when `dir` is the `data` folder beside the running exe, else `"appdata"`.
+pub fn kind(dir: &Path) -> &'static str {
+    let portable = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("data"))).is_some_and(|p| p.is_dir() && p == dir);
+    if portable { "portable" } else { "appdata" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_reports_appdata_for_temp_dir() {
+        assert_eq!(kind(&std::env::temp_dir().join("no-such-portable-data")), "appdata");
+    }
 
     #[test]
     fn a_data_folder_beside_the_exe_wins() {

@@ -24,8 +24,8 @@ pub struct Portrait {
     pub maps: Vec<(String, u32, u32)>,
 }
 
-/// (key, battles, won) of every key, by the share won: lowest first.
-fn tally<'a>(rows: impl Iterator<Item = (&'a str, bool)>) -> Vec<(String, u32, u32)> {
+/// (key, battles, won) of every key, by the share won (highest first when `best_first`), ties to more battles.
+fn tally<'a>(rows: impl Iterator<Item = (&'a str, bool)>, best_first: bool) -> Vec<(String, u32, u32)> {
     let mut by: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for (key, win) in rows {
         let e = by.entry(key).or_default();
@@ -33,7 +33,10 @@ fn tally<'a>(rows: impl Iterator<Item = (&'a str, bool)>) -> Vec<(String, u32, u
     }
     let mut v: Vec<(String, u32, u32)> = by.into_iter().map(|(k, (n, won))| (k.to_owned(), n, won)).collect();
     // by share, then the one with more battles: it says more
-    v.sort_by(|a, b| (a.2 * b.1).cmp(&(b.2 * a.1)).then(b.1.cmp(&a.1)));
+    v.sort_by(|a, b| {
+        let share = (u64::from(a.2) * u64::from(b.1)).cmp(&(u64::from(b.2) * u64::from(a.1)));
+        (if best_first { share.reverse() } else { share }).then(b.1.cmp(&a.1))
+    });
     v
 }
 
@@ -49,9 +52,9 @@ pub fn portrait(rows: &[Row]) -> Portrait {
         out.lost_in[most] += 1;
     }
     let against = pvp.iter().filter(|r| r.log.without.is_some_and(|w| w < AGAINST));
-    out.turned = tally(against.map(|r| (r.ship.as_str(), r.win))).into_iter().rev().filter(|s| s.1 >= ROOMS && s.2 > 0).take(TOLD).collect();
+    out.turned = tally(against.map(|r| (r.ship.as_str(), r.win)), true).into_iter().filter(|s| s.1 >= ROOMS && s.2 > 0).take(TOLD).collect();
     let (n, won) = (pvp.len() as u32, pvp.iter().filter(|r| r.win).count() as u32);
-    out.maps = tally(pvp.iter().map(|r| (r.map.as_str(), r.win))).into_iter().filter(|m| m.1 >= BATTLES && m.2 * n < won * m.1).take(TOLD).collect();
+    out.maps = tally(pvp.iter().map(|r| (r.map.as_str(), r.win)), false).into_iter().filter(|m| m.1 >= BATTLES && u64::from(m.2) * u64::from(n) < u64::from(won) * u64::from(m.1)).take(TOLD).collect();
     out
 }
 

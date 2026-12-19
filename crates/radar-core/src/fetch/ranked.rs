@@ -158,12 +158,18 @@ fn along(k: &[[f64; 2]], x: f64) -> f64 {
 /// A ranked number on the random battles' scale: the random value as many accounts are below as are below this in ranked.
 pub fn to_random(scale: Scale, x: f64) -> f64 {
     let c = curves();
-    along(match scale { Scale::Pr => &c.pr, Scale::WinRate => &c.wr, Scale::Xp => &c.xp }, x)
+    // the straight line past the lowest knot would go below zero, which none of the three can be
+    along(match scale { Scale::Pr => &c.pr, Scale::WinRate => &c.wr, Scale::Xp => &c.xp }, x).max(0.0)
 }
 
 /// (n × ranked + 20 × random) / (n + 20); the ranked one alone without a random one, nothing without ranked battles.
 fn mix(n: f64, ranked: f64, random: Option<f64>) -> Option<f64> {
-    (n > 0.0).then(|| random.map_or(ranked, |r| (n * ranked + BLEND_SOLO * r) / (n + BLEND_SOLO)))
+    mix_weighed(n, ranked, random, BLEND_SOLO)
+}
+
+/// `mix` with the random side weighed `w`: the solo numbers are unpadded, so they count as at most their battles.
+fn mix_weighed(n: f64, ranked: f64, random: Option<f64>, w: f64) -> Option<f64> {
+    (n > 0.0).then(|| random.map_or(ranked, |r| (n * ranked + w * r) / (n + w)))
 }
 
 /// `Ranked::eq` from the ranked numbers and the player's random ones.
@@ -171,14 +177,15 @@ pub fn equate(r: &Ranked, overall_pr: Option<f64>, score: Option<f64>, ship_wr_a
     let rate = |l: Line| (l.battles > 0).then(|| 100.0 * l.wins as f64 / l.battles as f64);
     let per = |l: Line, x: u64| (l.battles > 0).then(|| x as f64 / l.battles as f64);
     let n = r.rank.battles as f64;
-    let win_rate = rate(r.rank).and_then(|w| mix(n, to_random(Scale::WinRate, w), rate(r.solo)));
+    let solo_w = BLEND_SOLO.min(r.solo.battles as f64);
+    let win_rate = rate(r.rank).and_then(|w| mix_weighed(n, to_random(Scale::WinRate, w), rate(r.solo), solo_w));
     let ranked_pr = r.rank_pr.map(|p| to_random(Scale::Pr, p));
     Equiv {
         win_rate,
         pr: ranked_pr.and_then(|p| mix(r.rank_pr_battles, p, overall_pr)),
         score: ranked_pr.and_then(|p| mix(r.rank_pr_battles, p, score)),
         ship_win_rate: rate(r.ship_rank).and_then(|w| mix(r.ship_rank.battles as f64, to_random(Scale::WinRate, w), ship_wr_adj.or(win_rate))).or(ship_wr_adj),
-        xp: per(r.rank, r.rank.xp).and_then(|x| mix(n, to_random(Scale::Xp, x), per(r.solo, r.solo.xp))),
+        xp: per(r.rank, r.rank.xp).and_then(|x| mix_weighed(n, to_random(Scale::Xp, x), per(r.solo, r.solo.xp), solo_w)),
     }
 }
 
@@ -198,9 +205,11 @@ pub fn attach(p: &mut crate::battle::PlayerView, ranked: Option<Ranked>) {
 /// What the models read in a ranked battle: the account win rate, PR and this ship's win rate put on the random scale
 /// (the score is already, `attach`). Leaves a row without ranked numbers as it is.
 pub fn for_models(p: &mut crate::battle::PlayerView) {
-    let Some(e) = p.ranked.as_ref().and_then(|r| r.eq) else { return };
+    let Some((e, ranked_battles)) = p.ranked.as_ref().and_then(|r| Some((r.eq?, r.rank.battles))) else { return };
     if let Some(o) = p.overall.as_mut() {
         if let Some(w) = e.win_rate {
+            // the win rate stands for the ranked battles too: a mostly ranked account is not padded back to 50 %
+            o.battles = o.battles.max(ranked_battles);
             let wins = w / 100.0 * o.battles as f64;
             o.win_rate = w;
             p.inputs.overall_wins = Some(wins.round() as u64);

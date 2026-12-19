@@ -1,6 +1,7 @@
 //! the newest release is, asked of every line at once; the release's zip comes over whichever line is fast enough,
 //! is checked against that file, and the exe in it takes the running program's place. Every request is a plain GET:
 //! nothing about the user or the machine is sent.
+use crate::changelog;
 use ring::{digest, signature};
 use serde::Deserialize;
 use std::future::Future;
@@ -49,10 +50,36 @@ pub const ABSENT: &str = "没查到更新信息";
 pub const FORGED: &str = "更新信息校验不过";
 pub const BROKEN: &str = "下载的文件校验不过，已删除";
 pub const SHUT: &str = "程序所在的文件夹不能写";
+pub const FULL: &str = "磁盘空间不够";
 pub const STUCK: &str = "新版已换好，重开程序即可";
+/// Another copy of the program in the same folder is updating it.
+pub const BUSY: &str = "另一个窗口正在更新";
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const DELETE: u32 = 0x0001_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+const ERROR_HANDLE_DISK_FULL: i32 = 39;
+const ERROR_DISK_FULL: i32 = 112;
+/// Fixed, bounded set of backup extensions beside the exe; `swap` picks the first free one and `clean_beside`
+/// removes only these exact names (never wildcards, globs, or directory listings).
+const OLD_EXTS: [&str; 10] = ["old", "old1", "old2", "old3", "old4", "old5", "old6", "old7", "old8", "old9"];
+
+fn is_disk_full(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::StorageFull
+        || matches!(err.raw_os_error(), Some(ERROR_HANDLE_DISK_FULL | ERROR_DISK_FULL))
+}
+
+/// Maps a local filesystem error during an update to the user-facing reason: full disk vs unwritable folder.
+fn disk_reason(err: &std::io::Error) -> &'static str {
+    if is_disk_full(err) { FULL } else { SHUT }
+}
 
 /// What the zip's own signature covers first; then version, zip name, size and hash, a line each.
 const PACKED: &str = "potato-radar-update-zip-1";
+/// What the release notes' signature covers first; then the version and the whole text.
+const LOGGED: &str = "potato-radar-update-log-1";
 const EXPECTED: &str = "expected.json";
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -68,6 +95,12 @@ pub struct Release {
     /// Absent before 0.1.2; then the exe is fetched here too.
     #[serde(default)]
     zip: Option<Zip>,
+    /// The release notes of this release and those before it in four languages (`changelog.rs`), under a signature of
+    /// their own; clients before them pass both over. Absent before the window that lists them.
+    #[serde(default)]
+    changelog: Option<String>,
+    #[serde(default)]
+    changelog_sig: String,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 struct Zip {
@@ -94,6 +127,9 @@ impl Release {
             signed_by(key, &[PACKED, &r.version, &z.name, &z.size.to_string(), &z.sha256], &z.sig)?;
             plain(&z.name, ".zip").then_some(())?;
         }
+        if let Some(log) = &r.changelog {
+            signed_by(key, &[LOGGED, &r.version, log], &r.changelog_sig)?;
+        }
         // signed or not, the names go into an address and the version is compared
         (plain(&r.exe, ".exe") && version(&r.version).is_some()).then_some(r)
     }
@@ -107,6 +143,13 @@ impl Release {
     /// Bytes to download.
     pub fn bytes(&self) -> u64 {
         self.asset().size
+    }
+    /// What it changed since `running`, newest first: its signed log, else its plain notes.
+    pub fn log(&self, running: &str) -> Vec<changelog::Entry> {
+        match &self.changelog {
+            Some(text) => changelog::parse(text).into_iter().filter(|e| newer(&e.version, running) && !newer(&e.version, &self.version)).collect(),
+            None => vec![changelog::plain(&self.version, &self.notes)],
+        }
     }
 }
 
@@ -127,7 +170,7 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     }
     Some(out)
 }
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -138,6 +181,11 @@ fn hex(bytes: &[u8]) -> String {
 fn version(s: &str) -> Option<([u64; 3], bool, &str)> {
     let s = s.strip_prefix('v').unwrap_or(s);
     let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
+    if let Some(p) = pre
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')))
+    {
+        return None;
+    }
     let mut n = core.split('.').map(|p| p.parse::<u64>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
     let v = [n.next()??, n.next()??, n.next()??];
     n.next().is_none().then_some((v, pre.is_none(), pre.unwrap_or("")))
@@ -174,14 +222,14 @@ fn fastest(speeds: &[Option<f64>]) -> Option<usize> {
 
 /// Where releases are asked for, in the order to try. `RADAR_UPDATE_URL` (comma separated) replaces them all, for
 /// the tests; what comes from there is checked like the rest.
-fn lines() -> Vec<String> {
+pub(crate) fn lines() -> Vec<String> {
     match std::env::var("RADAR_UPDATE_URL") {
         Ok(given) => given.split(',').map(|s| s.trim().to_owned()).collect(),
         Err(_) => std::iter::once(GITHUB).chain(MIRRORS).map(str::to_owned).collect(),
     }
 }
 
-fn wait(secs: f64) -> Duration {
+pub(crate) fn wait(secs: f64) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
@@ -203,23 +251,29 @@ enum Heard {
 }
 
 async fn hear(client: &reqwest::Client, url: &str, key: &[u8]) -> Heard {
-    let Ok(mut resp) = client.get(url).send().await else { return Heard::Down };
-    if !resp.status().is_success() {
+    let Ok(resp) = client.get(url).send().await else { return Heard::Down };
+    // only "no such file" is Absent; a line that is busy or broken (429, 5xx) is down
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Heard::Absent;
     }
+    if !resp.status().is_success() {
+        return Heard::Down;
+    }
+    let Some(all) = capped(resp, 1 << 16).await else { return Heard::Down };
+    String::from_utf8(all).ok().and_then(|text| Release::parse(&text, key)).map_or(Heard::Forged, Heard::Good)
+}
+
+/// The whole body, or None when it breaks off or runs past 64 KiB (as unpacked): a release or an address file is a
+/// few kilobytes, and whatever sends more is not one.
+pub(crate) async fn capped(mut resp: reqwest::Response, cap: u64) -> Option<Vec<u8>> {
     let mut all = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => all.extend_from_slice(&chunk),
-            Ok(None) => break,
-            Err(_) => return Heard::Down,
-        }
-        // a release is under a kilobyte; whatever sends more is not one
-        if all.len() > 1 << 16 {
-            return Heard::Down;
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        all.extend_from_slice(&chunk);
+        if all.len() as u64 > cap {
+            return None;
         }
     }
-    String::from_utf8(all).ok().and_then(|text| Release::parse(&text, key)).map_or(Heard::Forged, Heard::Good)
+    Some(all)
 }
 
 /// Asks every line at once for `latest.json`. Once one hands over a release that `key` signed, the others have
@@ -276,6 +330,8 @@ enum Got {
     Failed,
     /// Not the file the release names.
     Bad,
+    /// This machine cannot write it (full disk or unwritable folder): no other line does better.
+    Disk(&'static str),
 }
 
 /// `url` into `to`, counted and hashed on the way. `hurry`: a slow line is left.
@@ -287,7 +343,10 @@ async fn fetch(client: &reqwest::Client, url: &str, to: &Path, r: &Asset<'_>, pa
     if resp.content_length().is_some_and(|n| n != r.size) {
         return Got::Bad;
     }
-    let Ok(mut file) = std::fs::File::create(to) else { return Got::Failed };
+    let mut file = match alone(to) {
+        Ok(f) => f,
+        Err(e) => return Got::Disk(held_or_disk(&e)),
+    };
     let (mut hash, mut got, start) = (digest::Context::new(&digest::SHA256), 0u64, Instant::now());
     loop {
         match timeout(wait(pace.stall), resp.chunk()).await {
@@ -296,8 +355,8 @@ async fn fetch(client: &reqwest::Client, url: &str, to: &Path, r: &Asset<'_>, pa
                 if got > r.size {
                     return Got::Bad;
                 }
-                if file.write_all(&chunk).is_err() {
-                    return Got::Failed;
+                if let Err(e) = file.write_all(&chunk) {
+                    return Got::Disk(disk_reason(&e));
                 }
                 hash.update(&chunk);
                 progress(got);
@@ -327,20 +386,24 @@ async fn download(client: &reqwest::Client, lines: &[String], order: &[usize], r
             Got::Slow(speed) => speeds[i] = Some(speed),
             Got::Bad => why = BROKEN,
             Got::Failed => {}
+            Got::Disk(reason) => {
+                why = reason;
+                break;
+            }
         }
         if tries.is_empty() && hurry {
             tries.extend(fastest(&speeds).map(|i| (i, false)));
         }
     }
-    let _ = std::fs::remove_file(to);
+    let _ = unlink(to);
     Err(why)
 }
 
 /// Runs `work` to its end on this thread.
-fn block<T>(work: impl Future<Output = T>) -> Option<T> {
+pub(crate) fn block<T>(work: impl Future<Output = T>) -> Option<T> {
     Some(tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(work))
 }
-fn client() -> Result<reqwest::Client, &'static str> {
+pub(crate) fn client() -> Result<reqwest::Client, &'static str> {
     reqwest::Client::builder().user_agent("potato-radar").build().map_err(|_| DOWN)
 }
 
@@ -400,8 +463,8 @@ pub fn place(data: &Path) -> bool {
         for line in &lines {
             let url = format!("{line}/releases/download/relay/relay.json");
             let Ok(Ok(resp)) = timeout(wait(PACE.answer), client.get(&url).send()).await else { continue };
-            let Ok(Ok(text)) = timeout(wait(PACE.answer), resp.text()).await else { continue };
-            if let Some(got) = placed(&text, &key) {
+            let Ok(Some(body)) = timeout(wait(PACE.answer), capped(resp, 1 << 16)).await else { continue };
+            if let Some(got) = String::from_utf8(body).ok().and_then(|text| placed(&text, &key)) {
                 return Some(got);
             }
         }
@@ -421,17 +484,41 @@ pub fn place(data: &Path) -> bool {
 /// for a thread of its own.
 pub fn take(order: &[usize], r: &Release, progress: &dyn Fn(u64)) -> Result<(), &'static str> {
     let exe = std::env::current_exe().map_err(|_| SHUT)?;
+    take_at(&exe, &client()?, &lines(), order, r, PACE, progress)
+}
+fn take_at(exe: &Path, client: &reqwest::Client, lines: &[String], order: &[usize], r: &Release, pace: Pace, progress: &dyn Fn(u64)) -> Result<(), &'static str> {
+    // one copy of the program at a time; a few seconds' wait for `clean`, which holds it for milliseconds, and for a
+    // lock just let go of: until whoever else has it open lets go too (a virus scanner), it is "being deleted", and
+    // opening it is refused, not shared (Gemini's review)
+    let mut held = lock(exe);
+    for _ in 0..50 {
+        let going = |e: &std::io::Error| e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && std::fs::symlink_metadata(lock_path(exe)).is_ok_and(|m| m.is_file());
+        if !held.as_ref().is_err_and(|e| busy(e) || going(e)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        held = lock(exe);
+    }
+    let _held = held.map_err(|e| if busy(&e) { BUSY } else { disk_reason(&e) })?;
+    // another copy has just put this very release in place: nothing to fetch, only the restart into it
+    let is_it = |at: &Path| std::fs::read(at).is_ok_and(|b| b.len() as u64 == r.size && hex(digest::digest(&digest::SHA256, &b).as_ref()) == r.sha256);
+    if is_it(exe) {
+        return Ok(());
+    }
     let new = exe.with_extension("new");
     // found out first: megabytes later is late
-    std::fs::File::create(&new).map_err(|_| SHUT)?;
+    alone(&new).map_err(|e| held_or_disk(&e))?;
     let to = if r.zip.is_some() { exe.with_extension("zip") } else { new.clone() };
-    let got = client().and_then(|client| block(download(&client, &lines(), order, r, &to, PACE, progress)).unwrap_or(Err(DOWN)));
-    let got = got.and_then(|()| if to == new { Ok(()) } else { unpack(&to, &new, r) }).and_then(|()| swap(&exe, &new).map_err(|_| SHUT));
+    let got = block(download(client, lines, order, r, &to, pace, progress)).unwrap_or(Err(DOWN));
+    let got = got.and_then(|()| if to == new { Ok(()) } else { unpack(&to, &new, r) });
+    // once more just before it goes in: nobody holds it between the writing and here, and a copy of an older version
+    // (no lock) may have emptied it meanwhile
+    let got = got.and_then(|()| if is_it(&new) { Ok(()) } else { Err(BROKEN) }).and_then(|()| swap(exe, &new).map_err(|e| disk_reason(&e)));
     if to != new {
-        let _ = std::fs::remove_file(&to);
+        let _ = unlink(&to);
     }
     if got.is_err() {
-        let _ = std::fs::remove_file(&new);
+        let _ = unlink(&new);
     }
     got
 }
@@ -447,27 +534,158 @@ fn unpack(zip: &Path, to: &Path, r: &Release) -> Result<(), &'static str> {
     // the expected values the zip carries (under its signed hash), for the new program to take in at its start
     // (serve.rs); without them it downloads its own
     if let Ok(table) = zip.read(EXPECTED) {
-        let _ = std::fs::write(to.with_file_name(EXPECTED), table);
+        // a temp file renamed over it: never half written, and a link under the name is replaced, not written through
+        let _ = radar_core::cache::replace(&to.with_file_name(EXPECTED), table);
     }
-    std::fs::write(to, exe).map_err(|_| SHUT)
+    alone(to).and_then(|mut f| f.write_all(&exe)).map_err(|e| held_or_disk(&e))
+}
+
+/// `to`, emptied, for writing, shared with readers only while it is open: a copy of an older version (which takes no
+/// lock) can neither empty it nor delete it meanwhile, and a virus scanner reading it does not stop the next line.
+/// The name is deleted first and made anew, never opened as found: a symlink or hard link left under it would have
+/// the file it points to emptied (Codex review); what is there then fails the making rather than being written.
+/// A virus scanner still reading the name just closed makes the deleting or the making fail for a moment: tried again
+/// for up to 2 s, so that it does not read as 另一个窗口正在更新 or a folder that cannot be written (Gemini review).
+fn alone(to: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    for tries in 1.. {
+        let got = match unlink(to) {
+            Err(e) => Err(e),
+            // a link put back meanwhile is not followed: the making fails, and the next try deletes it
+            Ok(()) => std::fs::OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(to),
+        };
+        match got {
+            Err(e) if tries < 20 && (busy(&e) || e.raw_os_error() == Some(ERROR_ACCESS_DENIED) || e.kind() == std::io::ErrorKind::AlreadyExists) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            got => return got,
+        }
+    }
+    unreachable!()
+}
+
+/// Deletes `to` as `clean` does, opened with no sharing: not while anyone has it open (a copy of an older version
+/// writing it, which takes no lock, keeps its file; Gemini review), and a link is deleted itself, never what it points
+/// to. Not there is not an error.
+fn unlink(to: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new().access_mode(DELETE).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).open(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        got => got.map(drop),
+    }
+}
+
+/// Why writing beside the exe failed, for the user: held by someone is 另一个窗口正在更新, not a folder that cannot be
+/// written (Gemini review).
+fn held_or_disk(e: &std::io::Error) -> &'static str {
+    if busy(e) { BUSY } else { disk_reason(e) }
+}
+
+/// Failure from `aside`: either `old` could not take `exe` (try another backup name), or `new` could not take `exe`
+/// (already rolled back; another backup name will not help).
+#[derive(Debug)]
+enum AsideErr {
+    Blocked(std::io::Error),
+    RolledBack(std::io::Error),
 }
 
 /// Puts `new` under the name of `exe`, which is running: Windows lets a running file be renamed, not written over.
-/// The program that was running stays beside it as `.old` until the new one deletes it (`clean`).
+/// The program that was running stays beside it under one of `OLD_EXTS` until the new one deletes it (`clean`).
 fn swap(exe: &Path, new: &Path) -> std::io::Result<()> {
-    let old = exe.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    // NTFS: once the running file has a second name, another file can take its first in one step, so the name is
-    // at every moment the old program or the new one
-    if std::fs::hard_link(exe, &old).is_ok() {
-        return std::fs::rename(new, exe).inspect_err(|_| drop(std::fs::remove_file(&old)));
+    let mut last = None;
+    for ext in OLD_EXTS {
+        if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+            continue;
+        }
+        let old = exe.with_extension(ext);
+        match std::fs::symlink_metadata(&old) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if is_disk_full(&e) {
+                    return Err(e);
+                }
+                last = Some(e);
+                continue;
+            }
+            Ok(meta) if !meta.is_file() => {
+                // Never delete a directory, junction, or symlink occupying a backup slot.
+                last = Some(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                continue;
+            }
+            Ok(_) => match std::fs::remove_file(&old) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if is_disk_full(&e) {
+                        return Err(e);
+                    }
+                    last = Some(e);
+                    continue;
+                }
+            },
+        }
+        // NTFS: once the running file has a second name, another file can take its first in one step, so the name is
+        // at every moment the old program or the new one
+        match std::fs::hard_link(exe, &old) {
+            Ok(()) => return std::fs::rename(new, exe).inspect_err(|_| drop(std::fs::remove_file(&old))),
+            Err(e) if is_disk_full(&e) => return Err(e),
+            // something took the name since it was cleared: the next name, not the two-step rename that would
+            // replace it and leave the exe's name empty for a moment (Gemini's review)
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = Some(e);
+                continue;
+            }
+            Err(_) => {}
+        }
+        match aside(exe, new, &old) {
+            Ok(()) => return Ok(()),
+            Err(AsideErr::RolledBack(e)) => return Err(e),
+            Err(AsideErr::Blocked(e)) => {
+                if is_disk_full(&e) {
+                    return Err(e);
+                }
+                last = Some(e);
+            }
+        }
     }
-    aside(exe, new, &old)
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free backup name")))
 }
 /// Where there are no hard links (FAT, exFAT): out of the way, then in, and back again if that fails.
-fn aside(exe: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
-    std::fs::rename(exe, old)?;
-    std::fs::rename(new, exe).inspect_err(|_| drop(std::fs::rename(old, exe)))
+fn aside(exe: &Path, new: &Path, old: &Path) -> Result<(), AsideErr> {
+    std::fs::rename(exe, old).map_err(AsideErr::Blocked)?;
+    std::fs::rename(new, exe).inspect_err(|_| drop(std::fs::rename(old, exe))).map_err(AsideErr::RolledBack)
+}
+
+/// Held while a copy of the program updates the files beside its exe (`take`) and while `clean` deletes them: two
+/// copies in one folder never write or delete them at once. `LOCK` in the exe's folder, opened with no sharing, so
+/// that a second open fails with a sharing violation (`busy`); Windows closes and deletes it when the process ends,
+/// however it ends, so a crash leaves no lock behind.
+fn lock(exe: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // DELETE is what delete-on-close needs, and all it is opened for; a link planted under the name is what is
+    // deleted, not what it points at
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .access_mode(DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(lock_path(exe))
+}
+/// The update lock's name in the exe's folder.
+const LOCK: &str = "potato-radar.update.lock";
+/// `LOCK` in the folder the update's files go to, by the folder's full name: one lock for the folder however the exe
+/// was started (by a short 8.3 name, over a link to it, over a junctioned folder) and while it is briefly not there
+/// (FAT's two-step swap), and never the exe itself (Gemini's review).
+fn lock_path(exe: &Path) -> std::path::PathBuf {
+    let dir = exe.parent().unwrap_or(Path::new(""));
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()).join(LOCK)
+}
+/// The lock is held by another copy of the program (or another thread of this one).
+fn busy(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 /// Starts the exe again, as this process was started.
@@ -476,30 +694,68 @@ pub fn restart() -> std::io::Result<()> {
 }
 
 /// Deletes what an update left beside the exe: a download that never finished, unless another copy of the program
-/// is still writing it, and the program it replaced, which may still be closing, so that is tried for a minute.
+/// is still writing it, and the program it replaced, which may still be closing, so that is tried for a minute. Only
+/// under the lock: while another copy updates, its download and the backup it just made are left alone.
 pub fn clean() {
     let Ok(exe) = std::env::current_exe() else { return };
     clean_beside(&exe, 120);
 }
 fn clean_beside(exe: &Path, tries: u32) {
     use std::os::windows::fs::OpenOptionsExt;
-    for left in ["new", "zip"].map(|ext| exe.with_extension(ext)) {
-        // opened with no sharing: fails while someone has it open
-        if std::fs::OpenOptions::new().read(true).share_mode(0).open(&left).is_ok() {
-            let _ = std::fs::remove_file(&left);
-        }
+    // no exe under its name (a crash between `aside`'s two renames, FAT/exFAT): the backups are the way back, kept
+    if !exe.is_file() {
+        return;
     }
-    let old = exe.with_extension("old");
-    for _ in 0..tries {
-        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+    let beside = |exts: &[&str]| -> Vec<std::path::PathBuf> {
+        exts.iter().filter(|&&ext| !exe.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))).map(|ext| exe.with_extension(ext)).collect()
+    };
+    let mut leftovers = beside(&["new", "zip"]);
+    let mut pending = beside(&OLD_EXTS);
+    // only regular files are ever deleted, so only they are worth the lock
+    let there = |p: &std::path::PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    for attempt in 0..tries {
+        // nothing left: the lock is not even made (Gemini's review)
+        leftovers.retain(there);
+        pending.retain(there);
+        if leftovers.is_empty() && pending.is_empty() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // held for this round only, so that an update clicked meanwhile waits milliseconds, not a minute
+        if let Ok(_held) = lock(exe) {
+            // looked at again under the lock: a copy that updated meanwhile may have crashed mid-`aside` (Gemini review)
+            if !exe.is_file() {
+                return;
+            }
+            for left in std::mem::take(&mut leftovers) {
+                // regular file only (never a directory, junction or symlink); deleted as it is opened with no
+                // sharing, in one step, so not while someone has it open (a copy of an older version, which takes no
+                // lock), and nobody can open it between the look and the delete (Gemini's review)
+                if std::fs::symlink_metadata(&left).is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::OpenOptions::new().access_mode(DELETE).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).open(&left);
+                }
+            }
+            pending.retain(|old| match std::fs::symlink_metadata(old) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(meta) if !meta.is_file() => false,
+                Ok(_) => match std::fs::remove_file(old) {
+                    Ok(()) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            });
+        }
+        if leftovers.is_empty() && pending.is_empty() {
+            return;
+        }
+        if attempt < tries.saturating_sub(1) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::io::Read;
@@ -536,7 +792,7 @@ mod tests {
         assert_eq!(placed(&signed(&plain_http, &key), public), None);
     }
 
-    fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut w = radar_core::zip::Writer::new(Vec::new(), [2026, 12, 14, 0, 0, 0]);
         for (name, data) in files {
             w.add(name, data).unwrap();
@@ -571,10 +827,22 @@ mod tests {
 
     #[test]
     fn versions_compare_by_their_numbers() {
-        for (found, running) in [("0.1.1", "0.1.0"), ("0.10.0", "0.9.9"), ("v1.0.0", "0.99.99"), ("1.0.0", "v1.0.0-rc.1"), ("1.0.1-rc.1", "1.0.0")] {
+        for (found, running) in [("0.1.1", "0.1.0"), ("0.10.0", "0.9.9"), ("v1.0.0", "0.99.99"), ("1.0.0", "v1.0.0-rc.1"), ("1.0.1-rc.1", "1.0.0"), ("1.0.1-rc.1+build_2", "1.0.0")] {
             assert!(newer(found, running) && !newer(running, found), "{found} {running}");
         }
-        for (found, running) in [("0.1.0", "0.1.0"), ("nonsense", "0.1.0"), ("1.2", "0.1.0"), ("1.2.3.4", "0.1.0"), ("+1.2.3", "0.1.0"), ("9.9.9", "")] {
+        for (found, running) in [
+            ("0.1.0", "0.1.0"),
+            ("nonsense", "0.1.0"),
+            ("1.2", "0.1.0"),
+            ("1.2.3.4", "0.1.0"),
+            ("+1.2.3", "0.1.0"),
+            ("9.9.9", ""),
+            ("999.0.0-", "0.1.0"),
+            ("999.0.0-\r\nfoo", "0.1.0"),
+            ("999.0.0-a b", "0.1.0"),
+            ("999.0.0-a/b", "0.1.0"),
+            ("999.0.0-中文", "0.1.0"),
+        ] {
             assert!(!newer(found, running), "{found} {running}");
         }
     }
@@ -610,6 +878,29 @@ mod tests {
         assert_eq!([named("a.exe", "1.0.0"), named("..\\a.exe", "1.0.0"), named("a/b.exe", "1.0.0"), named("a.bat", "1.0.0"), named("a.exe", "new")], [true, false, false, false, false]);
     }
 
+    /// The release notes ride under their own signature, bound to the version: a changed line, another key, or the log
+    /// of another release, and the whole file is not taken.
+    #[test]
+    fn the_release_notes_count_only_as_signed_for_that_version() {
+        let (key, exe) = (pair(1), b"the new program".as_slice());
+        let public = key.public_key().as_ref().to_vec();
+        let log = "## 0.2.0 2026-12-20\n修复 卡顿：不卡了\n  en Stutter: gone\n## 0.1.9 2026-12-19\n改进 快了\n## 0.1.8 2026-12-18\n改进 旧的\n";
+        let with = |by: &Ed25519KeyPair, version: &str, text: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(&latest(&key, "0.2.0", exe, &["修了"])).unwrap();
+            v["changelog"] = text.into();
+            v["changelog_sig"] = hex(by.sign([LOGGED, version, log].join("\n").as_bytes()).as_ref()).into();
+            v.to_string()
+        };
+        let r = Release::parse(&with(&key, "0.2.0", log), &public).unwrap();
+        assert_eq!(r.log("0.1.8").iter().map(|e| e.version.as_str()).collect::<Vec<_>>(), ["0.2.0", "0.1.9"]);
+        assert!(Release::parse(&with(&key, "0.2.0", &log.replace("不卡了", "去某处下载")), &public).is_none());
+        assert!(Release::parse(&with(&pair(2), "0.2.0", log), &public).is_none());
+        assert!(Release::parse(&with(&key, "0.1.9", log), &public).is_none());
+        // without a log, the plain notes of the one release
+        let plain = Release::parse(&latest(&key, "0.2.0", exe, &["修了"]), &public).unwrap().log("0.1.0");
+        assert_eq!((plain.len(), plain[0].items[0].text(crate::lang::Lang::En)), (1, ("", "修了")));
+    }
+
     #[test]
     fn a_release_signed_by_the_release_tool_is_taken() {
         let public = unhex::<32>("03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8").unwrap();
@@ -629,6 +920,14 @@ mod tests {
         let r = Release::parse(zipped, &public).unwrap();
         assert_eq!((r.asset().name, r.bytes()), ("potato-radar-v1.2.3-windows-x64.zip", 17));
         assert_eq!(read_as_v011(zipped, &public).map(|old| (old.1, old.2)), Some(("radar-app.exe".to_owned(), 42)));
+
+        // and with the release notes, under the signature the selftest holds as well
+        let mut v: serde_json::Value = serde_json::from_str(zipped).unwrap();
+        v["changelog"] = "## 1.2.3 2026-12-20\n修复 卡顿：不卡了\n  tw 卡頓：不卡了\n  en Stutter: gone\n  ja カクつき：解消\n".into();
+        v["changelog_sig"] = "728a42ce7faa92fabf4dbbfba37403f2e644e874fd72b73b4eeb1a673e7dc4c36dc41af76bb3b211631aff6a51201c3f2c4d96115b2d9e75d30ba5e8356d9b02".into();
+        let r = Release::parse(&v.to_string(), &public).unwrap();
+        assert_eq!(r.log("1.2.2")[0].items[0].text(crate::lang::Lang::Ja), ("カクつき：", "解消"));
+        assert!(read_as_v011(&v.to_string(), &public).is_some());
     }
 
     #[test]
@@ -650,10 +949,12 @@ mod tests {
         assert_eq!(fastest(&[None, None]), None);
     }
 
+    /// Lets the rest of a download under the `hold` line go.
+    static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// Stands in for GitHub and the accelerators: each path answers with its bytes; under a line called `slow`, a
-    /// hundred bytes every 50 ms; under `late` after 300 ms, under `never` after 5 s. Returns its address, and the
-    /// paths it has answered to the end.
-    fn serve(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    /// hundred bytes every 50 ms; under `hold`, a hundred bytes of a zip and the rest once `RELEASED`; under `late` after
+    /// 300 ms, under `never` after 5 s. Returns its address, and the paths it has answered to the end.
+    pub(crate) fn serve(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = format!("http://{}", listener.local_addr().unwrap());
         let (files, done) = (std::sync::Arc::new(files), std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default());
@@ -678,8 +979,9 @@ mod tests {
                         return;
                     };
                     let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
-                    let pieces = body.chunks(if path.starts_with("/slow/") { 100 } else { body.len().max(1) });
-                    let last = pieces.len() - 1;
+                    let held = path.starts_with("/hold/") && path.ends_with(".zip");
+                    let pieces = body.chunks(if path.starts_with("/slow/") || held { 100 } else { body.len().max(1) });
+                    let last = pieces.len().saturating_sub(1);
                     for (i, piece) in pieces.enumerate() {
                         // said before the last piece goes: whoever has all of it finds it said
                         if i == last {
@@ -690,6 +992,9 @@ mod tests {
                         }
                         if path.starts_with("/slow/") {
                             std::thread::sleep(Duration::from_millis(50));
+                        }
+                        while held && !RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
                         }
                     }
                 });
@@ -842,6 +1147,13 @@ mod tests {
         std::fs::write(&at, zipped(&[("radar-app.exe", &exe), (EXPECTED, b"{\"time\":1}")])).unwrap();
         assert_eq!(unpack(&at, &new, &r), Ok(()));
         assert_eq!(std::fs::read(dir.join(EXPECTED)).unwrap(), b"{\"time\":1}");
+        // a hard link under the name (no rights needed) to a file elsewhere: replaced, that file not written through
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::fs::remove_file(dir.join(EXPECTED)).unwrap();
+        std::fs::hard_link(&victim, dir.join(EXPECTED)).unwrap();
+        assert_eq!(unpack(&at, &new, &r), Ok(()));
+        assert_eq!((std::fs::read(&victim).unwrap(), std::fs::read(dir.join(EXPECTED)).unwrap()), (b"keep".to_vec(), b"{\"time\":1}".to_vec()));
         // a zip of another build, without the exe, or not a zip at all: refused
         let mut bent = exe.clone();
         bent[10] ^= 1;
@@ -914,7 +1226,7 @@ mod tests {
     fn the_real_lines_hand_over_a_release() {
         let sha256 = "aa1fd00e2202871e11f75f107281875973e675ac4a12ae933835640e0c8a2d73".to_owned();
         let zip = Zip { name: "potato-radar-v0.1.2-windows-x64.zip".into(), size: 6_271_966, sha256, sig: String::new() };
-        let r = Release { version: "0.1.2".into(), exe: "radar-app.exe".into(), size: 0, sha256: String::new(), notes: Vec::new(), sig: String::new(), zip: Some(zip) };
+        let r = Release { version: "0.1.2".into(), exe: "radar-app.exe".into(), size: 0, sha256: String::new(), notes: Vec::new(), sig: String::new(), zip: Some(zip), changelog: None, changelog_sig: String::new() };
         let to = std::env::temp_dir().join(format!("potato-radar-lines-{}.zip", std::process::id()));
         let client = client().unwrap();
         let mut good = 0;
@@ -969,5 +1281,254 @@ mod tests {
         aside(&exe, &new, &old).unwrap();
         assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read(&old).unwrap()), (b"new".to_vec(), b"old".to_vec()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_survives_a_held_old_and_clean_removes_all_backups() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("swap-held");
+        let exe = dir.join("radar-app.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let old0 = dir.join("radar-app.old");
+        std::fs::copy(&exe, &old0).unwrap();
+        // Simulate a previous update's .old image still closing while a second update runs.
+        let mut running0 = std::process::Command::new(&old0)
+            .args(["--ignored", "--exact", "update::tests::naps"])
+            .env("RADAR_NAP", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut running1 = std::process::Command::new(&exe)
+            .args(["--ignored", "--exact", "update::tests::naps"])
+            .env("RADAR_NAP", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let old1 = dir.join("radar-app.old1");
+        std::fs::write(&old1, b"old1").unwrap();
+        let old1_hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old1).unwrap();
+        let new = dir.join("radar-app.new");
+        std::fs::write(&new, b"v2").unwrap();
+
+        swap(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+        assert!(!new.exists());
+        let old2 = dir.join("radar-app.old2");
+        assert!(old2.exists());
+
+        clean_beside(&exe, 1);
+        assert!(old0.exists() && old1.exists() && old2.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+
+        drop(old1_hold);
+        running0.wait().unwrap();
+        running1.wait().unwrap();
+        clean_beside(&exe, 1);
+        assert!(!old0.exists() && !old1.exists() && !old2.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // When every slot in the fixed backup set is held, swap fails with SHUT and leaves exe untouched.
+        let dir = scratch("swap-all-held");
+        let exe = dir.join("radar-app.exe");
+        let new = dir.join("radar-app.new");
+        std::fs::write(&exe, b"orig").unwrap();
+        std::fs::write(&new, b"next").unwrap();
+        let mut holds = Vec::new();
+        for ext in OLD_EXTS {
+            let p = exe.with_extension(ext);
+            std::fs::write(&p, b"busy").unwrap();
+            holds.push(std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap());
+        }
+        let err = swap(&exe, &new).unwrap_err();
+        assert_eq!(disk_reason(&err), SHUT);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"orig");
+        drop(holds);
+        clean_beside(&exe, 1);
+        for ext in OLD_EXTS {
+            assert!(!exe.with_extension(ext).exists(), "{ext} should be removed");
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), b"orig");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_beside_never_goes_through_a_link_and_a_missing_exe_keeps_its_backups() {
+        let dir = scratch("links");
+        // a hard link (no rights needed) under .new to a file elsewhere: that file is not emptied (Codex review)
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let new = dir.join("radar-app.new");
+        std::fs::hard_link(&victim, &new).unwrap();
+        alone(&new).and_then(|mut f| f.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        // the exe gone from its name (a crash mid-`aside` on FAT): clean leaves .old and .new for the way back
+        let exe = dir.join("radar-app.exe");
+        std::fs::write(dir.join("radar-app.old"), b"old").unwrap();
+        clean_beside(&exe, 2);
+        assert!(dir.join("radar-app.old").exists() && new.exists());
+        // a copy of an older version (no lock) still writing .zip, opened as std opens (deletes shared): the cleanup
+        // after a failed download leaves its file, and the user is told 另一个窗口正在更新 (Gemini review)
+        let zip = dir.join("radar-app.zip");
+        let mut theirs = std::fs::File::create(&zip).unwrap();
+        theirs.write_all(b"theirs").unwrap();
+        let e = unlink(&zip).unwrap_err();
+        assert_eq!(held_or_disk(&e), BUSY);
+        drop(theirs);
+        assert_eq!(std::fs::read(&zip).unwrap(), b"theirs");
+        unlink(&zip).unwrap();
+        assert!(!zip.exists() && unlink(&zip).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clean_beside_deletes_only_the_fixed_backup_set() {
+        let dir = scratch("clean-decoys");
+        let exe = dir.join("radar-app.exe");
+        for name in [
+            "radar-app.exe",
+            "radar-app.old",
+            "radar-app.old1",
+            "radar-app.old9",
+            "radar-app.new",
+            "radar-app.zip",
+            "radar-app.old10",
+            "radar-app.olden",
+            "other.old",
+            "radar-app.exe.old",
+        ] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let decoy_dir = dir.join("radar-app.old2");
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        std::fs::write(decoy_dir.join("keep.txt"), b"keep").unwrap();
+
+        clean_beside(&exe, 2);
+
+        for gone in ["radar-app.old", "radar-app.old1", "radar-app.old9", "radar-app.new", "radar-app.zip"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be removed");
+        }
+        for kept in ["radar-app.exe", "radar-app.old10", "radar-app.olden", "other.old", "radar-app.exe.old"] {
+            assert!(dir.join(kept).exists(), "{kept} must survive");
+        }
+        assert!(decoy_dir.is_dir() && decoy_dir.join("keep.txt").exists());
+
+        // A directory occupying .old must be skipped (never removed) by swap, which succeeds via .old1.
+        let dir_old = dir.join("radar-app.old");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::fs::write(dir_old.join("inside.txt"), b"keep").unwrap();
+        let new = dir.join("radar-app.new");
+        std::fs::write(&new, b"new-bin").unwrap();
+        swap(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-bin");
+        assert!(dir_old.is_dir() && dir_old.join("inside.txt").exists());
+        assert!(dir.join("radar-app.old1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two copies of the program in one folder update at once: the second is told another is at it and touches
+    /// nothing, `clean` at a start meanwhile leaves the download and the backups alone, and the exe that comes out is
+    /// the release's, whole.
+    #[test]
+    fn two_copies_updating_at_once_take_turns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // bytes deflate cannot shrink, so that the zip is as long as the exe
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let exe_bytes: Vec<u8> = (0..10_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let key = pair(1);
+        let public = key.public_key().as_ref().to_vec();
+        let zip = zipped(&[("radar-app.exe", &exe_bytes)]);
+        assert!(zip.len() > 9_000);
+        let files = "/releases/download/v0.2.0/potato-radar-v0.2.0-windows-x64.zip";
+        // over the held line: the first hundred bytes, the rest once the second copy and the clean are through
+        let (at, _) = serve(vec![
+            ("/hold/releases/latest/download/latest.json".to_owned(), packed(&key, "0.2.0", &exe_bytes, &["同时更新"], &zip).into_bytes()),
+            (format!("/hold{files}"), zip),
+        ]);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pace = Pace { answer: 30.0, probe: 100.0, slow: 0.0, stall: 30.0, grace: 0.3 };
+        let lines = vec![format!("{at}/hold")];
+        let (order, r) = block(ask(&client, &lines, &public, pace)).unwrap().unwrap();
+        let dir = scratch("two-takers");
+        let (exe, old) = (dir.join("app.exe"), dir.join("app.old"));
+        std::fs::write(&exe, b"the program").unwrap();
+        std::fs::write(&old, b"the program before").unwrap();
+        let started = AtomicBool::new(false);
+        // the held line lets go however this test ends, so that a failed assert fails at once (Gemini's review)
+        struct Open;
+        impl Drop for Open {
+            fn drop(&mut self) {
+                RELEASED.store(true, Ordering::SeqCst);
+            }
+        }
+        RELEASED.store(false, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let _open = Open;
+            let first = s.spawn(|| take_at(&exe, &client, &lines, &order, &r, pace, &|_| started.store(true, Ordering::SeqCst)));
+            let since = Instant::now();
+            while !started.load(Ordering::SeqCst) {
+                assert!(since.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // the second copy: told, after the moment it waits, and nothing of the first's is touched
+            assert_eq!(take_at(&exe, &client, &lines, &order, &r, pace, &|_| panic!("the second copy downloads")), Err(BUSY));
+            // a copy starting meanwhile cleans nothing
+            clean_beside(&exe, 1);
+            assert!(dir.join("app.zip").exists() && dir.join("app.new").exists());
+            assert_eq!(std::fs::read(&old).unwrap(), b"the program before");
+            RELEASED.store(true, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap(), Ok(()));
+        });
+        assert_eq!(std::fs::read(&exe).unwrap(), exe_bytes);
+        assert_eq!(std::fs::read(&old).unwrap(), b"the program");
+        // the second copy clicks again once the first is through: the release is in place, nothing is fetched or moved
+        assert_eq!(take_at(&exe, &client, &lines, &order, &r, pace, &|_| panic!("fetched again")), Ok(()));
+        assert_eq!(std::fs::read(&old).unwrap(), b"the program");
+        // the lock goes with its holder; then the next start cleans up
+        assert!(!dir.join(LOCK).exists() && !dir.join("app.zip").exists() && !dir.join("app.new").exists());
+        clean_beside(&exe, 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lock left by a program that crashed is no lock: Windows closed it with the process; a file of that name that
+    /// is still there (from wherever) is taken over and goes with the lock.
+    #[test]
+    fn a_lock_left_behind_does_not_block() {
+        let dir = scratch("stale-lock");
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, b"the program").unwrap();
+        std::fs::write(dir.join(LOCK), b"left").unwrap();
+        let held = lock(&exe).unwrap();
+        assert!(lock(&exe).is_err_and(|e| busy(&e)));
+        // another exe in the same folder: the same lock
+        assert!(lock(&dir.join("other.exe")).is_err_and(|e| busy(&e)));
+        drop(held);
+        assert!(!dir.join(LOCK).exists() && exe.exists());
+        drop(lock(&exe).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn disk_full_io_error_maps_to_full_and_others_to_shut() {
+        assert_eq!(disk_reason(&std::io::Error::from(std::io::ErrorKind::StorageFull)), FULL);
+        assert_eq!(disk_reason(&std::io::Error::from_raw_os_error(112)), FULL);
+        assert_eq!(disk_reason(&std::io::Error::from_raw_os_error(39)), FULL);
+        assert_eq!(disk_reason(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)), SHUT);
+        assert_eq!(disk_reason(&std::io::Error::from_raw_os_error(5)), SHUT);
+        assert_eq!(disk_reason(&std::io::Error::from(std::io::ErrorKind::NotFound)), SHUT);
+
+        let v: serde_json::Value = serde_json::from_str(include_str!("../assets/lang.json")).unwrap();
+        let row = v.get(FULL).and_then(|x| x.as_array()).expect("FULL key in lang.json");
+        assert_eq!(row.len(), 3);
+        assert!(row.iter().all(|s| s.as_str().is_some_and(|t| !t.is_empty())));
     }
 }

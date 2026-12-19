@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 pub use side::{ALERT_PULSE, mini, pressing, side_color};
-pub use stats::{GameRow, Got, Lists};
+pub use stats::{FeedbackStatus, FeedbackView, GameRow, Got, Lists};
 
 /// The mini panel.
 pub const MINI: (f32, f32) = (260.0, 174.0);
@@ -78,6 +78,7 @@ pub enum Icon {
     /// The shackle of a padlock: closed, and swung up out of one side. The body is a `Fill` under it.
     Locked,
     Unlocked,
+    Chevron,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Style;
@@ -86,7 +87,7 @@ impl Look for Style {
     type Id = (&'static str, usize);
     type Font = ();
     type Icon = Icon;
-    type Image = ();
+    type Image = Picture;
     fn font_files() -> &'static [&'static [u8]] {
         &[include_bytes!("../assets/barlow-500.ttf"), include_bytes!("../assets/barlow-600.ttf"), include_bytes!("../assets/barlow-700.ttf")]
     }
@@ -105,19 +106,30 @@ impl Look for Style {
             Icon::Tick => "M3.8 10.1L8.1 14.2L16 4.2",
             Icon::Locked => "M4.6 8V5A3.4 3.4 0 0 1 11.4 5V8",
             Icon::Unlocked => "M4.6 8V4.2A3.4 3.4 0 0 1 11.2 3.1",
+            Icon::Chevron => "M6 4L10 8L6 12",
         }
     }
     fn icon_style(icon: Icon) -> IconStyle {
         let (side, stroke) = match icon {
             Icon::Spin => (13.0, 2.0),
             Icon::Tick => (20.0, 2.8),
-            Icon::Locked | Icon::Unlocked => (16.0, 1.8),
+            Icon::Locked | Icon::Unlocked | Icon::Chevron => (16.0, 1.8),
         };
         IconStyle { view_box: (side, side), stroke, filled: false, miter: true }
     }
-    fn image((): ()) -> &'static [u8] {
-        include_bytes!("../assets/rainbow.png")
+    fn image(picture: Picture) -> &'static [u8] {
+        match picture {
+            Picture::Rainbow => include_bytes!("../assets/rainbow.png"),
+            Picture::News(i) => crate::news::bytes(i),
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Picture {
+    Rainbow,
+    /// A picture of the release notes, as `news::picture` numbered it.
+    News(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -529,6 +541,8 @@ pub enum Hit {
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),
+    /// Switches the active battle mode (随机 / 排位 / 军团战) on 战绩 and 历史.
+    Mode(recent::BattleMode),
     /// Switches the active account on 战绩 and 历史 when rows from more than one account exist.
     Account,
     /// Asks /recent again after it failed.
@@ -585,6 +599,11 @@ pub enum Hit {
     Contacts,
     /// A question of 帮助, opened under its row or closed.
     Help(usize),
+    /// 帮助和反馈: the 反馈 entry, multi-line input box, send and cancel buttons.
+    Feedback,
+    FeedbackInput,
+    FeedbackSend,
+    FeedbackCancel,
     /// 导入好友分组's groups read from the game, one to tick (`View::pick`; `Pick` above is 阵容's), and 导入选中的; the window that asks
     /// before the mod goes into the game: 装 and 不装.
     Group(usize),
@@ -593,15 +612,21 @@ pub enum Hit {
     ModNo,
     /// 设置's 删除 mod beside 主播模式: the friends mod out of every build, 主播模式 off.
     DropMod,
-    /// The scrollbar thumbs of the right pane, the history in it, and the two tables of 战绩.
+    /// The scrollbar thumbs of the right pane, the history in it, the two tables of 战绩, and the release log.
     PaneBar,
     ListBar,
     RowsBar,
     ShipsBar,
+    LogBar,
+    /// Release log dialogs: toggle row `i`, toggle all, open GitHub releases, close after-update dialog.
+    Release(usize),
+    FoldAll,
+    Releases,
+    Seen,
 }
 impl Hit {
     pub fn is_bar(self) -> bool {
-        matches!(self, Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar)
+        matches!(self, Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar | Hit::LogBar)
     }
 }
 
@@ -619,6 +644,8 @@ pub enum Update {
     Asking,
     Loading(u64),
     Broken(&'static str),
+    /// The new exe is in place, waiting for the current battle to end before restarting; `true` while its notice is open.
+    Waiting(bool),
 }
 
 /// What the user has done to the page, how far round the spinners are (0..1), and the window's client area: its size
@@ -645,6 +672,8 @@ pub struct View {
     pub pane: Scroll,
     pub list: Scroll,
     pub stats: Stats,
+    /// Active battle mode shared by 战绩 and 历史; session-only.
+    pub mode: recent::BattleMode,
     pub fx: Fx,
     /// The page a battle was opened from: the back link names it.
     pub from: Tab,
@@ -658,6 +687,10 @@ pub struct View {
     pub purged: bool,
     /// The one-time window about what goes to the author's server is open (`update::share`).
     pub share_ask: bool,
+    /// Release log dialog state: bit `i` = release row `i` open (row 0 newest), list scroll, after-update previous version.
+    pub fold: u64,
+    pub log: Scroll,
+    pub news: Option<&'static str>,
     pub size: (f32, f32),
     pub scale: f32,
 }
@@ -695,8 +728,11 @@ pub enum Ask {
     DropPerson(u64),
 }
 
+pub(crate) use history::{active_mode, mode_segments};
+pub(crate) use stats::stats_mode_segments;
 pub(crate) use notebook::RECENT as NOTEBOOK_RECENT;
 pub(crate) use notebook::section_keys as notebook_sections;
+pub(crate) use update::{before_entries, news_entries};
 
 /// Something that scrolls: where it is seen, and how high all of it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -733,6 +769,8 @@ pub struct Page {
     /// The two tables of 战绩 that scroll on their own while folded.
     pub rows: Option<Bar>,
     pub ships: Option<Bar>,
+    /// The release list in the update / after-update dialog.
+    pub log: Option<Bar>,
     /// How tall the two tables of 战绩 are drawn: an unfolding starts from there.
     pub heights: [f32; 2],
 }
@@ -788,17 +826,18 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         playback::strip(&mut pen, p, v, h);
     }
     update::window(&mut pen, d, v);
+    update::news(&mut pen, d, v);
     update::told(&mut pen, v);
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
     let wanted = PAGE_H + strip;
-    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, list: pen.list, rows: pen.rows, ships: pen.ships, heights: pen.heights }
+    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, heights: pen.heights }
 }
 
 /// The tab bar over the right pane. A battle opened from 战绩 or 历史 has the way back at the left, and that page is
-/// not repeated at the right.
-fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
+/// not repeated at the right. Whether 界面设置 has room in it.
+fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> bool {
     pen.section("nav");
     let (top, narrow) = (16.0, recent::narrow(f64::from(v.size.0 - SIDE - 26.0)));
     let (gap, right_gap) = if narrow { (12.0, 10.0) } else { (22.0, 14.0) };
@@ -817,7 +856,9 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
     let taken: f32 = links.iter().map(|(_, t)| pen.width(t, choice(15.0, true, false)) + right_gap).sum::<f32>()
         + if found { pen.width("有新版", (15.0, 600, LINK)) } else { 0.0 };
     let wanted: f32 = back.into_iter().chain(tabs).map(|(_, t)| pen.width(t, choice(18.0, true, false)) + gap).sum();
-    let size = (18.0 * (v.size.0 - 26.0 - taken - 8.0 - x) / wanted).clamp(15.0, 18.0);
+    // 界面设置 after the tabs on 阵容 takes its room too
+    let figs = if v.tab == Tab::Roster { pen.width("界面设置", (13.0, 600, INK)) + 20.0 } else { 0.0 };
+    let size = (18.0 * (v.size.0 - 26.0 - taken - 8.0 - figs - x) / wanted).clamp(15.0, 18.0);
     for (hit, text) in back.into_iter().chain(tabs) {
         let on = hit == Hit::Tab(v.tab);
         let ink = choice(size, on, v.hover == Some(hit));
@@ -830,15 +871,11 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
         x += w + gap;
     }
     // after the tabs while the roster is on show: a button to the layout page in the browser, where 自定义 / 海猴式 is
-    // picked too (user, 2026-12-17: "自定义和海猴式都放到界面设置里，就是那个改数据"; "名字换一下做成按钮")
-    if v.tab == Tab::Roster {
-        let ink = (13.0, 600, INK);
-        let label = "界面设置";
-        let r = Rect::new(x, top + 7.0, pen.width(label, ink) + 20.0, 24.0);
-        pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(if v.hover == Some(Hit::Figs) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
-        pen.text(label, r.x + r.w / 2.0, r.y + base(24.0, 13.0), Align::Center, ink);
-        pen.hit(r, Hit::Figs);
-        pen.tip(r, "figs");
+    // picked too (user, 2026-12-17: "自定义和海猴式都放到界面设置里，就是那个改数据"; "名字换一下做成按钮"); with the tabs at
+    // their smallest and still no room for it before the links, it goes on a row of its own atop the page (`body`)
+    let figs_here = figs <= v.size.0 - 26.0 - taken - 8.0 - x;
+    if v.tab == Tab::Roster && figs_here {
+        figs_button(pen, x, top + 7.0, v);
     }
     if matches!(v.tab, Tab::Stats | Tab::History)
         && let Some(acc) = d.account
@@ -879,12 +916,30 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) {
         pen.hit(rect, Hit::Check);
         pen.tip(rect, "nav_update");
     }
+    figs_here
+}
+
+/// 界面设置, its top left at `x`, `y`.
+fn figs_button(pen: &mut Pen, x: f32, y: f32, v: &View) {
+    let ink = (13.0, 600, INK);
+    let label = "界面设置";
+    let r = Rect::new(x, y, pen.width(label, ink) + 20.0, 24.0);
+    pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(if v.hover == Some(Hit::Figs) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
+    pen.text(label, r.x + r.w / 2.0, r.y + base(24.0, 13.0), Align::Center, ink);
+    pen.hit(r, Hit::Figs);
+    pen.tip(r, "figs");
 }
 
 /// What is under the tab bar, its top at `y`. Returns its bottom.
-fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, y: f32) -> f32 {
+fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, mut y: f32) -> f32 {
     pen.section("page");
     let first = pen.items.len();
+    // 界面设置 with no room in the tab bar: on a row of its own, at the right
+    if v.tab == Tab::Roster && !nav(&mut Pen::new(v, pen.measure), m, d, v, d.playback.is_some()) {
+        let w = pen.width("界面设置", (13.0, 600, INK)) + 20.0;
+        figs_button(pen, pen.pane.1 - w, y + 8.0, v);
+        y += 32.0;
+    }
     let bottom = match v.tab {
         Tab::History if d.history.is_none() && d.recent.is_none() => note(pen, y, "读取历史", true),
         Tab::History => history::history(pen, d, v, y),
@@ -892,7 +947,7 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, y: f32) -> f32 {
         Tab::Stats => stats::page(pen, d, v, y),
         Tab::Settings => settings::settings(pen, d, v, y),
         Tab::Notebook => notebook::page(pen, d, v, y),
-        Tab::Help => help::page(pen, v, y),
+        Tab::Help => help::page(pen, d, v, y),
         _ => match &m.battle {
             Some(b) => focus::battle(pen, m, b, d, v, y),
             None => note(pen, y, "进入对局后自动显示", false),

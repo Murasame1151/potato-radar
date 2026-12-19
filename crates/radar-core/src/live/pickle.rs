@@ -1,9 +1,18 @@
 //! dicts keep their value, everything else (class instances such as CamouflageInfo) is parsed and dropped.
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
+use std::io::Read;
+
+/// Maximum resolved objects from one pickle stream so shared/cyclic graphs cannot expand exponentially.
+const MAX_NODES: usize = 200_000;
+/// Maximum resolved byte payload across one pickle stream so shared `Bytes` DAGs cannot amplify into GiB.
+const MAX_BYTES: usize = 8 << 20;
+/// Maximum inflated bytes for a Lesta zlib-compressed msgpack blob (real blobs are a few KB).
+const MAX_BLOB: u64 = 8 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Obj {
+    Bool(bool),
     Int(i64),
     Float(f64),
     /// str or unicode, as bytes.
@@ -102,28 +111,58 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    fn resolve(&self, at: usize, depth: usize) -> Obj {
-        match &self.nodes[at] {
-            Node::Leaf(o) => o.clone(),
-            Node::Seq(_) | Node::Dict(_) if depth > 32 => Obj::Other, // a list that contains itself
-            Node::Seq(v) => Obj::Seq(v.iter().map(|i| self.resolve(*i, depth + 1)).collect()),
-            Node::Dict(v) => Obj::Dict(v.as_chunks::<2>().0.iter().map(|[k, v]| (self.resolve(*k, depth + 1), self.resolve(*v, depth + 1))).collect()),
+    fn resolve(&self, at: usize, depth: usize, budget: &mut usize, bytes: &mut usize) -> Result<Obj> {
+        if *budget == 0 {
+            bail!("pickle 展开节点过多");
         }
+        *budget -= 1;
+        Ok(match &self.nodes[at] {
+            Node::Leaf(o) => {
+                if let Obj::Bytes(b) = o {
+                    if b.len() > *bytes {
+                        bail!("pickle 展开数据过大");
+                    }
+                    *bytes -= b.len();
+                }
+                o.clone()
+            }
+            Node::Seq(_) | Node::Dict(_) if depth > 32 => Obj::Other, // a list that contains itself
+            Node::Seq(v) => {
+                if v.len() > *budget {
+                    bail!("pickle 展开节点过多");
+                }
+                Obj::Seq(v.iter().map(|i| self.resolve(*i, depth + 1, budget, bytes)).collect::<Result<_>>()?)
+            }
+            Node::Dict(v) => {
+                if v.len() / 2 > *budget {
+                    bail!("pickle 展开节点过多");
+                }
+                Obj::Dict(
+                    v.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[k, v]| Ok((self.resolve(*k, depth + 1, budget, bytes)?, self.resolve(*v, depth + 1, budget, bytes)?)))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        })
     }
 
-    fn run(&mut self) -> Result<Obj> {
+    fn run(&mut self, keep_flags: bool) -> Result<Obj> {
         loop {
             let op = self.take(1)?[0];
             match op {
                 0x80 => drop(self.take(1)?),
                 b'.' => {
                     let root = self.pop()?;
-                    return Ok(self.resolve(root, 0));
+                    let (mut budget, mut bytes) = (MAX_NODES, MAX_BYTES);
+                    return self.resolve(root, 0, &mut budget, &mut bytes);
                 }
                 b'(' => self.marks.push(self.stack.len()),
                 b'0' => drop(self.pop()?),
                 b'1' => drop(self.pop_mark()?),
                 b'2' => self.stack.push(self.top()?),
+                0x88 | 0x89 if keep_flags => self.push(Obj::Bool(op == 0x88)),
                 b'N' | 0x88 | 0x89 => self.push(Obj::Other),
                 b'}' => self.push_node(Node::Dict(Vec::new())),
                 b'I' | b'L' => {
@@ -228,17 +267,46 @@ impl<'a> Vm<'a> {
 }
 
 pub fn loads(data: &[u8]) -> Result<Obj> {
-    Vm { b: data, nodes: Vec::new(), stack: Vec::new(), marks: Vec::new(), memo: HashMap::new() }.run()
+    parse(data, false)
+}
+
+fn parse(data: &[u8], keep_flags: bool) -> Result<Obj> {
+    Vm { b: data, nodes: Vec::new(), stack: Vec::new(), marks: Vec::new(), memo: HashMap::new() }.run(keep_flags)
+}
+
+/// Only WG's named roster fields can currently identify the loading flags.
+pub fn roster(data: &[u8], keep_flags: bool) -> Result<Obj> {
+    if keep_flags && data.first() != Some(&0x78) { parse(data, true) } else { blob(data) }
 }
 
 pub fn blob(data: &[u8]) -> Result<Obj> {
     if data.first() == Some(&0x78) {
         let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(data), &mut raw).context("msgpack 解压失败")?;
+        flate2::read::ZlibDecoder::new(data).take(MAX_BLOB + 1).read_to_end(&mut raw).context("msgpack 解压失败")?;
+        if raw.len() as u64 > MAX_BLOB {
+            bail!("msgpack 数据太大");
+        }
         let mut c = &raw[..];
         return unpack(&mut c, 0);
     }
     loads(data)
+}
+
+/// Lesta 26.12: the optional second receiveDamageStat argument is a tiny
+/// compressed map, independent of the first argument used for scoring.
+pub(super) fn victim_damage(data: &[u8]) -> Option<Vec<(Obj, Obj)>> {
+    if data.len() > 2048 {
+        return None;
+    }
+    let mut buf = [0u8;4097];
+    let mut stream = flate2::Decompress::new(true);
+    let status=stream.decompress(data,&mut buf,flate2::FlushDecompress::Finish).ok()?;
+    if status!=flate2::Status::StreamEnd || stream.total_in()!=data.len() as u64 || stream.total_out()>4096 {
+        return None;
+    }
+    let mut src = &buf[..stream.total_out() as usize];
+    let Obj::Dict(entries) = unpack(&mut src, 0).ok()? else { return None };
+    (entries.len() <= 64 && src.is_empty()).then_some(entries)
 }
 
 /// One msgpack value, as `loads` keeps a pickled one: bools, nil and ext types become `Other`.
@@ -256,8 +324,18 @@ fn unpack(c: &mut &[u8], depth: usize) -> Result<Obj> {
         bail!("msgpack 嵌套太深");
     }
     let op = take(c, 1)?[0];
-    let seq = |c: &mut &[u8], n: u64| (0..n).map(|_| unpack(c, depth + 1)).collect::<Result<Vec<_>>>().map(Obj::Seq);
-    let map = |c: &mut &[u8], n: u64| (0..n).map(|_| Ok((unpack(c, depth + 1)?, unpack(c, depth + 1)?))).collect::<Result<Vec<_>>>().map(Obj::Dict);
+    let seq = |c: &mut &[u8], n: u64| {
+        if n > c.len() as u64 {
+            bail!("msgpack 提前结束");
+        }
+        (0..n).map(|_| unpack(c, depth + 1)).collect::<Result<Vec<_>>>().map(Obj::Seq)
+    };
+    let map = |c: &mut &[u8], n: u64| {
+        if n.saturating_mul(2) > c.len() as u64 {
+            bail!("msgpack 提前结束");
+        }
+        (0..n).map(|_| Ok((unpack(c, depth + 1)?, unpack(c, depth + 1)?))).collect::<Result<Vec<_>>>().map(Obj::Dict)
+    };
     let bytes = |c: &mut &[u8], n: u64| take(c, n as usize).map(|b| Obj::Bytes(b.to_vec()));
     let skip = |c: &mut &[u8], n: u64| take(c, n as usize + 1).map(|_| Obj::Other); // ext: its type byte, then the data
     Ok(match op {
@@ -315,6 +393,18 @@ mod tests {
     }
 
     #[test]
+    fn research_victim_damage_requires_exactly_one_complete_stream() {
+        use std::io::Write;
+        let mut z=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast());
+        z.write_all(&[0x80]).unwrap();
+        let mut data=z.finish().unwrap();
+        assert_eq!(victim_damage(&data),Some(vec![]));
+        assert!(victim_damage(&data[..data.len()-1]).is_none());
+        data.push(0);
+        assert!(victim_damage(&data).is_none());
+    }
+
+    #[test]
     fn lesta_msgpack_under_zlib() {
         use std::io::Write;
         // [[[0, 79351523], [1, True], [8, "CRATE"], [38, ext 3], [42, -1], [9, {"k": 1.5}]]] as Lesta's roster has it
@@ -326,5 +416,35 @@ mod tests {
         assert_eq!(blob(&z.finish().unwrap()).unwrap(), Obj::Seq(vec![Obj::Seq(row)]));
         // WG's pickle still goes to `loads`
         assert_eq!(blob(b"\x80\x02J\xff\xff\xff\xff.").unwrap(), Obj::Int(-1));
+    }
+
+    #[test]
+    fn shared_and_self_referencing_pickles_are_bounded() {
+        // Self-referencing list: a = []; a.append(a); a.append(a)
+        assert!(loads(b"]q\x00h\x00ah\x00a.").is_err());
+        // Exponential DAG without cycles: 25 levels of x = [x, x] -> 2^25 nodes if unbounded
+        let mut dag = b"]q\x00".to_vec();
+        for k in 1u8..=25 {
+            let prev = k - 1;
+            dag.extend_from_slice(&[b'h', prev, b'h', prev, 0x86, b'q', k]);
+        }
+        dag.push(b'.');
+        assert!(loads(&dag).is_err());
+    }
+
+    #[test]
+    fn review_c05_1_shared_bytes_dag_is_bounded() {
+        // 4096-byte leaf shared across 14 levels of x = (x, x): only 32,767 nodes (< MAX_NODES), but 64 MiB of Obj::Bytes
+        let mut dag = Vec::new();
+        dag.push(b'T');
+        dag.extend_from_slice(&4096u32.to_le_bytes());
+        dag.extend_from_slice(&[b'a'; 4096]);
+        dag.extend_from_slice(b"q\x00");
+        for k in 1u8..=14 {
+            let prev = k - 1;
+            dag.extend_from_slice(&[b'h', prev, b'h', prev, 0x86, b'q', k]);
+        }
+        dag.push(b'.');
+        assert!(loads(&dag).is_err());
     }
 }

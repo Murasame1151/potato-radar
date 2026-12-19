@@ -39,15 +39,18 @@ pub fn facts(path: &Path, account: i64) -> Log {
         if let (Some(sec), Some(p)) = (live["sec"].as_f64(), live["p"].as_f64()) {
             ps.push((sec, p));
         }
-        let players = live["players"].as_array().into_iter().flatten();
-        out.blame |= players.into_iter().any(|p| p["account"].as_i64() == Some(account) && truthy(&p["blame"]));
+        if let Some(p) = live["players"].as_array().into_iter().flatten().find(|p| p["account"].as_i64() == Some(account)) {
+            out.blame = truthy(&p["blame"]);
+        }
     }
     // the first minutes only repeat the forecast made before the battle
     let played = ps.iter().filter(|(sec, _)| *sec >= 240.0).map(|(_, p)| *p);
     out.pmin = played.clone().reduce(f64::min);
     out.pmax = played.reduce(f64::max);
-    out.late = ps.get((ps.len() as f64 * 0.8) as usize).map(|(_, p)| *p);
-    out.p5 = m5.or_else(|| ps.iter().find(|(sec, _)| *sec >= 300.0).map(|(_, p)| *p));
+    let late_idx = (ps.len() as f64 * 0.8) as usize;
+    let p5_idx = ps.iter().position(|(sec, _)| *sec >= 300.0);
+    out.late = ps.get(p5_idx.map_or(late_idx, |i| late_idx.max(i))).map(|(_, p)| *p);
+    out.p5 = m5.or_else(|| p5_idx.map(|i| ps[i].1));
     out
 }
 

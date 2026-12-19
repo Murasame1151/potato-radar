@@ -1,10 +1,10 @@
 //! A battle log as the upload seal (`radar_seal_sys`, a library apart from the win module) takes it: what of the log
 //! crosses into it is spelled out by the types there, and read out of the log here.
-use radar_seal_sys::{Battle, BattleIdentity, LoggedFrame, PackedLog, Seat, SealedPack, Side};
+use radar_seal_sys::{Battle, BattleIdentity, LoggedFrame, PackedLog, Seat, Side};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use radar_seal_sys::{ClosingStake, Origin, Stake, Stakes};
+pub use radar_seal_sys::{ClosingStake, Origin, SealedPack, Stake, Stakes};
 
 /// None when this build cannot seal (no key in the library) or the system gave no randomness.
 pub fn seal(pack: &[u8]) -> Option<SealedPack> {

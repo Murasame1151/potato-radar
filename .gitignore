@@ -4,3 +4,6 @@ dist/
 *.log
 .venv/
 __pycache__/
+# research outputs (hundreds of MB, player logs)
+.agent-context/subgroup-bias/
+.agent-context/weight-study/

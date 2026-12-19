@@ -75,6 +75,22 @@ fn recent_answer_parses() {
       "v": "win", "div": 1, "alive": true, "life": 1, "future": [1, 2] } }, "ships": {}, "now": "2026-12-12T04:30:00", "syncing": false, "later": true }"#;
     let a = parse(older).unwrap();
     assert!(a.sync.is_none() && a.battles["a"].duration.is_none());
+    // Older answer without `summaries` falls back to `summary` for pvp and None for other modes
+    assert!(a.summaries.is_empty());
+    assert!(a.summary_for("pvp").is_some());
+    assert!(a.summary_for("ranked").is_none());
+    assert!(a.summary_for("clan").is_none());
+}
+
+/// A Lesta battle /recent has not got (its results do not parse yet): the row `hist_rows` builds from the log carries
+/// its ship, else 3340711376 reads as WG's Rodina Golden and a Lesta-only ship as its id.
+#[test]
+fn a_logged_rows_lesta_ship_keeps_lestas_name() {
+    let own = |id: &str, name: &str| Brief { ship: id.into(), own_ship: Some(ShipInfo { name: name.into(), lesta: true, ..Default::default() }), ..Default::default() };
+    let wg: HashMap<String, ShipInfo> = HashMap::from([("3340711376".into(), ShipInfo { name: "Rodina Golden".into(), ..Default::default() })]);
+    assert_eq!(brief_ship_name(&own("3340711376", "Nesokrushimy"), &wg, true), "不破");
+    assert_eq!(brief_ship_name(&own("3257808336", "Veles"), &HashMap::new(), false), "Veles");
+    assert_eq!(brief_ship_name(&Brief { ship: "3340711376".into(), ..Default::default() }, &wg, true), "金色故土");
 }
 
 #[test]
@@ -396,4 +412,36 @@ fn recent_charts_and_sentences() {
     assert_eq!(battle_subtitle(b, 8), "VIII · 双排 · 12-11 21:00");
     let l = left_past(b);
     assert_eq!((l.result, l.big.as_str(), l.background), ("胜", "38%", WIN_GREEN));
+}
+
+#[test]
+fn review_mt1_1_clan_draw_shows_grey_and_counts_as_draw() {
+    let clan_draw: Brief = serde_json::from_str(
+        r#"{"id":"cd1","ship":"3552524080","t":"21:00","win":0,"draw":true,"v":"","mode":"clan","wo":0.2}"#,
+    )
+    .unwrap();
+    let legacy_draw: Brief = serde_json::from_str(
+        r#"{"id":"ld1","ship":"3552524080","t":"21:10","win":0,"v":"draw","mode":"pvp","wo":0.2}"#,
+    )
+    .unwrap();
+    for b in [&clan_draw, &legacy_draw] {
+        assert!(b.is_draw());
+        assert_eq!(result(b), "平");
+        assert_eq!(result_color(b), GREY);
+        assert_eq!(upset(b), None);
+        assert!(bar_tip(b, "Bismarck '41").contains("· 平 ·"));
+    }
+    let card = Card {
+        total: Group { battles: 3, wins: 1, ..Default::default() },
+        rows: vec![
+            Brief { id: "w".into(), win: 1, wo: Some(0.8), ..Default::default() },
+            Brief { id: "l".into(), win: 0, wo: Some(0.2), ..Default::default() },
+            clan_draw,
+        ],
+        ..Default::default()
+    };
+    assert_eq!(day_counts(&card), "3 场 · 1 胜 1 负 1 平");
+    assert!(!lost_more(&card));
+    let text: String = say(&card).into_iter().map(|r| r.0).collect();
+    assert!(text.starts_with("1 局逆风，拿下 0 局；1 局顺风，输掉 0 局。"), "{text}");
 }

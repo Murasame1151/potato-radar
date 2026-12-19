@@ -7,7 +7,7 @@ mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
-use crate::view::{self, Ask, Bar, BookSec, Day, Fx, GameRow, Got, Hit, Id, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
+use crate::view::{self, Ask, Bar, BookSec, Day, FeedbackStatus, FeedbackView, Fx, GameRow, Got, Hit, Id, Lang, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
 use radar_core::game::{self, Found, Source};
 use radar_core::contacts;
 use radar_core::notes::{self, Notes, Place};
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// 1060 wide since 2026-12-16; fixed height `PAGE_H` since 2026-12-18.
@@ -61,10 +61,13 @@ struct Saved {
     /// 主播模式 has been turned off for it and the user told, once, however many starts the taking out takes.
     #[serde(default)]
     mod_told: bool,
+    /// Last version that ran, for the once-only after-update changelog window.
+    #[serde(default)]
+    seen: String,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new() }
     }
 }
 impl Saved {
@@ -109,6 +112,8 @@ struct Marks {
 
 /// The id `opened` has while a replayed battle is on show: no battle of the history has it.
 const REPLAY: &str = "replay";
+/// At least this long between two looks for an update the server's word starts.
+const HINT_GAP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A change of page that waits for the old one to leave.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,6 +157,20 @@ pub struct Radar {
     release: Option<(Vec<usize>, Release)>,
     /// Its window is still owed: it opens once no battle is on.
     owed: bool,
+    /// The highest release the shared cache told of and was looked for (`News::Hint`), and when (monotonic `Instant`).
+    hinted: Option<String>,
+    hint_at: Option<std::time::Instant>,
+    /// The look under way was started by the server's word, and where things stood before it: what it finds does not
+    /// undo a 稍后, and if it fails or finds nothing that state comes back (Gemini review).
+    hint_from: Option<Update>,
+    #[cfg(test)]
+    checks: usize,
+    #[cfg(test)]
+    check_hook: bool,
+    #[cfg(test)]
+    restarts: usize,
+    #[cfg(test)]
+    restart_ok: bool,
     /// 匿名统计: the account tried this run, counted or not; one that failed is tried at the next start.
     counting: Vec<String>,
     /// by account, and the accounts still being asked for.
@@ -167,8 +186,9 @@ pub struct Radar {
     /// The installs found, the one played last first, and their rows in 设置.
     games: Vec<Found>,
     game_rows: Vec<GameRow>,
-    /// Why the folder picked by hand was not taken; empty before any, and once one is.
+    /// Why the folder picked by hand was not taken; empty before any, and once one is. Whether its dialog is open.
     game_pick: String,
+    picking: Arc<AtomicBool>,
     /// 主播模式's friends mod as last looked at, and when (`tick` looks again every few seconds while 设置 is on show).
     friends: (Option<radar_core::streamer::Link>, f64),
     /// Whether any build of the install in use holds that mod, 主播模式's or 小本本's: 设置's 删除 mod shows then.
@@ -188,6 +208,18 @@ pub struct Radar {
     /// 导入好友分组: the groups read and not yet put on; the folder the mod would go into.
     found: Vec<radar_core::notes::Group>,
     mod_at: String,
+    /// 帮助和反馈: feedback card state, draft text, remaining today quota, live edit sync, sequence guard.
+    feedback_open: bool,
+    feedback_draft: String,
+    feedback_before_edit: Option<(String, FeedbackStatus)>,
+    feedback_status: FeedbackStatus,
+    feedback_remaining: usize,
+    feedback_quota_day: String,
+    feedback_day_checked: f64,
+    feedback_live: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    feedback_hwnd: Arc<AtomicIsize>,
+    feedback_seq: u64,
+    feedback_edit_seq: Option<u64>,
     marks: Marks,
     pending: Option<Go>,
     kept: Option<Kept>,
@@ -204,10 +236,33 @@ pub struct Radar {
     // what the last scene came out as
     hits: RefCell<Vec<(Rect, Hit)>>,
     tips: RefCell<Vec<(Rect, &'static str)>>,
-    bars: Cell<[Option<Bar>; 4]>,
+    bars: Cell<[Option<Bar>; 5]>,
     heights: Cell<[f32; 2]>,
     wanted: Cell<f32>,
     spinning: Cell<bool>,
+}
+
+fn finish_note(post: &Sender<News>, wake: impl FnOnce(), noting: &AtomicBool, account: String, name: String, what: Typed, text: &str, got: Option<String>) {
+    if let Some(typed) = got.filter(|t| *t != text)
+        && post.send(News::Noted(account, name, what, typed)).is_ok()
+    {
+        wake();
+        return;
+    }
+    noting.store(false, Ordering::Release);
+}
+
+fn finish_feedback_edit(post: &Sender<News>, wake: impl FnOnce(), noting: &AtomicBool, seq: u64, outcome: input::MultiOutcome) {
+    let msg = match outcome {
+        input::MultiOutcome::Send(text) => News::FeedbackEdited { seq, text, send: true },
+        input::MultiOutcome::Draft(text) => News::FeedbackEdited { seq, text, send: false },
+        input::MultiOutcome::Cancel => News::FeedbackCanceled { seq },
+    };
+    if post.send(msg).is_ok() {
+        wake();
+        return;
+    }
+    noting.store(false, Ordering::Release);
 }
 
 impl Radar {
@@ -250,6 +305,7 @@ impl Radar {
             radar.view.told = true;
             radar.save();
         }
+        radar.init_news(had, update::running());
         radar.view.share_ask = !radar.view.prefs.share_asked;
         radar.relist();
         if !radar.saved.mod_purged {
@@ -274,16 +330,20 @@ impl Radar {
         self.word_games();
     }
 
-    /// 游戏目录's 手动选择: a dialog on a thread of its own (as `pick_replay`), starting in the install in use.
+    /// 游戏目录's 手动选择: a dialog on a thread of its own (as `pick_replay`), starting in the install in use. One at a time.
     fn pick_game(&mut self) {
         let Some((post, waker)) = self.post.clone() else { return };
-        let (owner, lang, folder) = (dialog::owner(), self.view.prefs.lang, self.in_use().map(|i| self.games[i].path.clone()));
+        if self.picking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (owner, lang, folder, picking) = (dialog::owner(), self.view.prefs.lang, self.in_use().map(|i| self.games[i].path.clone()), self.picking.clone());
         std::thread::spawn(move || {
             crate::lang::set(lang);
             if let Some(dir) = dialog::pick_folder(owner, folder) {
                 let _ = post.send(News::GameDir(dir));
                 waker.wake();
             }
+            picking.store(false, Ordering::Release);
         });
     }
 
@@ -318,6 +378,12 @@ impl Radar {
     /// The install the server follows.
     fn in_use(&self) -> Option<usize> {
         self.chosen().or((!self.games.is_empty()).then_some(0))
+    }
+
+    /// A click on install `i` in 设置 (re)starts the window's server when it moves to another install, or when the server
+    /// is not `running`: the row in use clicked again was the player's way to wake it, and did nothing (2026-12-18).
+    fn serves_on_pick(&self, i: usize, running: bool) -> bool {
+        self.own && (self.in_use() != Some(i) || !running)
     }
 
     /// Once, at the first start of the version that mended the friends mod (user, 2026-12-18: "下次更新时自动去玩家的每个
@@ -389,6 +455,17 @@ impl Radar {
             scrubbing: false,
             release: None,
             owed: false,
+            hinted: None,
+            hint_at: None,
+            hint_from: None,
+            #[cfg(test)]
+            checks: 0,
+            #[cfg(test)]
+            check_hook: false,
+            #[cfg(test)]
+            restarts: 0,
+            #[cfg(test)]
+            restart_ok: true,
             counting: Vec::new(),
             sevens: Default::default(),
             asking: Default::default(),
@@ -399,6 +476,7 @@ impl Radar {
             games: Vec::new(),
             game_rows: Vec::new(),
             game_pick: String::new(),
+            picking: Arc::default(),
             friends: (None, 0.0),
             mod_in: false,
             drop_failed: false,
@@ -412,6 +490,17 @@ impl Radar {
             contacts: String::new(),
             found: Vec::new(),
             mod_at: String::new(),
+            feedback_open: false,
+            feedback_draft: String::new(),
+            feedback_before_edit: None,
+            feedback_status: FeedbackStatus::Idle,
+            feedback_remaining: radar_core::feedback::DAILY_LIMIT,
+            feedback_quota_day: String::new(),
+            feedback_day_checked: f64::NEG_INFINITY,
+            feedback_live: std::sync::Arc::default(),
+            feedback_hwnd: Arc::default(),
+            feedback_seq: 0,
+            feedback_edit_seq: None,
             marks: Marks::default(),
             pending: None,
             kept: None,
@@ -469,11 +558,72 @@ impl Radar {
         }
     }
 
+    /// Opens the after-update window when upgrading to a version with release notes to show; otherwise marks this
+    /// version seen so the check does not stay pending when there is nothing to show.
+    fn init_news(&mut self, had: bool, running: &str) {
+        if let Some(prev) = after_update(had, &self.saved.seen, running) {
+            self.view.news = Some(prev);
+            self.view.fold = u64::MAX;
+            self.view.log = Scroll::default();
+            let entries = view::news_entries(prev, running);
+            self.fetch(move |_| crate::news::fetch(&entries, &crate::news::dir()).then_some(News::Pictures));
+        } else {
+            // left by a window that was not closed with 知道了
+            crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir());
+            if self.saved.seen != running {
+                self.saved.seen = running.into();
+                self.save();
+            }
+        }
+    }
+
+    /// Opens the before-update window with only the newest release expanded and the list at top.
+    fn ask_update(&mut self) {
+        self.owed = false;
+        self.view.update = Update::Asking;
+        self.view.fold = 1;
+        self.view.log = Scroll::default();
+    }
+
+    fn can_check(&self) -> bool {
+        !matches!(self.view.update, Update::Checking | Update::Asking | Update::Loading(_) | Update::Waiting(_) | Update::Broken(update::STUCK) | Update::Failed(update::STUCK))
+    }
+
+    /// Whether the server's word that `v` is out (`News::Hint`) is looked into: as at a start (the signature decides),
+    /// only with 自动更新 on, only for a version above any told before and above the one found already, and at most
+    /// once every `HINT_GAP`, so that a server telling one thing and another cannot set the lines asked over
+    #[cfg(test)]
+    fn hint_wanted(&self, v: &str) -> bool {
+        self.hint_wanted_at(v, std::time::Instant::now())
+    }
+
+    /// `now` is the wall's own monotonic clock, not `self.now`: that one stands still while the window is minimized
+    /// or idle, and the hint arrives in `woken` before `tick` moves it (s18-c2).
+    fn hint_wanted_at(&self, v: &str, now: std::time::Instant) -> bool {
+        let found = self.release.as_ref().is_some_and(|(_, r)| !update::newer(v, &r.version));
+        let told = self.hinted.as_deref().is_some_and(|h| !update::newer(v, h));
+        let rested = self.hint_at.is_none_or(|at| now.saturating_duration_since(at) >= HINT_GAP);
+        // a failed update's window (Broken) stays until the user closes it (Gemini review)
+        let broken = matches!(self.view.update, Update::Broken(_));
+        self.view.prefs.update && update::newer(v, update::running()) && !found && !told && rested && !broken && self.can_check()
+    }
+
     /// Looks for a newer release, unless that or an update is under way.
     fn check(&mut self) {
-        if matches!(self.view.update, Update::Checking | Update::Asking | Update::Loading(_)) || self.post.is_none() {
+        if !self.can_check() {
             return;
         }
+        #[cfg(test)]
+        if self.check_hook {
+            self.checks += 1;
+            self.hint_from = None;
+            self.view.update = Update::Checking;
+            return;
+        }
+        if self.post.is_none() {
+            return;
+        }
+        self.hint_from = None;
         self.view.update = Update::Checking;
         self.fetch(|_| Some(News::Checked(update::check())));
     }
@@ -488,6 +638,9 @@ impl Radar {
 
     /// 现在更新: the new exe is fetched, checked and put in this one's place on a thread of its own.
     fn take(&mut self) {
+        if matches!(self.view.update, Update::Loading(_) | Update::Waiting(_) | Update::Broken(update::STUCK) | Update::Failed(update::STUCK)) {
+            return;
+        }
         let (Some((order, r)), Some((post, waker))) = (self.release.clone(), self.post.clone()) else { return };
         self.view.update = Update::Loading(0);
         std::thread::spawn(move || {
@@ -509,10 +662,24 @@ impl Radar {
 
     /// The new exe is in place: this program makes way for it. Its server goes first, the new one needs the port.
     fn restart(&mut self) {
-        crate::stop();
-        if update::restart().is_ok() {
+        self.view.update = Update::Idle;
+        let ok = {
+            #[cfg(test)]
+            {
+                let _: fn() -> std::io::Result<()> = update::restart;
+                self.restarts += 1;
+                self.restart_ok
+            }
+            #[cfg(not(test))]
+            {
+                crate::stop();
+                update::restart().is_ok()
+            }
+        };
+        if ok {
             return self.ops.push(Op::Quit);
         }
+        #[cfg(not(test))]
         if self.own {
             crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
         }
@@ -574,15 +741,21 @@ impl Radar {
     }
 
     fn go(&mut self, tab: Tab) {
+        self.dismiss_feedback_input();
+        // a page change still leaving (a row clicked just before) is dropped: this one is the latest
+        (self.pending, self.marks.leave) = (None, None);
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings | Tab::Notebook | Tab::Help) {
             (self.opened, self.playback) = (None, None);
+        }
+        if tab == Tab::Help {
+            self.refresh_feedback_quota();
         }
         if tab == Tab::Settings && self.post.is_some() {
             self.relist(); // an install added or removed while the window was open
         }
         if matches!(tab, Tab::Stats | Tab::History) {
             // what was read before stays on show until the new answers are here
-            self.fetch(|port| Some(News::History(get::<Vec<Past>>(port, "/history").unwrap_or_default().into_iter().map(Past::settled).collect())));
+            self.fetch(|port| get::<Vec<Past>>(port, "/history").map(|h| News::History(h.into_iter().map(Past::settled).collect())));
             self.marks.grow = Some(self.now);
         }
         if matches!(tab, Tab::Stats | Tab::History | Tab::Settings) {
@@ -713,9 +886,55 @@ impl Radar {
         self.marks.flash = Some(self.now);
     }
 
+    /// Active mode's summary for the current account (as shown on 战绩).
+    fn active_summary(&self) -> Option<&recent::Summary> {
+        let g = self.recent.as_ref()?;
+        let mode = view::active_mode(self.view.mode, &view::stats_mode_segments(&g.answer));
+        g.answer.summary_for(mode.key())
+    }
+
+    /// Mode actually highlighted on the current page (accounting for per-page fallback).
+    fn shown_mode(&self) -> recent::BattleMode {
+        match self.view.tab {
+            Tab::Stats => self.recent.as_ref().map_or(self.view.mode, |g| view::active_mode(self.view.mode, &view::stats_mode_segments(&g.answer))),
+            Tab::History => view::active_mode(self.view.mode, &view::mode_segments(&self.lists())),
+            _ => self.view.mode,
+        }
+    }
+
+    /// Switches the session-only mode shared by 战绩 and 历史.
+    fn set_mode(&mut self, mode: recent::BattleMode) {
+        if self.view.mode == mode {
+            return;
+        }
+        self.view.mode = mode;
+        (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
+        (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
+        self.view.stats.open = [false; 2];
+        self.view.stats.flash = None;
+        if mode == recent::BattleMode::Clan && matches!(self.view.stats.sort, Some((recent::By::Pr, _))) {
+            self.view.stats.sort = None;
+        }
+        (self.marks.out, self.marks.marker, self.marks.enter) = (None, None, None);
+        self.marks.grow = Some(self.now);
+    }
+
+    /// Falls back to a mode with battles when the current account has none in `self.view.mode`.
+    fn sync_mode(&mut self) {
+        let hist = view::mode_segments(&self.lists());
+        let stats = self.recent.as_ref().map_or_else(Vec::new, |g| view::stats_mode_segments(&g.answer));
+        if hist.iter().any(|(m, _)| *m == self.view.mode) || stats.iter().any(|(m, _)| *m == self.view.mode) {
+            return;
+        }
+        let next = view::active_mode(self.view.mode, if !hist.is_empty() { &hist } else { &stats });
+        if next != self.view.mode {
+            self.set_mode(next);
+        }
+    }
+
     /// The rows of the day list, top down: the total, then the days newest first.
     fn day_index(&self, day: Option<Day>) -> f32 {
-        let days = self.recent.as_ref().map(|g| g.answer.summary.days.keys().rev().map(|k| Day::of(k)).collect::<Vec<_>>()).unwrap_or_default();
+        let days = self.active_summary().map(|s| s.days.keys().rev().map(|k| Day::of(k)).collect::<Vec<_>>()).unwrap_or_default();
         day.and_then(|d| days.iter().position(|k| *k == d)).map_or(0.0, |i| i as f32 + 1.0)
     }
 
@@ -772,8 +991,8 @@ impl Radar {
 
     fn click(&mut self, hit: Hit) {
         match hit {
-            // explorer hands a URL to the default browser (as 打开 GitHub)
-            Hit::Figs => drop(std::process::Command::new("explorer").arg(format!("http://127.0.0.1:{}/layout", self.port)).spawn()),
+            // explorer hands a URL to the default browser (as 打开 GitHub); the page saves with the server's key
+            Hit::Figs => drop(std::process::Command::new("explorer").arg(format!("http://127.0.0.1:{}/layout?key={}&lang={}", self.port, local_key(), self.view.prefs.lang.code())).spawn()),
             Hit::Tab(tab @ (Tab::Stats | Tab::History)) if tab != self.view.tab || self.opened.is_some() => self.leave(Go::Tab(tab), if self.opened.is_some() { -1.0 } else { 1.0 }),
             Hit::Tab(tab) => self.go(tab),
             Hit::Player(enemy, row) => {
@@ -816,6 +1035,11 @@ impl Radar {
                 }
             }
             Hit::Sort(by) => self.view.stats.sort = recent::next_sort(self.view.stats.sort, by),
+            Hit::Mode(mode) => {
+                if self.shown_mode() != mode {
+                    self.set_mode(mode);
+                }
+            }
             Hit::Reload => {
                 let acc = self.account;
                 self.fetch(move |port| Some(get_recent(port, acc)));
@@ -873,29 +1097,68 @@ impl Radar {
             }
             Hit::Export => self.back_up(false),
             Hit::ImportData => self.back_up(true),
-            Hit::Check if self.view.update == Update::Found => self.view.update = Update::Asking,
+            Hit::Check if self.view.update == Update::Found => self.ask_update(),
             Hit::Check => self.check(),
             Hit::UpdateNow => self.take(),
-            // asked again at the next start; until then 设置 still has it
-            Hit::UpdateLater => self.view.update = Update::Found,
+            Hit::UpdateLater => {
+                // a failed or swapped update stays Failed on 知道了 (no 有新版 badge, manual link stays);
+                // a deferred restart closes its notice; 稍后 on the before-update dialog leaves it Found
+                self.view.update = match self.view.update {
+                    Update::Broken(why) => Update::Failed(why),
+                    Update::Waiting(_) => Update::Waiting(false),
+                    _ => Update::Found,
+                };
+                if self.view.news.is_some() {
+                    self.view.fold = u64::MAX;
+                    self.view.log = Scroll::default();
+                }
+            }
+            Hit::Release(i) if i < 64 => self.view.fold ^= 1u64 << i,
+            Hit::Release(_) => {}
+            Hit::FoldAll => {
+                let n = if self.view.update == Update::Asking && let Some((_, r)) = &self.release {
+                    view::before_entries(r, update::running()).len()
+                } else if let Some(prev) = self.view.news {
+                    view::news_entries(prev, update::running()).len()
+                } else {
+                    0
+                };
+                let mask = if n >= 64 { u64::MAX } else { (1u64 << n).wrapping_sub(1) };
+                self.view.fold = if n > 0 && (self.view.fold & mask) == mask { 0 } else { mask };
+            }
+            Hit::Releases => drop(std::process::Command::new("explorer").arg("https://github.com/Simohara/potato-radar/releases").spawn()),
+            Hit::Seen => {
+                self.view.news = None;
+                self.view.log = Scroll::default();
+                crate::news::stop();
+                crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir());
+                let running = update::running();
+                if self.saved.seen != running {
+                    self.saved.seen = running.into();
+                    self.save();
+                }
+            }
             Hit::Told => (self.view.told, self.view.purged) = (false, false),
             // the server held back what goes to the author's server till now: started again with what was chosen
             Hit::Shared => {
                 (self.view.share_ask, self.view.prefs.share_asked) = (false, true);
                 self.save();
-                // the first start: to 设置, where the switches and the unread replays are (user, 2026-12-17: "冷启动时自动跳转到设置提示一下")
-                self.go(Tab::Settings);
                 if self.own && (self.view.prefs.relay || self.view.prefs.stats) {
                     crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
                     self.live = Model::default();
                 }
+                // the first start: to 设置, where the switches and the unread replays are (user, 2026-12-17: "冷启动时自动跳转到设置提示一下");
+                // after the restart, so that its /recent goes to the server started again
+                self.go(Tab::Settings);
             }
-            Hit::Game(i) if i < self.games.len() && self.chosen() != Some(i) => {
-                let moved = self.in_use() != Some(i);
-                self.saved.game = Some(self.games[i].path.clone());
-                self.save();
-                self.friends_mod();
-                if moved && self.own {
+            Hit::Game(i) if i < self.games.len() => {
+                let serves = self.serves_on_pick(i, crate::running());
+                if self.chosen() != Some(i) {
+                    self.saved.game = Some(self.games[i].path.clone());
+                    self.save();
+                    self.friends_mod();
+                }
+                if serves {
                     crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
                     self.live = Model::default();
                 }
@@ -923,11 +1186,13 @@ impl Radar {
                     self.note(&account, &name, |n, now| tag.into_iter().for_each(|t| n.toggle(&account, &name, &t, now)));
                 }
             }
-            Hit::NoteDel(i) => {
+            // not while a line's box is open: its edit comes back by index, which a delete would shift onto the next line
+            Hit::NoteDel(i) if !self.noting.load(Ordering::Acquire) => {
                 if let Some((account, name, _)) = self.noted() {
                     self.note(&account, &name, |n, now| n.edit(&account, &name, i, "", now));
                 }
             }
+            Hit::NoteDel(_) => {}
             Hit::NoteMake | Hit::NoteAdd | Hit::NoteEdit(_) => self.type_note(hit),
             Hit::NoteAll => self.view.note_all = !self.view.note_all,
             Hit::Book(sec, account) => {
@@ -971,6 +1236,32 @@ impl Radar {
             }
             Hit::Contacts => self.contacts(),
             Hit::Help(i) => self.view.help = if self.view.help == Some(i) { None } else { Some(i) },
+            Hit::Feedback if self.view.prefs.share_asked => {
+                self.feedback_open = !self.feedback_open;
+                if self.feedback_open {
+                    self.refresh_feedback_quota();
+                    if self.feedback_remaining == 0 && matches!(self.feedback_status, FeedbackStatus::Idle) {
+                        self.feedback_status = FeedbackStatus::OverQuota;
+                    }
+                } else {
+                    self.dismiss_feedback_input();
+                }
+            }
+            Hit::Feedback => {}
+            Hit::FeedbackInput => self.open_feedback_input(),
+            Hit::FeedbackSend => self.submit_feedback(),
+            Hit::FeedbackCancel => {
+                self.dismiss_feedback_input();
+                self.feedback_seq = self.feedback_seq.wrapping_add(1);
+                self.feedback_before_edit = None;
+                if let Ok(mut live) = self.feedback_live.lock() {
+                    *live = None;
+                }
+                self.feedback_open = false;
+                if matches!(self.feedback_status, FeedbackStatus::Failed(_)) {
+                    self.feedback_status = FeedbackStatus::Idle;
+                }
+            }
             // a bit of `pick` each, for the 32 listed (Gemini's second review: unguarded)
             Hit::Group(i) if i < 32 => self.view.pick ^= 1 << i,
             Hit::Group(_) => {}
@@ -1040,7 +1331,7 @@ impl Radar {
                     self.contacts = crate::lang::t("没装 mod，没导入").into_owned();
                 }
             }
-            Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar => {}
+            Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar | Hit::LogBar => {}
         }
     }
 
@@ -1048,7 +1339,7 @@ impl Radar {
     /// battle a line written now is written in (his map and ship, when he is in the one on show).
     fn noted(&self) -> Option<(String, String, Place)> {
         let b = self.model().battle.as_ref();
-        let place = |p: &crate::battle::Player| Place { map: b.map_or_else(String::new, |b| b.map.clone()), ship: p.ship.id.clone(), ship_name: p.ship.name.clone() };
+        let place = |p: &crate::battle::Player| Place { map: b.map_or_else(String::new, |b| b.map.clone()), ship: p.ship.id.clone(), ship_name: p.ship.name.clone(), lesta: p.ship.lesta };
         if self.view.tab == Tab::Notebook {
             let account = self.book.as_ref()?.1;
             let name = self.notes.get(&account.to_string()).map(|n| n.name.clone()).unwrap_or_default();
@@ -1151,6 +1442,8 @@ impl Radar {
             return;
         }
         let dir = radar_core::data::dir();
+        // the notes are changed all the same when the lock cannot be had: the user's edit is not dropped for it
+        let _lock = Notes::lock(&dir).inspect_err(|e| eprintln!("player notes not locked ({account} {name}): {e}"));
         match Notes::read(&dir) {
             Ok(mut notes) => {
                 f(&mut notes, now);
@@ -1186,22 +1479,122 @@ impl Radar {
         }
         let (owner, scale, noting) = (dialog::owner(), self.view.scale.max(1.0), self.noting.clone());
         std::thread::spawn(move || {
-            if let Some(typed) = input::ask(owner, at, scale, &text, max).filter(|t| *t != text) {
-                let _ = post.send(News::Noted(account, name, what, typed));
-                waker.wake();
-            }
-            noting.store(false, Ordering::Release);
+            let got = input::ask(owner, at, scale, &text, max);
+            finish_note(&post, || waker.wake(), &noting, account, name, what, &text, got);
         });
+    }
+
+    fn dismiss_feedback_input(&self) {
+        input::dismiss_multiline(&self.feedback_hwnd);
+    }
+
+    fn apply_feedback_quota(&mut self, remaining: usize) {
+        self.feedback_remaining = remaining;
+        if remaining > 0 && matches!(self.feedback_status, FeedbackStatus::OverQuota) {
+            self.feedback_status = FeedbackStatus::Idle;
+        }
+    }
+
+    fn refresh_feedback_quota_for_day(&mut self, data_dir: &std::path::Path, today: &str) {
+        self.feedback_quota_day.clear();
+        self.feedback_quota_day.push_str(today);
+        self.feedback_day_checked = self.now;
+        let remaining = radar_core::feedback::quota_remaining(data_dir, today);
+        self.apply_feedback_quota(remaining);
+    }
+
+    fn refresh_feedback_quota(&mut self) {
+        let today = local_today();
+        self.refresh_feedback_quota_for_day(&radar_core::data::dir(), &today);
+    }
+
+    fn check_feedback_day_rollover(&mut self, now: f64, data_dir: &std::path::Path, today: &str) {
+        if self.view.tab == Tab::Help && self.feedback_open && now - self.feedback_day_checked >= 5.0 {
+            self.feedback_day_checked = now;
+            if self.feedback_quota_day != today {
+                self.refresh_feedback_quota_for_day(data_dir, today);
+            }
+        }
+    }
+
+    fn begin_feedback_edit(&mut self) -> (u64, String) {
+        self.feedback_seq = self.feedback_seq.wrapping_add(1);
+        let seq = self.feedback_seq;
+        self.feedback_edit_seq = Some(seq);
+        input::arm_multiline(&self.feedback_hwnd);
+        let draft = self.feedback_draft.clone();
+        self.feedback_before_edit = Some((draft.clone(), self.feedback_status.clone()));
+        if let Ok(mut live) = self.feedback_live.lock() {
+            *live = Some(draft.clone());
+        }
+        (seq, draft)
+    }
+
+    fn open_feedback_input(&mut self) {
+        if matches!(self.feedback_status, FeedbackStatus::Sending) {
+            return;
+        }
+        let Some((post, waker)) = self.post.clone() else { return };
+        let Some(at) = self.hits.borrow().iter().find(|h| h.1 == Hit::FeedbackInput).map(|h| h.0) else { return };
+        if self.noting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (seq, draft) = self.begin_feedback_edit();
+        let (owner, scale, noting, live, hwnd_slot) = (dialog::owner(), self.view.scale.max(1.0), self.noting.clone(), self.feedback_live.clone(), self.feedback_hwnd.clone());
+        let (post_live, waker_live) = (post.clone(), waker);
+        std::thread::spawn(move || {
+            let outcome = input::ask_multiline(owner, at, scale, &draft, radar_core::feedback::MAX_CHARS, live, hwnd_slot, move |text| {
+                let _ = post_live.send(News::FeedbackLive { seq, text });
+                waker_live.wake();
+            });
+            finish_feedback_edit(&post, || waker.wake(), &noting, seq, outcome);
+        });
+    }
+
+    fn submit_feedback(&mut self) {
+        if !self.view.prefs.share_asked || matches!(self.feedback_status, FeedbackStatus::Sending) {
+            return;
+        }
+        self.dismiss_feedback_input();
+        self.feedback_before_edit = None;
+        if let Ok(mut live) = self.feedback_live.lock()
+            && let Some(text) = live.take()
+        {
+            self.feedback_draft = text;
+        }
+        self.refresh_feedback_quota();
+        if self.feedback_remaining == 0 {
+            self.feedback_status = FeedbackStatus::OverQuota;
+            return;
+        }
+        let Ok(normalized) = radar_core::feedback::normalize_text(&self.feedback_draft) else {
+            if !self.feedback_draft.trim().is_empty() {
+                self.feedback_status = FeedbackStatus::Failed("输入超 500 字或 30 行".into());
+            }
+            return;
+        };
+        self.feedback_seq = self.feedback_seq.wrapping_add(1);
+        self.feedback_status = FeedbackStatus::Sending;
+        let ui_lang = match self.view.prefs.lang {
+            Lang::Zh => "zh",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+            Lang::Tw => "tw",
+        };
+        let ship_name_lang = if self.view.prefs.zh { "zh" } else { "en" };
+        let app_version = crate::update::running();
+        self.fetch(move |port| Some(send_feedback(port, &normalized, app_version, ui_lang, ship_name_lang)));
     }
 
     /// What a scroll bar moves.
     fn scroll(&mut self, bar: Hit) -> Option<(&mut Scroll, Bar)> {
-        let [pane, list, rows, ships] = self.bars.get();
+        let [pane, list, rows, ships, log] = self.bars.get();
         match bar {
             Hit::PaneBar => Some((&mut self.view.pane, pane?)),
             Hit::ListBar => Some((&mut self.view.list, list?)),
             Hit::RowsBar => Some((&mut self.view.stats.rows, rows?)),
             Hit::ShipsBar => Some((&mut self.view.stats.ships, ships?)),
+            Hit::LogBar => Some((&mut self.view.log, log?)),
             _ => None,
         }
     }
@@ -1243,8 +1636,8 @@ impl Radar {
         if s.shown == s.day || self.marks.out.is_some_and(|t| now - t < FADE) {
             return;
         }
-        if let Some(g) = &self.recent {
-            let card = |d: Option<Day>| d.and_then(|d| g.answer.summary.days.get(d.as_str())).or(g.answer.summary.periods.get("7d").and_then(Option::as_ref));
+        if let Some(sum) = self.active_summary() {
+            let card = |d: Option<Day>| d.and_then(|d| sum.days.get(d.as_str())).or(sum.periods.get("7d").and_then(Option::as_ref));
             if let Some(old) = card(s.shown) {
                 self.view.fx.from = view::stats::numbers(&old.total);
             }
@@ -1266,7 +1659,13 @@ impl Radar {
             None
         }
         .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|_| self.view.prefs.streamer), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref() }
+        let feedback = (self.view.tab == Tab::Help).then_some(FeedbackView {
+            open: self.feedback_open,
+            draft: &self.feedback_draft,
+            remaining: self.feedback_remaining,
+            status: &self.feedback_status,
+        });
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|_| self.view.prefs.streamer), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
     }
 
     fn cycle_account(&mut self) {
@@ -1286,6 +1685,20 @@ impl Radar {
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.fetch(move |port| Some(get_recent(port, Some(next))));
     }
+}
+
+/// Whether the first start of a newer version should open the after-update window, and with which previous version.
+fn after_update(had: bool, seen: &str, running: &str) -> Option<&'static str> {
+    if !had {
+        return None;
+    }
+    if !seen.is_empty() && !update::newer(running, seen) {
+        return None;
+    }
+    if view::news_entries(seen, running).is_empty() {
+        return None;
+    }
+    Some(if seen.is_empty() { "" } else { Box::leak(seen.to_owned().into_boxed_str()) })
 }
 
 /// Where an install was found and when it was last played; `auto` when the server follows it without being told to.
@@ -1312,16 +1725,19 @@ impl App for Radar {
     type Look = Style;
 
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
+        let moved = size != self.view.size || scale != self.view.scale;
         self.now = now;
         (self.view.size, self.view.scale) = (size, scale);
         self.view.turn = (now / 0.8).fract() as f32;
         self.view.breath = (now / 2.4).fract() as f32;
-        let [pane, list, rows, ships] = self.bars.get();
+        let prev_pane = self.view.pane.offset();
+        let [pane, list, rows, ships, log] = self.bars.get();
         let s = &mut self.view.stats;
-        for (scroll, bar) in [(&mut self.view.pane, pane), (&mut self.view.list, list), (&mut s.rows, rows), (&mut s.ships, ships)] {
+        for (scroll, bar) in [(&mut self.view.pane, pane), (&mut self.view.list, list), (&mut s.rows, rows), (&mut s.ships, ships), (&mut self.view.log, log)] {
             Bar::fit(bar, scroll);
             scroll.tick(now);
         }
+        let pane_moved = (self.view.pane.offset() - prev_pane).abs() > 0.5;
         if let (Some(go), Some(t)) = (self.pending, self.marks.leave)
             && now - t >= LEAVE
         {
@@ -1329,6 +1745,9 @@ impl App for Radar {
             self.arrive(go);
         }
         self.swap_day(now);
+        if self.view.tab == Tab::Help && self.feedback_open && now - self.feedback_day_checked >= 5.0 {
+            self.check_feedback_day_rollover(now, &radar_core::data::dir(), &local_today());
+        }
         // saved from the layout page: on show within a second
         if self.post.is_some() && now - self.layout_looked >= 1.0 {
             self.layout_looked = now;
@@ -1340,7 +1759,12 @@ impl App for Radar {
             self.look_at_friends();
         }
         if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
-            (self.owed, self.view.update) = (false, Update::Asking);
+            self.ask_update();
+        }
+        // any window over the page (the update ones as view/update.rs draws them) takes the floating box away
+        let update_window = matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
+        if moved || pane_moved || self.view.tab != Tab::Help || !self.feedback_open || self.saved.mini || update_window || self.view.news.is_some() || self.view.mod_ask.is_some() || self.view.share_ask || self.view.purged || self.view.told {
+            self.dismiss_feedback_input();
         }
         let on = self.pointer.filter(|_| self.held.is_none()).and_then(|(x, y)| self.told(x, y));
         if on != self.rest.map(|r| r.0) {
@@ -1359,17 +1783,16 @@ impl App for Radar {
     }
 
     fn scene(&self) -> Scene<Style> {
-        let model = self.model();
         let page = if self.saved.mini {
-            view::mini(model, &self.view, self.measure.as_ref())
+            view::mini(&self.live, &self.view, self.measure.as_ref())
         } else {
-            let page = view::page(model, &self.lists(), &self.view, self.measure.as_ref());
+            let page = view::page(self.model(), &self.lists(), &self.view, self.measure.as_ref());
             self.wanted.set(page.wanted.ceil()); // a window half a pixel too low would get a scroll bar
             page
         };
         self.hits.replace(page.hits);
         self.tips.replace(page.tips);
-        self.bars.set([page.pane, page.list, page.rows, page.ships]);
+        self.bars.set([page.pane, page.list, page.rows, page.ships, page.log]);
         self.heights.set(page.heights);
         self.spinning.set(page.spinning);
         page.scene
@@ -1378,7 +1801,7 @@ impl App for Radar {
     fn animating(&self) -> bool {
         let waits = self.view.tip.is_none() && self.rest.is_some_and(|r| r.1.is_finite());
         let s = &self.view.stats;
-        let scrolls = [self.view.pane, self.view.list, s.rows, s.ships].iter().any(Scroll::moving);
+        let scrolls = [self.view.pane, self.view.list, s.rows, s.ships, self.view.log].iter().any(Scroll::moving);
         waits || self.spinning.get() || scrolls || self.view.fx.moving() || self.pending.is_some() || s.shown != s.day
     }
 
@@ -1392,6 +1815,9 @@ impl App for Radar {
                     self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
                     self.review_live(true);
+                    if self.saved.mini {
+                        (self.opened, self.playback) = (None, None);
+                    }
                     if self.opened.is_none() {
                         self.view.open = None;
                     }
@@ -1407,7 +1833,8 @@ impl App for Radar {
                     }
                     self.sevens_in();
                 }
-                News::Frame(f) if f.clock != self.live.clock => {
+                // the first frame is taken whatever its clock (a new battle's may be 0.0, `Model::default`'s clock)
+                News::Frame(f) if self.live.frame.is_none() || f.clock != self.live.clock => {
                     // once when the battle ends, and again when its results are in
                     let news = !self.live.ended || !f.live.players.is_empty();
                     self.live.add(f);
@@ -1419,7 +1846,12 @@ impl App for Radar {
                     self.review_live(news);
                 }
                 News::Frame(_) => {}
-                News::History(list) => self.history = Some(list),
+                News::History(list) => {
+                    self.history = Some(list);
+                    if self.recent.is_some() {
+                        self.sync_mode();
+                    }
+                }
                 // a failed ask keeps what was read before, and says so
                 News::Recent(None) => {
                     if let Some(g) = self.recent.as_mut() {
@@ -1442,6 +1874,7 @@ impl App for Radar {
                         m.brief = answer.battles.get(id).cloned();
                     }
                     self.recent = Some(Got { answer, down: false });
+                    self.sync_mode();
                 }
                 News::Curve(id, curve) => {
                     if let Some(m) = self.opened_as(&id) {
@@ -1464,15 +1897,46 @@ impl App for Radar {
                         self.adopt_settings();
                     }
                 }
-                News::Checked(Ok(Some(found))) => (self.release, self.owed, self.view.update) = (Some(found), true, Update::Found),
-                News::Checked(Ok(None)) => self.view.update = Update::Latest,
-                News::Checked(Err(why)) => self.view.update = Update::Failed(why),
+                News::Checked(_) if matches!(self.view.update, Update::Broken(update::STUCK) | Update::Failed(update::STUCK) | Update::Waiting(_)) => {}
+                News::Checked(Ok(Some(found))) => {
+                    // a look the server's word started that brings no release above the one put off with 稍后: still
+                    // put off (Codex review); any other look offers what it found, as before
+                    let hint_from = self.hint_from.take();
+                    let older = self.release.as_ref().is_some_and(|(_, r)| update::newer(&r.version, &found.1.version));
+                    let held = self.release.as_ref().is_some_and(|(_, r)| !update::newer(&found.1.version, &r.version));
+                    if let (Some(was), true) = (hint_from, held) {
+                        // a stale line answering with the release held already, or an older one: keep the held one,
+                        // its prior update state, and whether its window is owed (s18-c1, s19-c1)
+                        self.view.update = was;
+                    } else {
+                        if !older {
+                            self.release = Some(found);
+                        }
+                        (self.owed, self.view.update) = (true, Update::Found);
+                    }
+                }
+                // a look the server's word started that fails or finds nothing leaves things as they were
+                News::Checked(Ok(None)) => self.view.update = self.hint_from.take().unwrap_or(Update::Latest),
+                News::Checked(Err(why)) => self.view.update = self.hint_from.take().unwrap_or(Update::Failed(why)),
                 News::Loaded(got) => self.view.update = Update::Loading(got),
                 News::Counted(id, true) => {
                     self.saved.counted.push(id);
                     self.save();
                 }
                 News::Counted(_, false) => {}
+                News::Hint(v) => {
+                    let now = std::time::Instant::now();
+                    if self.hint_wanted_at(&v, now) {
+                        let was = self.view.update;
+                        (self.hinted, self.hint_at) = (Some(v), Some(now));
+                        self.check();
+                        self.hint_from = (self.view.update == Update::Checking).then_some(was);
+                    }
+                }
+                // the window was closed before they came: they go at once, not at the next start
+                News::Pictures if self.view.news.is_none() => crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir()),
+                News::Pictures => {}
+                News::Taken(Ok(())) if self.fighting() => self.view.update = Update::Waiting(true),
                 News::Taken(Ok(())) => self.restart(),
                 News::Taken(Err(why)) => self.view.update = Update::Broken(why),
                 News::Review(id, review) => {
@@ -1489,17 +1953,96 @@ impl App for Radar {
                 }
                 News::Replay(Err(why)) => self.replay = why,
                 News::GameDir(dir) => self.take_game(dir),
-                News::Noted(account, name, what, typed) => self.note(&account, &name, |n, now| match what {
-                    Typed::Tag => n.make(&account, &name, &typed, now),
-                    Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
-                    Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
-                }),
+                News::Noted(account, name, what, typed) => {
+                    self.noting.store(false, Ordering::Release);
+                    self.pressed = None;
+                    self.note(&account, &name, |n, now| match what {
+                        Typed::Tag => n.make(&account, &name, &typed, now),
+                        Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
+                        Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
+                    });
+                }
                 News::Swings(Some(id), swings) => {
                     if let Some(m) = self.opened_as(&id) {
                         m.swings = swings;
                     }
                 }
+                News::FeedbackLive { seq, text } => {
+                    if seq == self.feedback_seq {
+                        self.feedback_draft = text;
+                        if matches!(self.feedback_status, FeedbackStatus::Sent(_) | FeedbackStatus::Failed(_)) {
+                            self.feedback_status = FeedbackStatus::Idle;
+                        }
+                    }
+                }
+                News::FeedbackEdited { seq, text, send } => {
+                    if self.feedback_edit_seq == Some(seq) {
+                        self.feedback_edit_seq = None;
+                        self.noting.store(false, Ordering::Release);
+                        if self.pressed == Some(Hit::FeedbackInput) {
+                            self.pressed = None;
+                        }
+                    }
+                    if seq == self.feedback_seq {
+                        self.feedback_before_edit = None;
+                        if let Ok(mut live) = self.feedback_live.lock() {
+                            *live = None;
+                        }
+                        self.feedback_draft = text;
+                        if matches!(self.feedback_status, FeedbackStatus::Sent(_) | FeedbackStatus::Failed(_)) {
+                            self.feedback_status = FeedbackStatus::Idle;
+                        }
+                        if send {
+                            self.submit_feedback();
+                        }
+                    }
+                }
+                News::FeedbackCanceled { seq } => {
+                    if self.feedback_edit_seq == Some(seq) {
+                        self.feedback_edit_seq = None;
+                        self.noting.store(false, Ordering::Release);
+                        if self.pressed == Some(Hit::FeedbackInput) {
+                            self.pressed = None;
+                        }
+                    }
+                    if seq == self.feedback_seq {
+                        if let Ok(mut live) = self.feedback_live.lock() {
+                            *live = None;
+                        }
+                        if let Some((draft, status)) = self.feedback_before_edit.take() {
+                            self.feedback_draft = draft;
+                            self.feedback_status = status;
+                        }
+                    }
+                }
+                News::FeedbackDone(reply) => {
+                    self.feedback_before_edit = None;
+                    match reply {
+                        FeedbackReply::Sent { id, remaining } => {
+                            self.feedback_draft.clear();
+                            self.feedback_remaining = remaining;
+                            self.feedback_quota_day = local_today();
+                            self.feedback_day_checked = self.now;
+                            self.feedback_status = FeedbackStatus::Sent(id);
+                        }
+                        FeedbackReply::Quota => {
+                            self.feedback_remaining = 0;
+                            self.feedback_quota_day = local_today();
+                            self.feedback_day_checked = self.now;
+                            self.feedback_status = FeedbackStatus::OverQuota;
+                        }
+                        FeedbackReply::Failed(reason) => {
+                            self.feedback_status = FeedbackStatus::Failed(reason);
+                        }
+                    }
+                }
             }
+        }
+        // the new exe waits for this battle's end: seen in its frames, which come here also while minimized (no tick
+        // then). A battle cleared from the page (a setting that restarts the server, another game) is not over:
+        // it is waited for again (Codex review)
+        if matches!(self.view.update, Update::Waiting(_)) && self.live.battle.is_some() && self.live.ended {
+            self.restart();
         }
         self.count();
     }
@@ -1539,14 +2082,22 @@ impl App for Radar {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
-        let [pane, list, rows, ships] = self.bars.get();
+        let [pane, list, rows, ships, log] = self.bars.get();
         let h = self.view.size.1;
         let on = |b: Option<Bar>| b.is_some_and(|b| b.area.contains(x, y));
+        if (self.view.update == Update::Asking && self.release.is_some()) || self.view.news.is_some() {
+            if on(log) {
+                Bar::fit(log, &mut self.view.log);
+                self.view.log.wheel(notches);
+            }
+            return;
+        }
         // a folded table takes the wheel only while all of it is in sight, and gives it to the page at its end
         let whole = |b: Option<Bar>| b.is_some_and(|b| b.area.y >= 52.5 && b.area.bottom() <= h + 0.5);
         let s = &mut self.view.stats;
         let taken = (on(rows) && whole(rows) && s.rows.wheel(notches)) || (on(ships) && whole(ships) && s.ships.wheel(notches)) || (on(list) && self.view.list.wheel(notches));
         if !taken && on(pane) {
+            self.dismiss_feedback_input();
             self.view.pane.wheel(notches);
         }
     }
@@ -1571,4 +2122,10 @@ impl App for Radar {
         }
         ops
     }
+}
+
+fn local_today() -> String {
+    // SAFETY: GetLocalTime has no preconditions.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
 }

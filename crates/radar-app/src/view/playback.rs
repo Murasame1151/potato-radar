@@ -24,8 +24,16 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let at_y = |q: f64| r.y + (1.0 - q) as f32 * r.h;
     pen.item(Kind::Line { points: vec![(r.x, at_y(0.5)), (r.right(), at_y(0.5))], width: 1.0, color: Color { a: 0.6, ..DEAD }, dash: Some((4.0, 4.0)) });
     let points = |keep: &dyn Fn(f64) -> bool| p.curve.iter().filter(|(s, _)| keep(*s)).map(|(s, q)| (at_x(*s), at_y(*q))).collect::<Vec<_>>();
-    pen.item(Kind::Line { points: points(&|s| s >= p.at), width: 2.0, color: AHEAD, dash: None });
-    pen.item(Kind::Line { points: points(&|s| s <= p.at), width: 2.0, color: INK, dash: None });
+    let (mut ahead, mut past) = (points(&|s| s >= p.at), points(&|s| s <= p.at));
+    // the curve at the playhead, between the samples either side: both lines end there, so they meet
+    if let Some(w) = p.curve.windows(2).find(|w| w[0].0 <= p.at && p.at <= w[1].0) {
+        let t = if w[1].0 > w[0].0 { (p.at - w[0].0) / (w[1].0 - w[0].0) } else { 0.0 };
+        let here = (at_x(p.at), at_y(w[0].1 + (w[1].1 - w[0].1) * t));
+        ahead.insert(0, here);
+        past.push(here);
+    }
+    pen.item(Kind::Line { points: ahead, width: 2.0, color: AHEAD, dash: None });
+    pen.item(Kind::Line { points: past, width: 2.0, color: INK, dash: None });
     let x = at_x(p.at);
     pen.fill(x - 1.0, r.y - 6.0, 2.0, r.h + 10.0, 0.0, GOLD);
     pen.fill(x - 5.0, r.y - 12.0, 10.0, 10.0, 5.0, GOLD);
@@ -85,7 +93,8 @@ fn why(s: &Swing, b: &Battle, zh: bool) -> String {
     if s.causes.is_empty() {
         return "原因不明".into();
     }
-    s.causes.iter().map(|c| focus::cause(c, b, zh)).collect::<Vec<_>>().join(" · ")
+    // each worded on its own: the whole line read `{letter}点{}` across the " · " ("Cap A Cap being capped by enemy · B…")
+    s.causes.iter().map(|c| crate::lang::t(&focus::cause(c, b, zh)).into_owned()).collect::<Vec<_>>().join(" · ")
 }
 
 #[cfg(test)]
@@ -107,6 +116,34 @@ mod tests {
         let said = crate::lang::t(&both).into_owned();
         crate::lang::set(crate::lang::Lang::Zh);
         assert!(!said.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{both} -> {said}");
+        // a capture starting or stopping is named, not 原因不明 (20261218_194019 at 10:32)
+        let capture = |ally: Option<bool>| why(&swing(0.45, 0.23, vec![Cause { ally, ..cause("capture", Some(0), None) }]), &b, true);
+        assert_eq!([capture(Some(false)), capture(Some(true)), capture(None)], ["A点敌方开始占", "A点我方开始占", "A点没人占了"]);
+        // two zones in one line: each said on its own, `{letter}点{}` not spread over the " · " (Gemini, 2026-12-19:
+        // "Cap A Cap being capped by enemy · B being capped by enemy")
+        let two = |first: Cause| why(&swing(0.45, 0.23, vec![first, Cause { ally: Some(false), ..cause("capture", Some(1), None) }]), &b, true);
+        crate::lang::set(crate::lang::Lang::En);
+        let said = [Cause { ally: Some(false), ..cause("capture", Some(0), None) }, cause("zone", Some(0), Some("enemy")), cause("pick", None, None)].map(|c| crate::lang::t(&two(c)).into_owned());
+        crate::lang::set(crate::lang::Lang::Zh);
+        assert_eq!(said, ["Cap A being capped by enemy · Cap B being capped by enemy", "Cap A taken by enemy · Cap B being capped by enemy", "Ally took a buff · Cap B being capped by enemy"]);
+        for ally in [Some(false), Some(true), None] {
+            // as 重点 writes a row with a second cause after it
+            for zh in [capture(ally), capture(ally) + " 等"] {
+                let said = |lang| {
+                    crate::lang::set(lang);
+                    let s = crate::lang::t(&zh).into_owned();
+                    crate::lang::set(crate::lang::Lang::Zh);
+                    s
+                };
+                let en = said(crate::lang::Lang::En);
+                assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{zh} -> {en}");
+                // 我方 is written the same in 繁中
+                for (lang, simplified) in [(crate::lang::Lang::Ja, &["开始占", "没人占", "敌方", "我方"][..]), (crate::lang::Lang::Tw, &["开始占", "没人占", "敌方"][..])] {
+                    let s = said(lang);
+                    assert!(!simplified.iter().any(|w| s.contains(w)), "{zh} -> {s}");
+                }
+            }
+        }
     }
 
     /// The chip and 重点 round the two numbers before they subtract: 50.4 -> 58.6 is 50→59%, +9 on both.

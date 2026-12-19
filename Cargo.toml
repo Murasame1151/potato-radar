@@ -9,6 +9,18 @@ lto = true
 codegen-units = 1
 strip = true
 
+# take three times as long to run without it. Incremental stays on: off, an edit in radar-core rebuilds in 53 s, not 12
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# for the tests that measure speed (`--profile fastrel`): release without the whole-program pass every test program pays
+[profile.fastrel]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

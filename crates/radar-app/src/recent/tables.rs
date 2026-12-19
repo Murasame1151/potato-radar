@@ -29,7 +29,13 @@ pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool) -> DayRow
 }
 /// A day's heading in the history: `26 场 · 19 胜 7 负`, then `DAY_LINK` on the right.
 pub fn day_counts(c: &Card) -> String {
-    format!("{} 场 · {} 胜 {} 负", c.total.battles, c.total.wins, c.total.battles - c.total.wins)
+    let draws = c.rows.iter().filter(|r| r.is_draw()).count() as u32;
+    let losses = c.total.battles.saturating_sub(c.total.wins).saturating_sub(draws);
+    if draws > 0 {
+        format!("{} 场 · {} 胜 {} 负 {} 平", c.total.battles, c.total.wins, losses, draws)
+    } else {
+        format!("{} 场 · {} 胜 {} 负", c.total.battles, c.total.wins, losses)
+    }
 }
 /// user, 2026-12-16: "当日详情"
 pub const DAY_LINK: &str = "当日详情 ›";
@@ -156,6 +162,13 @@ pub fn battle_cols(w: f64, wo: bool) -> Vec<Col> {
         (false, _) => vec![Time, Result, Ship, Tag, Damage, Rank],
     }
 }
+pub fn battle_cols_for(w: f64, wo: bool, mode: BattleMode) -> Vec<Col> {
+    if mode == BattleMode::Clan {
+        vec![Col::Time, Col::Result, Col::Ship, Col::P5, Col::Damage]
+    } else {
+        battle_cols(w, wo)
+    }
+}
 /// The battle picked from the chart.
 pub fn picked_cols(w: f64) -> Vec<Col> {
     use Col::*;
@@ -167,6 +180,13 @@ pub fn hist_cols(w: f64) -> Vec<Col> {
         w if narrow(w) => vec![Time, Ship, Tag, Wo, Margin, P5],
         w if wide(w) => vec![Time, Result, Ship, Tag, Wo, Margin, P5, Damage, Rank],
         _ => vec![Time, Ship, Tag, Wo, Margin, P5, Damage],
+    }
+}
+pub fn hist_cols_for(w: f64, mode: BattleMode) -> Vec<Col> {
+    if mode == BattleMode::Clan {
+        vec![Col::Time, Col::Result, Col::Ship, Col::P5, Col::Damage]
+    } else {
+        hist_cols(w)
     }
 }
 /// Header text: the three chances are spelt out from 641 up. A line sits left of `P5` in the history.
@@ -216,15 +236,42 @@ pub fn cell(b: &Brief, c: Col, ship: &str, narrow: bool) -> String {
         Col::Open => "没记录".into(),
     }
 }
+/// 胜 / 负, 平 for a draw, – where the end is not known yet.
 pub fn result(b: &Brief) -> &'static str {
-    if b.win == 1 { "胜" } else { "负" }
+    if b.win == 1 {
+        "胜"
+    } else if b.unsettled {
+        "–"
+    } else if b.is_draw() {
+        "平"
+    } else {
+        "负"
+    }
 }
 pub fn result_color(b: &Brief) -> u32 {
-    if b.win == 1 { WIN_GREEN } else { LOSS_RED }
+    if b.win == 1 {
+        WIN_GREEN
+    } else if b.unsettled || b.is_draw() {
+        GREY
+    } else {
+        LOSS_RED
+    }
+}
+/// Settled clan battles carry no verdict (`v == ""`), so only treat them as bare when they lack result figures.
+pub fn is_bare(b: &Brief, clan: bool) -> bool {
+    if !b.v.is_empty() {
+        return false;
+    }
+    !(clan || b.mode == "clan")
+        || b.unsettled
+        || (b.damage == 0.0 && b.kills == 0 && b.duration.is_none() && b.xp.is_none() && b.xpw == 0.0)
 }
 /// The app logged it, so it has a page; a row that cannot be opened is grey and has no hover.
 pub fn openable(b: &Brief) -> bool {
-    b.margin.is_some()
+    openable_in(b, false)
+}
+pub fn openable_in(b: &Brief, clan: bool) -> bool {
+    b.margin.is_some() || ((clan || b.mode == "clan") && b.p5.is_some())
 }
 /// A card's battles as the lists show them; the day chart goes the other way, oldest first.
 pub fn newest_first(rows: &[Brief]) -> Vec<&Brief> {

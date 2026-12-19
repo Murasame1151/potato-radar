@@ -29,14 +29,20 @@ fn ask_since(port: u16, request: &str, tag: &str) -> Option<(String, String)> {
 fn exchange(port: u16, request: &str, headers: &str, body: &str, wait: Duration) -> Option<(String, String)> {
     let mut conn = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(1)).ok()?;
     conn.set_read_timeout(Some(wait)).ok()?;
-    // A POST is open to the app's own page only, known by its origin. One write: the server reads the head once.
+    // A POST is open to the app's own page only, known by its origin and the server's key of this run.
     let length = if body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
-    let text = format!("{request} HTTP/1.1\r\n{headers}{length}Host: 127.0.0.1\r\nOrigin: http://tauri.localhost\r\nConnection: close\r\n\r\n{body}");
+    let key = format!("{}: {}\r\n", radar_cli::KEY_HEADER, local_key());
+    let text = format!("{request} HTTP/1.1\r\n{headers}{length}{key}Host: 127.0.0.1\r\nOrigin: http://tauri.localhost\r\nConnection: close\r\n\r\n{body}");
     conn.write_all(text.as_bytes()).ok()?;
     let mut reply = String::new();
     conn.read_to_string(&mut reply).ok()?;
     let (head, body) = reply.split_once("\r\n\r\n")?;
     Some((head.to_string(), body.to_string()))
+}
+
+/// The key the server wrote at its start (`radar_cli::KEY_FILE`): read afresh, a restarted server has a new one.
+pub(super) fn local_key() -> String {
+    std::fs::read_to_string(radar_core::data::dir().join(radar_cli::KEY_FILE)).unwrap_or_default()
 }
 
 /// the row in 设置, and whether 设置 itself came in (`ui`: this machine had none). Waits long: hundreds of battle logs go
@@ -73,6 +79,43 @@ pub(super) fn seven(port: u16, id: String) -> News {
     let answer: Option<serde_json::Value> = answer.filter(|(head, _)| head.starts_with("HTTP/1.1 200")).and_then(|(_, body)| serde_json::from_str(&body).ok());
     let recent = answer.filter(|v| v.get("error").is_none()).and_then(|v| serde_json::from_value(v["recent"].clone()).ok());
     News::Seven(id, recent)
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum FeedbackReply {
+    Sent { id: String, remaining: usize },
+    Quota,
+    Failed(String),
+}
+
+pub(super) const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(super) fn send_feedback(port: u16, text: &str, app_version: &str, ui_lang: &str, ship_name_lang: &str) -> News {
+    let payload = serde_json::json!({
+        "text": text,
+        "app_version": app_version,
+        "ui_lang": ui_lang,
+        "ship_name_lang": ship_name_lang,
+    })
+    .to_string();
+    let answer = exchange(port, "POST /feedback", "", &payload, FEEDBACK_TIMEOUT);
+    let v: Option<serde_json::Value> = answer
+        .filter(|(head, _)| head.starts_with("HTTP/1.1 200"))
+        .and_then(|(_, body)| serde_json::from_str(&body).ok());
+    let reply = match v {
+        None => FeedbackReply::Failed("后台没有回应".into()),
+        Some(v) => {
+            if let Some(id) = v["id"].as_str() {
+                let remaining = v["remaining"].as_u64().map(|n| n as usize).unwrap_or(0);
+                FeedbackReply::Sent { id: id.to_string(), remaining }
+            } else if v["kind"].as_str() == Some("quota") {
+                FeedbackReply::Quota
+            } else {
+                FeedbackReply::Failed(v["error"].as_str().unwrap_or("连不上服务器").to_string())
+            }
+        }
+    };
+    News::FeedbackDone(reply)
 }
 
 /// The server's answer to a backup as the row says it; None: it did not answer.
@@ -127,6 +170,10 @@ pub(super) enum News {
     Taken(Result<(), &'static str>),
     /// 匿名统计: the account, and whether a line took its count.
     Counted(String, bool),
+    /// The newest release as the shared cache told the server (`GET /latest`): a hint to look for an update.
+    Hint(String),
+    /// The pictures of the window after the update are in (`news::fetch`): drawn again with them.
+    Pictures,
     /// Of the battle with this id, the live one once it is over or a past one.
     Review(String, crate::review::Review),
     /// 录像回放: the battle to step through, or why it could not be opened.
@@ -138,6 +185,11 @@ pub(super) enum News {
     Seven(String, Option<Option<crate::battle::Recent>>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
+    /// 帮助和反馈: live typing sync, box closed with draft or Ctrl+Enter send, Esc canceled, or server reply arrived.
+    FeedbackLive { seq: u64, text: String },
+    FeedbackEdited { seq: u64, text: String, send: bool },
+    FeedbackCanceled { seq: u64 },
+    FeedbackDone(FeedbackReply),
 }
 
 /// What 小本本's box was opened for: a tag of the user's own, a new line (written in this battle), or line `n`.
@@ -150,6 +202,8 @@ pub enum Typed {
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.
 const RECENT_EVERY: u32 = 5;
+/// How many looks between two asks for /latest: the shared cache tells it once a battle.
+const LATEST_EVERY: u32 = 10;
 
 /// Follows the server for as long as the window is there, one look a second; /recent every few looks while `recent`
 /// says a page shows it.
@@ -173,6 +227,12 @@ pub(super) fn follow(port: u16, recent: &AtomicBool, account: &AtomicI64, post: 
             if !post(get_recent(port, acc)) {
                 return false;
             }
+        }
+        if n.is_multiple_of(LATEST_EVERY)
+            && let Some(v) = get::<String>(port, "/latest")
+            && !post(News::Hint(v))
+        {
+            return false;
         }
         let Some((text, next_tag)) = ask_since(port, "GET /battle", &tag) else { return true };
         if !text.is_empty() && text != shown {

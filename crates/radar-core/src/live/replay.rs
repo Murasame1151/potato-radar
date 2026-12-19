@@ -8,6 +8,12 @@ use std::path::Path;
 
 const MAGIC: [u8; 4] = [0x12, 0x32, 0x34, 0x11];
 const KEY: [u8; 16] = [0x29, 0xB7, 0xC9, 0x09, 0x38, 0x3F, 0x84, 0x88, 0xFA, 0x98, 0xEC, 0x4E, 0x13, 0x19, 0x79, 0xFB];
+/// Maximum header block count accepted by `decode` (matches `header_account` / `header_info`).
+const MAX_BLOCKS: usize = 64;
+/// Maximum decompressed packet stream size (matches `zip::MAX_ENTRY`; real replays decode to tens of MiB).
+const MAX_STREAM: usize = 256 << 20;
+/// Maximum replay file size read by `decode` (real replays are tens of MiB at most).
+const MAX_FILE: usize = MAX_STREAM;
 
 pub struct Packet<'a> {
     pub kind: u32,
@@ -117,22 +123,67 @@ pub fn owner_account(path: &Path) -> Option<i64> {
 
 /// (arena JSON, packet stream) of a finished replay. Once over, the arena's `matchGroup` is the mode its results say
 pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
-    let b = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
-    let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).context("录像文件不完整");
-    if b.get(..4) != Some(&MAGIC) {
-        bail!("{} 不是对局录像", path.display());
+    let (mut arena, mut stream, results_block) = decode(path)?;
+    if super::lesta::is(&arena) {
+        super::lesta::adapt(&mut arena, &mut stream, results_block.as_deref());
     }
-    let mut off = 8;
-    let mut blocks = Vec::new();
-    for _ in 0..word(4)? {
-        let block = b.get(off + 4..off + 4 + word(off)?).context("录像文件不完整")?;
-        blocks.push(block);
-        off += 4 + block.len();
+    if let Some(results) = results(&stream) {
+        crate::arena::settle_group(&mut arena, &results);
     }
-    let mut arena = serde_json::from_slice(blocks.first().context("录像里没有阵容块")?)?;
+    Ok((arena, stream))
+}
+
+/// (arena JSON, packet stream) as the file holds them: a Lesta replay's packets keep Lesta's numbers, as the game writes
+/// temp.korablireplay (`simulate` feeds `watch`, which renumbers them itself).
+pub fn read_raw(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
+    decode(path).map(|(arena, stream, _)| (arena, stream))
+}
+
+/// The header's arena, the decrypted stream and the header's second block (a Lesta replay's results).
+fn decode(path: &Path) -> Result<(serde_json::Value, Vec<u8>, Option<Vec<u8>>)> {
+    decode_file(path, MAX_FILE, MAX_STREAM)
+}
+
+fn decode_file(path: &Path, max_file: usize, max_stream: usize) -> Result<(serde_json::Value, Vec<u8>, Option<Vec<u8>>)> {
+    let f = std::fs::File::open(path).with_context(|| format!("读取失败: {}", path.display()))?;
+    let mut b = Vec::new();
+    f.take((max_file as u64).saturating_add(1))
+        .read_to_end(&mut b)
+        .with_context(|| format!("读取失败: {}", path.display()))?;
+    if b.len() > max_file {
+        bail!("录像文件超过大小上限: {}", path.display());
+    }
+    decode_bytes(path, &mut b, max_stream)
+}
+
+fn decode_bytes(path: &Path, b: &mut [u8], max_stream: usize) -> Result<(serde_json::Value, Vec<u8>, Option<Vec<u8>>)> {
+    let (arena, results_block, stream_off) = {
+        let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).context("录像文件不完整");
+        if b.get(..4) != Some(&MAGIC) {
+            bail!("{} 不是对局录像", path.display());
+        }
+        let count = word(4)?;
+        if !(1..=MAX_BLOCKS).contains(&count) {
+            bail!("录像头块数量异常: {count}");
+        }
+        let mut off = 8usize;
+        let mut blocks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = word(off)?;
+            let start = off.checked_add(4).context("录像文件不完整")?;
+            let end = start.checked_add(len).context("录像文件不完整")?;
+            let block = b.get(start..end).context("录像文件不完整")?;
+            blocks.push(block);
+            off = end;
+        }
+        let arena: serde_json::Value = serde_json::from_slice(blocks.first().context("录像里没有阵容块")?)?;
+        let results_block = blocks.get(1).map(|blk| blk.to_vec());
+        let stream_off = off.checked_add(8).context("录像文件不完整")?;
+        (arena, results_block, stream_off)
+    };
     // u32 raw size, u32 stream size, then 8-byte Blowfish-ECB blocks, each XORed with the previous plaintext
     let cipher: blowfish::Blowfish = KeyInit::new_from_slice(&KEY).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut data = b.get(off + 8..).context("录像文件不完整")?.to_vec();
+    let data = b.get_mut(stream_off..).context("录像文件不完整")?;
     let mut prev = 0u64;
     for chunk in data.as_chunks_mut::<8>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
@@ -140,14 +191,14 @@ pub fn read(path: &Path) -> Result<(serde_json::Value, Vec<u8>)> {
         *chunk = prev.to_le_bytes();
     }
     let mut stream = Vec::new();
-    flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut stream).context("录像数据流解压失败")?;
-    if super::lesta::is(&arena) {
-        super::lesta::adapt(&mut arena, &mut stream, blocks.get(1).copied());
+    flate2::read::ZlibDecoder::new(&data[..])
+        .take((max_stream as u64).saturating_add(1))
+        .read_to_end(&mut stream)
+        .context("录像数据流解压失败")?;
+    if stream.len() > max_stream {
+        bail!("录像数据流超过大小上限");
     }
-    if let Some(results) = results(&stream) {
-        crate::arena::settle_group(&mut arena, &results);
-    }
-    Ok((arena, stream))
+    Ok((arena, stream, results_block))
 }
 
 /// A replay file of either server, by its extension: WG's `.wowsreplay`, Lesta's `.korablireplay`.
@@ -176,6 +227,23 @@ pub(crate) fn training_room(over: bool) -> Vec<u8> {
     out
 }
 
+/// A minimal finished replay (Lesta header layout, results in block 1, empty stream) for testing `Settler`.
+#[cfg(test)]
+pub(crate) fn with_results(arena: &serde_json::Value, results: &serde_json::Value) -> Vec<u8> {
+    const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];
+    let (arena, results) = (arena.to_string(), results.to_string());
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    for b in [arena.as_bytes(), results.as_bytes(), b"7.123"] {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&EMPTY_STREAM);
+    out
+}
+
 /// The results packet of a finished replay. The client adds it only once the battle is over, even if the player left
 pub fn results(stream: &[u8]) -> Option<serde_json::Value> {
     let mut pos = 0;
@@ -185,7 +253,11 @@ pub fn results(stream: &[u8]) -> Option<serde_json::Value> {
             continue;
         }
         let len = u32::from_le_bytes(p.data[..4].try_into().unwrap()) as usize;
-        return serde_json::from_slice(p.data.get(4..4 + len)?).ok();
+        let mut v: serde_json::Value = serde_json::from_slice(p.data.get(4..4 + len)?).ok()?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove(super::lesta::SIGHTED);
+        }
+        return Some(v);
     }
     None
 }
@@ -196,6 +268,23 @@ pub fn outcome(results: &serde_json::Value) -> Option<(&'static str, u64)> {
     let my_team = results["playersPublicInfo"][results["accountDBID"].to_string().trim_matches('"')][6].as_i64()?;
     let result = if winner == -1 { "draw" } else if winner == my_team { "win" } else { "loss" };
     Some((result, results["commonList"][8].as_f64()? as u64))
+}
+
+/// How a replay without results ended for the recording player, as the game itself kept it (`Decoder::ended`; it was the
+/// is on, or for a client with no definitions in `defs` (`Defs::load`).
+pub fn decoded_outcome(defs: &Path, arena: &serde_json::Value, stream: &[u8]) -> Option<(&'static str, u64)> {
+    let mut f = Follower::new(Decoder::new(super::Defs::load(defs, arena["clientVersionFromXml"].as_str()?).ok()?));
+    f.feed(stream);
+    let (winner, seconds) = f.decoder.ended()?;
+    let mine = f.decoder.me()?.team?;
+    // -1 as the results have a draw: not seen in a replay yet
+    let result = match winner {
+        -1 => "draw",
+        w if w == mine => "win",
+        0 | 1 => "loss",
+        _ => return None,
+    };
+    Some((result, u64::try_from(seconds?).ok()?))
 }
 
 /// (columns of a player's row, the one with his damage) of client 15.11.
@@ -257,9 +346,15 @@ fn xp_column(results: &serde_json::Value) -> Option<usize> {
 /// Account -> battle second he was sunk, None = survived. Also of those sunk after the player had left.
 pub fn final_sunk(results: &serde_json::Value) -> HashMap<i64, Option<i64>> {
     let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
-    // (alive, seconds alive): WG's columns, else Lesta's of client 26.12 (29 random battles: the ships sunk by these are
-    // the ones the decoder saw sunk, in each replay that runs to the end; lesta::tests::real_lesta_replays_decode)
-    let alive = |r: &serde_json::Value| r[21].as_bool().map(|a| (a, 22)).or_else(|| r[29].as_bool().map(|a| (a, 20)));
+    // (alive, seconds alive): the layout table for a known row length, else WG's columns, else Lesta 26.12's
+    // (29 random battles: the ships sunk by these are the ones the decoder saw sunk, in each replay that runs to the end;
+    // lesta::tests::real_lesta_replays_decode)
+    let alive = |r: &serde_json::Value| {
+        if let Some((a, l)) = r.as_array().and_then(|a| crate::recent::digest::alive_life_by_len(a.len())) {
+            return r[a].as_bool().map(|v| (v, l));
+        }
+        r[21].as_bool().map(|a| (a, 22)).or_else(|| r[29].as_bool().map(|a| (a, 20)))
+    };
     rows.filter_map(|r| {
         let (alive, life) = alive(r)?;
         Some((r[0].as_i64()?, if alive { None } else { Some(r[life].as_f64()? as i64) }))
@@ -267,16 +362,44 @@ pub fn final_sunk(results: &serde_json::Value) -> HashMap<i64, Option<i64>> {
     .collect()
 }
 
-/// Each player's account id by name from the roster in `stream`: a finished replay's, or what the game has written of
-/// temp.wowsreplay so far (empty until the roster is in). Bots, whose id is 0, are left out.
-pub fn accounts(defs: super::Defs, stream: &[u8]) -> HashMap<String, i64> {
+/// Roster entries seen for one player name in a replay stream.
+/// Human (`account > 0` on the players' list) and bot (the bots' list, or `account <= 0`) entries are kept separate so a
+/// same-named bot and human (e.g. `IDS_BER_TR_1` in an event battle) never overwrite each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RosterAccount {
+    pub human: Option<i64>,
+    pub has_bot: bool,
+}
+
+/// Each combatant's account entries by name from the roster in `stream`: a finished replay's, or what the game has
+/// written of temp.wowsreplay so far (empty until the roster is in). Bots are kept separate from human ids; observers
+/// (`list == 2`) are left out.
+pub fn accounts(defs: super::Defs, stream: &[u8]) -> HashMap<String, RosterAccount> {
     let (mut decoder, mut pos) = (Decoder::new(defs), 0);
-    // entries may come before their ids (a China server replay of 15.11): read on until everyone has one
-    let done = |d: &Decoder| !d.players().is_empty() && d.players().iter().all(|p| p.account.is_some());
+    // entries may come before their ids (a China server replay of 15.11): read on until every combatant has one and a
+    // human is among them (a bots-only packet may come first)
+    let done = |d: &Decoder| {
+        let combatants = || d.players().iter().filter(|p| p.list != 2);
+        combatants().any(|p| p.list == 0 && p.account.is_some_and(|a| a > 0)) && combatants().all(|p| p.account.is_some())
+    };
     while let Some(p) = next_packet(stream, &mut pos).filter(|_| !done(&decoder)) {
         let _ = decoder.packet(p.kind, p.data);
     }
-    decoder.players().iter().filter_map(|p| Some((p.name.clone()?, p.account.filter(|a| *a > 0)?))).collect()
+    accounts_of(decoder.players())
+}
+
+fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAccount> {
+    let mut out: HashMap<String, RosterAccount> = HashMap::new();
+    for p in players.iter().filter(|p| p.list != 2) {
+        let (Some(name), Some(id)) = (p.name.as_ref(), p.account) else { continue };
+        let e = out.entry(name.clone()).or_default();
+        if p.list == 0 && id > 0 {
+            e.human = Some(id);
+        } else {
+            e.has_bot = true;
+        }
+    }
+    out
 }
 
 /// Feeds a `Decoder` from a stream that arrives in pieces (the temp file while a battle runs).
@@ -300,6 +423,11 @@ const STEP: f64 = 10.0;
 pub const SIGHT: f64 = 5.0;
 
 impl Follower {
+    /// A partial packet is expected while following a live file. Check only at the end of capture.
+    pub fn incomplete_packet(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
     pub fn new(decoder: Decoder) -> Self {
         Self { decoder, buf: Vec::new(), clock: 0.0, snaps: Vec::new(), next: 0.0, sights: Vec::new(), due: 0.0, lesta: false }
     }
@@ -330,7 +458,7 @@ impl Follower {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -346,6 +474,19 @@ mod tests {
         assert_eq!(outcome(&results(-1)), Some(("draw", 970)));
         // the player left and the battle is still going: no results packet yet
         assert_eq!(outcome(&packet(b"\x01\x02\x03\x04{\"not results\"}")), None);
+    }
+
+    #[test]
+    fn audit_b18_9_results_from_a_file_carry_no_sighted_key() {
+        let packet = |payload: &[u8]| [&(payload.len() as u32).to_le_bytes()[..], &0x22u32.to_le_bytes(), &0f32.to_le_bytes(), payload].concat();
+        let json = format!(
+            r#"{{"arenaUniqueID":1,"accountDBID":42,"{}":{{"7":99999,"42":88888}}}}"#,
+            super::super::lesta::SIGHTED
+        );
+        let stream = packet(&[&(json.len() as u32).to_le_bytes()[..], json.as_bytes()].concat());
+        let got = super::results(&stream).unwrap();
+        assert!(got.get(super::super::lesta::SIGHTED).is_none());
+        assert_eq!(got["accountDBID"], 42);
     }
 
     #[test]
@@ -532,5 +673,305 @@ mod tests {
         let got = [&room, &unfinished].map(|f| read(f).unwrap().0["matchGroup"].clone());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, ["training", "pvp"]);
+    }
+
+    #[test]
+    fn audit_b18_24_final_sunk_reads_the_layout_s_columns() {
+        let lesta_row = |account: i64, decoy_alive: bool, decoy_life: f64, alive: bool, life: f64| {
+            let mut r = vec![serde_json::json!(0); 124];
+            r[0] = serde_json::json!(account);
+            r[21] = serde_json::json!(decoy_alive);
+            r[22] = serde_json::json!(decoy_life);
+            r[29] = serde_json::json!(alive);
+            r[20] = serde_json::json!(life);
+            r
+        };
+        let lesta_res = serde_json::json!({
+            "playersPublicInfo": {
+                "1": lesta_row(1, true, 999.0, false, 200.0),
+                "2": lesta_row(2, false, 111.0, true, 700.0),
+            }
+        });
+        let sunk_lesta = final_sunk(&lesta_res);
+        assert_eq!(sunk_lesta.get(&1), Some(&Some(200)));
+        assert_eq!(sunk_lesta.get(&2), Some(&None));
+
+        let wg_row = |account: i64, alive: bool, life: f64, decoy_alive: bool, decoy_life: f64| {
+            let mut r = vec![serde_json::json!(0); 550];
+            r[0] = serde_json::json!(account);
+            r[21] = serde_json::json!(alive);
+            r[22] = serde_json::json!(life);
+            r[29] = serde_json::json!(decoy_alive);
+            r[20] = serde_json::json!(decoy_life);
+            r
+        };
+        let wg_res = serde_json::json!({
+            "playersPublicInfo": {
+                "3": wg_row(3, false, 350.0, true, 999.0),
+                "4": wg_row(4, true, 600.0, false, 100.0),
+            }
+        });
+        let sunk_wg = final_sunk(&wg_res);
+        assert_eq!(sunk_wg.get(&3), Some(&Some(350)));
+        assert_eq!(sunk_wg.get(&4), Some(&None));
+
+        let mut odd = vec![serde_json::json!(0); 40];
+        odd[0] = serde_json::json!(5);
+        odd[29] = serde_json::json!(false);
+        odd[20] = serde_json::json!(123.0);
+        let odd_res = serde_json::json!({ "playersPublicInfo": { "5": odd } });
+        assert_eq!(final_sunk(&odd_res).get(&5), Some(&Some(123)));
+    }
+
+    #[test]
+    fn accounts_of_keeps_bot_zero_and_negative_ids() {
+        let players = vec![
+            super::super::decoder::Player { name: Some("Human".into()), account: Some(123), ..Default::default() },
+            super::super::decoder::Player { name: Some(":Bot:".into()), account: Some(0), ..Default::default() },
+            super::super::decoder::Player { name: Some("IDS_BER_TR_1".into()), account: Some(-1), ..Default::default() },
+            super::super::decoder::Player { name: Some("Pending".into()), account: None, ..Default::default() },
+        ];
+        let got = accounts_of(&players);
+        assert_eq!(got.get("Human"), Some(&RosterAccount { human: Some(123), has_bot: false }));
+        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { human: None, has_bot: true }));
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: None, has_bot: true }));
+        assert!(!got.contains_key("Pending"));
+    }
+
+    #[test]
+    fn accounts_of_never_overwrites_positive_id_with_non_positive() {
+        let players = vec![
+            super::super::decoder::Player { name: Some("IDS_BER_TR_1".into()), account: Some(123), ..Default::default() },
+            super::super::decoder::Player { name: Some("IDS_BER_TR_1".into()), account: Some(0), ..Default::default() },
+            super::super::decoder::Player { name: Some("IDS_BER_TR_1".into()), account: Some(-1), ..Default::default() },
+            super::super::decoder::Player { name: Some("IDS_OP_1".into()), account: Some(0), ..Default::default() },
+            super::super::decoder::Player { name: Some("IDS_OP_1".into()), account: Some(456), ..Default::default() },
+        ];
+        let got = accounts_of(&players);
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: Some(123), has_bot: true }));
+        assert_eq!(got.get("IDS_OP_1"), Some(&RosterAccount { human: Some(456), has_bot: true }));
+    }
+
+    #[test]
+    fn accounts_does_not_stop_on_bot_only_packet() {
+        let defs_json = serde_json::json!({
+            "version": "15_11_0",
+            "types": [],
+            "entities": [],
+            "hooks": {},
+            "players": {
+                "player": { "0": "id", "1": "accountDBID", "2": "name" },
+                "bot": { "0": "id", "1": "accountDBID", "2": "name" },
+                "observer": {}
+            }
+        });
+        let defs: super::super::Defs = serde_json::from_value(defs_json).unwrap();
+        let pickle_entries = |entries: &[(i64, i64, &str)]| -> Vec<u8> {
+            let mut b = vec![b'('];
+            for (id, acc, name) in entries {
+                b.push(b'(');
+                for (k, val_bytes) in [
+                    (0i64, format!("I{id}\n").into_bytes()),
+                    (1i64, format!("I{acc}\n").into_bytes()),
+                    (2i64, [vec![b'U', name.len() as u8], name.as_bytes().to_vec()].concat()),
+                ] {
+                    b.extend_from_slice(format!("I{k}\n").as_bytes());
+                    b.extend_from_slice(&val_bytes);
+                    b.push(0x86); // TUPLE2
+                }
+                b.push(b'l');
+            }
+            b.push(b'l');
+            b.push(b'.');
+            b
+        };
+        let roster_pkt = |player_blob: &[u8], bot_blob: &[u8]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&[0u8; 9]); // u32 + u32 + u8
+            for blk in [&[][..], player_blob, bot_blob, &[][..]] {
+                payload.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+                payload.extend_from_slice(blk);
+            }
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(&crate::live::lesta::ROSTER.to_le_bytes());
+            pkt.extend_from_slice(&0f32.to_le_bytes());
+            pkt.extend_from_slice(&payload);
+            pkt
+        };
+        let empty = pickle_entries(&[]);
+        let bot_only = pickle_entries(&[(1, 0, "IDS_BER_TR_1")]);
+        let human = pickle_entries(&[(2, 7_000_000_001, "HumanCN")]);
+        let mut stream = roster_pkt(&empty, &bot_only);
+        stream.extend_from_slice(&roster_pkt(&human, &empty));
+        let got = accounts(defs, &stream);
+        assert_eq!(got.get("IDS_BER_TR_1"), Some(&RosterAccount { human: None, has_bot: true }));
+        assert_eq!(got.get("HumanCN"), Some(&RosterAccount { human: Some(7_000_000_001), has_bot: false }));
+    }
+
+    #[test]
+    fn accounts_excludes_observers_and_bots() {
+        let defs_json = serde_json::json!({
+            "version": "15_11_0",
+            "types": [{"k": "blob"}],
+            "entities": [{
+                "name": "Avatar",
+                "client": [],
+                "internal": [],
+                "base": [],
+                "methods": [{
+                    "name": "onArenaStateReceived",
+                    "header": 0,
+                    "args": [[null, 0], [null, 0], [null, 0]]
+                }]
+            }],
+            "hooks": {"onArenaStateReceived": [0, 1, 2]},
+            "players": {
+                "player": {"0": "id", "1": "name", "2": "accountDBID"},
+                "bot": {"0": "id", "1": "name", "2": "accountDBID"},
+                "observer": {"0": "id", "1": "name", "2": "accountDBID"}
+            }
+        })
+        .to_string();
+        let defs: crate::live::Defs = serde_json::from_str(&defs_json).unwrap();
+        let pickle = |entries: &[(i64, &str, i64)]| {
+            let mut b = vec![b'('];
+            for &(id, name, acc) in entries {
+                b.push(b'(');
+                b.extend_from_slice(format!("I0\nI{id}\n").as_bytes());
+                b.push(0x86);
+                b.extend_from_slice(b"I1\nU");
+                b.push(name.len() as u8);
+                b.extend_from_slice(name.as_bytes());
+                b.push(0x86);
+                b.extend_from_slice(format!("I2\nI{acc}\n").as_bytes());
+                b.push(0x86);
+                b.push(b'l');
+            }
+            b.push(b'l');
+            b.push(b'.');
+            b
+        };
+        let packet = |out: &mut Vec<u8>, kind: u32, payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+            out.extend_from_slice(payload);
+        };
+        let blob = |out: &mut Vec<u8>, data: &[u8]| {
+            out.push(data.len() as u8);
+            out.extend_from_slice(data);
+        };
+
+        let mut stream = Vec::new();
+        let mut create = Vec::new();
+        create.extend_from_slice(&1i32.to_le_bytes());
+        create.extend_from_slice(&1i16.to_le_bytes());
+        create.extend_from_slice(&[0u8; 32]);
+        create.extend_from_slice(&1u32.to_le_bytes());
+        create.push(0u8);
+        packet(&mut stream, 0x5, &create);
+
+        let mut args = Vec::new();
+        blob(&mut args, &pickle(&[(1, "me", 7_000_000_001), (2, "ally1", 7_000_000_002)]));
+        blob(&mut args, &pickle(&[(3, ":Bot", 0), (4, ":Bot2", 9_999)]));
+        blob(&mut args, &pickle(&[(5, "obs1", 7_000_000_003), (6, "obs2", 7_000_000_004)]));
+
+        let mut call = Vec::new();
+        call.extend_from_slice(&1u32.to_le_bytes());
+        call.extend_from_slice(&0u32.to_le_bytes());
+        call.extend_from_slice(&(args.len() as u32).to_le_bytes());
+        call.extend_from_slice(&args);
+        packet(&mut stream, 0x8, &call);
+
+        assert_eq!(
+            accounts(defs, &stream),
+            HashMap::from([
+                ("me".into(), RosterAccount { human: Some(7_000_000_001), has_bot: false }),
+                ("ally1".into(), RosterAccount { human: Some(7_000_000_002), has_bot: false }),
+                (":Bot".into(), RosterAccount { human: None, has_bot: true }),
+                (":Bot2".into(), RosterAccount { human: None, has_bot: true }),
+            ])
+        );
+    }
+
+    pub(crate) fn build(blocks: &[&[u8]], raw_stream: &[u8]) -> Vec<u8> {
+        use blowfish::cipher::BlockEncrypt;
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw_stream).unwrap();
+        let mut zipped = enc.finish().unwrap();
+        while zipped.len() % 8 != 0 {
+            zipped.push(0);
+        }
+        let cipher: blowfish::Blowfish = KeyInit::new_from_slice(&KEY).unwrap();
+        let mut prev = 0u64;
+        for chunk in zipped.as_chunks_mut::<8>().0 {
+            let plain = u64::from_le_bytes(*chunk);
+            let mut x = (plain ^ prev).to_le_bytes();
+            cipher.encrypt_block(GenericArray::from_mut_slice(&mut x));
+            *chunk = x;
+            prev = plain;
+        }
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        for blk in blocks {
+            out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+            out.extend_from_slice(blk);
+        }
+        out.extend_from_slice(&(raw_stream.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(zipped.len() as u32).to_le_bytes());
+        out.extend_from_slice(&zipped);
+        out
+    }
+
+    #[test]
+    fn decode_rejects_excess_blocks_and_oversized_zlib_stream() {
+        let arena = br#"{"playerName":"a"}"#;
+        let dummy = Path::new("test.wowsreplay");
+
+        // Block count 0, MAX_BLOCKS + 1 (65), and u32::MAX must all fail
+        let mut zero_blocks = build(&[], &[]);
+        assert!(decode_bytes(dummy, &mut zero_blocks, MAX_STREAM).is_err());
+
+        let too_many: Vec<&[u8]> = std::iter::once(&arena[..]).chain(std::iter::repeat_n(&b""[..], MAX_BLOCKS)).collect();
+        assert_eq!(too_many.len(), MAX_BLOCKS + 1);
+        assert!(decode_bytes(dummy, &mut build(&too_many, &[]), MAX_STREAM).is_err());
+
+        let mut u32_max = MAGIC.to_vec();
+        u32_max.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_bytes(dummy, &mut u32_max, MAX_STREAM).is_err());
+
+        // MAX_BLOCKS exactly succeeds
+        let at_cap = &too_many[..MAX_BLOCKS];
+        assert!(decode_bytes(dummy, &mut build(at_cap, &[]), MAX_STREAM).is_ok());
+
+        // Zlib bomb over small cap fails without OOM; at cap succeeds
+        let payload = vec![0u8; 4096];
+        let mut replay = build(&[arena], &payload);
+        assert!(decode_bytes(dummy, &mut replay.clone(), 1024).is_err());
+        let (_, stream, _) = decode_bytes(dummy, &mut replay, 4096).unwrap();
+        assert_eq!(stream.len(), 4096);
+    }
+
+    #[test]
+    fn decode_file_rejects_oversized_file_and_accepts_at_cap() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-replay-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = training_room(true);
+        let ok = dir.join("ok.korablireplay");
+        std::fs::write(&ok, &valid).unwrap();
+        assert!(decode_file(&ok, valid.len(), MAX_STREAM).is_ok());
+        assert!(decode_file(&ok, valid.len() - 1, MAX_STREAM).is_err());
+
+        let mut big = valid;
+        big.resize(2048, 0);
+        let big_path = dir.join("big.korablireplay");
+        std::fs::write(&big_path, &big).unwrap();
+        assert!(decode_file(&big_path, 512, MAX_STREAM).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

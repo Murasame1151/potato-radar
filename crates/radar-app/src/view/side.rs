@@ -22,9 +22,13 @@ fn lean_score(without: f64) -> (String, Side) {
 }
 /// Below this chance or above one less, a run of sinkings changes nothing worth telling.
 const DECIDED: f64 = 0.05;
+/// The big figure is the live chance: past 2:00, including the last frame of a live battle that just ended.
+fn live_p(m: &Model) -> bool {
+    m.past.is_none() && m.frame.as_ref().is_some_and(|f| f.sec.unwrap_or(0.0) >= 120.0)
+}
 /// A running clan battle before the live chance says anything: there is no forecast, the accounts are borrowed (user,
 fn unforecast(m: &Model) -> bool {
-    m.battle.as_ref().is_some_and(|b| b.mode == "clan") && m.past.is_none() && !m.ended && m.weighed().is_none()
+    m.battle.as_ref().is_some_and(|b| b.mode == "clan") && m.past.is_none() && !live_p(m)
 }
 /// The big figure: our win chance the whole battle long, the forecast until 2:00 (user, 2026-12-17: "全程用胜率"), in
 /// whole points as the user drew it ("62%").
@@ -117,7 +121,12 @@ fn aim(pen: &mut Pen, cx: f32, cy: f32) {
 pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     crate::battle::streamer(m, v.prefs.streamer);
     let mut pen = Pen::new(v, measure);
-    let ((text, side), (pad, gap)) = (now(m), (4.0, 2.0));
+    let (text, side) = match m.past {
+        Some((Some(o), _)) => outcome(o),
+        Some((None, _)) => ("已结束", Side::Even),
+        None => now(m),
+    };
+    let (pad, gap) = (4.0, 2.0);
     let (x, right, band_w) = (pad + 10.0, v.size.0 - pad - 10.0, v.size.0 - 2.0 * pad);
     let white = |size, weight| (size, weight, WHITE);
     pen.section("mini-ground");
@@ -154,9 +163,9 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         y += band.height() + gap;
     }
     let ground = |pen: &mut Pen, top: f32, h: f32, w: f32, a: f32| pen.fill(pad, top, w, h, 4.0, Color { a, ..PANE });
-    let live = !m.ended;
+    let live = !m.ended && m.past.is_none();
     // the window needs the full one for an update: said in the last band while there is no battle running
-    let notice = (v.update == Update::Found && (m.battle.is_none() || m.ended)).then(|| tops.len().checked_sub(1)).flatten();
+    let notice = (v.update == Update::Found && (m.battle.is_none() || !live)).then(|| tops.len().checked_sub(1)).flatten();
     if let Some(b) = m.battle.as_ref() {
         let targets: Vec<(String, String)> = match m.weighed() {
             _ if !live => Vec::new(),
@@ -280,7 +289,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         ground(&mut pen, top, h, band_w, 0.5);
         pen.text("有新版，还原后更新", x, top + base(h, 15.0), Align::Left, white(15.0, 500));
     }
-    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: mini_size(&v.prefs.mini).1, pane: None, list: None, rows: None, ships: None, heights: [0.0; 2] }
+    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: mini_size(&v.prefs.mini).1, pane: None, list: None, rows: None, ships: None, log: None, heights: [0.0; 2] }
 }
 
 /// The left column's colour for `m`, where its change of colour starts from.
@@ -333,7 +342,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         None
     } else if unforecast(m) {
         Some("军团战")
-    } else if m.weighed().is_some() {
+    } else if live_p(m) {
         Some(LIVE)
     } else {
         m.p().map(|_| FORECAST)
@@ -351,12 +360,12 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     pen.styled(&big, x, line, Align::Left, white(size), TextStyle { spacing: -size / 100.0, ..Default::default() });
     pen.text(text, right, line, Align::Right, white(word));
     if !loading && (m.p().is_some() || unforecast(m)) {
-        let tip = if unforecast(m) { "clan" } else if m.past.is_some() { "chance_past" } else if m.weighed().is_some() { "chance" } else { "forecast" };
+        let tip = if unforecast(m) { "clan" } else if m.past.is_some() { "chance_past" } else if live_p(m) { "chance" } else { "forecast" };
         pen.tip(Rect::new(0.0, 16.0, SIDE, 98.0), tip);
     }
     // WG偏心率: a score in the colour of its side on a dark pill, so that it reads on any ground, and its word
     // only while the forecast is the figure: not once the live chance is (user, 2026-12-17: "实时的时候分房不显示")
-    let lean = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading && !unforecast(m) && m.weighed().is_none()).map(|o| lean_score(o.without));
+    let lean = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading && !unforecast(m) && !live_p(m)).map(|o| lean_score(o.without));
     if let Some((score, side)) = &lean {
         let (top, h) = (118.0, 30.0);
         let (key, num) = ((15.0, 400, Color { a: 0.85, ..WHITE }), (22.0, 700, pill(*side)));

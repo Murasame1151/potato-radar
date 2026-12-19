@@ -1,6 +1,6 @@
 //! `Mode::Full`'s extra inputs for minute 5: clan memberships, deep stats and the clans' ladder info, asked for
 //! again while some are missing.
-use super::parse::parse_deep;
+use super::DeepRefresh;
 use super::requests::{accounts, clan_info, player_clan};
 use super::{ClanInfo, Clients, DeepStats, Options, PlayerClan, RawPlayer, Status, Update};
 use crate::api::{self, vortex_base, Http};
@@ -82,6 +82,10 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
                 filled.insert(i);
             }
             let p = &mut rows[i];
+            let (deep, refresh) = deep.unzip();
+            if deep.is_some() {
+                p.evidence.deep_refresh = refresh;
+            }
             (p.deep, p.clan) = (deep.or(p.deep.take()), clan.or(p.clan.take()));
         }
         // cached clans cost nothing, so asking for all of them again only sends the ones that failed
@@ -96,22 +100,29 @@ pub async fn fetch_full_inputs(clients: &Clients, region: Region, players: &[Raw
             break;
         }
     }
-    let filled = filled.into_iter().map(|i| (i, Update::ExtrasFull { karma: None, recent: None, deep: rows[i].deep.clone(), clan: rows[i].clan.clone() })).collect();
+    // The caller may have refreshed the row during our retries. Return only what we fetched.
+    let filled = filled.into_iter().map(|i| {
+        let p = &mut rows[i];
+        let deep = p.deep.take().filter(|_| players[i].deep.is_none());
+        let deep_refresh = p.evidence.deep_refresh.take().filter(|_| deep.is_some());
+        let clan = p.clan.take().filter(|_| players[i].clan.is_none());
+        (i, Update::ExtrasFull { karma: None, recent: None, deep, deep_refresh, clan })
+    }).collect();
     Some(FullFetch { filled, inputs: FullInputs { clans, now_utc }, missing })
 }
 
 /// One player's deep stats and clan membership, those of the two `p` lacks: vortex first, then the public API.
-async fn full_extras(clients: &Clients, region: Region, p: &RawPlayer) -> (Option<DeepStats>, Option<PlayerClan>) {
+async fn full_extras(clients: &Clients, region: Region, p: &RawPlayer) -> (Option<(DeepStats, DeepRefresh)>, Option<PlayerClan>) {
     // shortcut: per-player calls share the normal slots, revisit batching and early failover with live outage data.
     let id = p.account_id.clone().unwrap_or_default();
     let deep = async {
         if p.deep.is_some() {
             return None;
         }
-        if let Some(d) = clients.vortex.wg_json(&format!("{}{id}/", vortex_base(region))).await.ok().and_then(|v| parse_deep(&v["data"][&id])) {
+        if let Some(d) = clients.vortex.wg_json(&format!("{}{id}/", vortex_base(region))).await.ok().and_then(|v| DeepRefresh::read(&v["data"][&id], "vortex")) {
             return Some(d);
         }
-        accounts(&clients.wg, region, &id, true).await.ok().and_then(|v| parse_deep(&v["data"][&id]))
+        accounts(&clients.wg, region, &id, true).await.ok().and_then(|v| DeepRefresh::read(&v["data"][&id], "wg"))
     };
     let clan = async { if p.clan.is_some() { None } else { player_clan(&clients.vortex, &clients.wg, region, &id).await } };
     tokio::join!(deep, clan)
@@ -268,9 +279,64 @@ mod tests {
         let (got, calls) = run(3);
         assert_eq!((got.missing, calls), (0, 3));
         assert_eq!(got.filled.len(), 1);
-        assert!(matches!(&got.filled[0], (0, Update::ExtrasFull { clan: Some(c), deep: Some(_), .. }) if c.clan_id.is_none()));
+        assert!(matches!(&got.filled[0], (0, Update::ExtrasFull { clan: Some(c), deep: None, deep_refresh: None, .. }) if c.clan_id.is_none()));
         let (got, calls) = run(usize::MAX);
         assert_eq!((got.missing, calls, got.filled.len()), (1, FULL_TRIES.len(), 0));
+    }
+
+    #[test]
+    fn audit_x19_cb3_clan_response_keeps_fresh_deep_origin() {
+        use serde_json::json;
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(|_| (Duration::ZERO, Some(json!({"status":"ok","data":{"clan_id":null}})))));
+        let opts = Options { mode: Mode::Full, ..Default::default() };
+        let p = RawPlayer { account_id: Some("1".into()), status: Status::Ready, deep: Some(DeepStats::default()), ..RawPlayer::new("A") };
+        let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &[p], opts, 0., &mut ClanCache::load(None), &[Duration::ZERO])).unwrap();
+        let mut current = RawPlayer::new("A");
+        let account = json!({"statistics":{"pvp":{"battles":72,"xp":500}}});
+        assert!(current.read_account(&account, opts));
+        current.evidence.account(&account, "wg", Some(1700001000));
+        for (_, update) in got.filled {
+            current.apply(update);
+        }
+        assert!(current.clan.is_some());
+        assert_eq!(current.deep.as_ref().unwrap().pvp_xp, 500);
+        let catalog = crate::ships::Catalog::load(None);
+        let report = current.research("99", &catalog);
+        assert_eq!(report["deep_origin"]["source"], "wg");
+        assert_eq!(report["deep_origin"]["fetched_at"], 1700001000);
+        current.apply(Update::ExtrasFull { karma: None, recent: None, deep: Some(DeepStats::default()), deep_refresh: None, clan: None });
+        assert!(current.research("99", &catalog)["deep_origin"].is_null());
+    }
+
+    #[test]
+    fn research_distinguishes_a_deep_refresh_from_cached_counts() {
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(|_| {
+            let v = serde_json::json!({"status":"ok","data":{"1":{"statistics":{"pvp":{"battles_count":72,"art_agro":4_000_000_001_u64}}}}});
+            (Duration::ZERO, Some(v))
+        }));
+        let mut p = RawPlayer {
+            status: Status::Ready, account_id: Some("1".into()), clan: Some(PlayerClan::default()),
+            evidence: crate::fetch::Evidence::cached("local", 100, Some(50)),
+            ..RawPlayer::new("Abc")
+        };
+        let opts = Options { mode: Mode::Full, ..Default::default() };
+        let mut cache = ClanCache::load(None);
+        let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &[p.clone()], opts, 100., &mut cache, &[Duration::ZERO])).unwrap();
+        for (_, update) in got.filled {
+            p.apply(update);
+        }
+        let report = p.research("99", &crate::ships::Catalog::load(None));
+        assert_eq!(report["source"], "local");
+        assert_eq!(report["pvp"]["battles"], 0);
+        assert_eq!(report["deep_refresh"]["source"], "vortex");
+        assert_eq!(report["deep_refresh"]["pvp"]["battles"], 72);
+        assert_eq!(report["deep_refresh"]["pvp"]["capped_mask"], 256);
+        assert_eq!(report["art_agro_cap"], true);
+        assert_eq!(report["deep_origin"]["kind"], "refresh");
+        assert_eq!(report["deep_origin"]["capped_mask"], 8);
+        assert_eq!(report["deep_origin"]["default_mask"], (1 << 18) - 1 - 9);
     }
 
     /// A server that takes its time on every request: each try gives up after FULL_PATIENCE, and no try starts after

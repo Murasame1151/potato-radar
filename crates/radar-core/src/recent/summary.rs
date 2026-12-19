@@ -75,6 +75,8 @@ pub struct Brief {
     /// `hh:mm`
     pub t: String,
     pub win: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draw: bool,
     pub map: String,
     pub damage: f64,
     pub kills: u32,
@@ -134,7 +136,12 @@ pub fn day_of(t: &str) -> i64 {
     days_from_civil(n(0..4), n(5..7), n(8..10)) - i64::from(n(11..13) < DAY_STARTS_H as i64)
 }
 
-fn group(rows: &[&Row], expected: &ExpectedMap) -> Group {
+fn ranked_pr(r: Ratios) -> f64 {
+    let n = |v: f64, floor: f64| ((v - floor) / (1.0 - floor)).max(0.0);
+    600.0 * n(r.damage, 0.4) + 350.0 * n(r.frags, 0.1) + 400.0 * n(r.wins, 0.7)
+}
+
+fn group(rows: &[&Row], expected: &ExpectedMap, mode: &str) -> Group {
     let m = rows.len() as f64;
     let sum = |f: &dyn Fn(&Row) -> f64| rows.iter().map(|b| f(b)).sum::<f64>();
     let wins = rows.iter().filter(|b| b.win).count();
@@ -148,8 +155,12 @@ fn group(rows: &[&Row], expected: &ExpectedMap) -> Group {
         exp[1] += e.frags;
         exp[2] += e.win_rate / 100.0;
     }
-    let ratio = |i: usize| (exp[i] != 0.0).then(|| act[i] / exp[i]);
-    let pr = (exp.iter().all(|v| *v != 0.0)).then(|| rating::pr(Ratios { damage: act[0] / exp[0], frags: act[1] / exp[1], wins: act[2] / exp[2] }));
+    let clan = mode == "clan";
+    let ratio = |i: usize| (!clan && exp[i] != 0.0).then(|| act[i] / exp[i]);
+    let pr = (!clan && exp.iter().all(|v| *v != 0.0)).then(|| {
+        let r = Ratios { damage: act[0] / exp[0], frags: act[1] / exp[1], wins: act[2] / exp[2] };
+        if mode == "ranked" { ranked_pr(r) } else { rating::pr(r) }
+    });
     let shots = sum(&|b| b.shots as f64);
     Group {
         battles: rows.len(),
@@ -238,17 +249,22 @@ pub fn lean(rows: &[&Row]) -> Option<Lean> {
 }
 
 /// The card of battles in time order; `None` without battles.
-fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'static str>) -> Option<Card> {
+fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'static str>, mode: &str) -> Option<Card> {
     let (first, last) = (rows.first()?, rows.last()?);
-    let total = group(rows, expected);
+    let clan = mode == "clan";
+    let total = group(rows, expected, mode);
     let deaths = rows.iter().filter(|b| !b.alive).count();
     let kills_total: u32 = rows.iter().map(|b| b.kills).sum();
-    let div = (1..=3u8)
-        .filter_map(|k| {
-            let rs: Vec<&Row> = rows.iter().copied().filter(|b| b.div == k).collect();
-            (!rs.is_empty()).then(|| (k.to_string(), group(&rs, expected)))
-        })
-        .collect();
+    let div = if clan {
+        BTreeMap::new()
+    } else {
+        (1..=3u8)
+            .filter_map(|k| {
+                let rs: Vec<&Row> = rows.iter().copied().filter(|b| b.div == k).collect();
+                (!rs.is_empty()).then(|| (k.to_string(), group(&rs, expected, mode)))
+            })
+            .collect()
+    };
     let mut by_ship: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
     let mut weapons = BTreeMap::new();
     for b in rows {
@@ -257,13 +273,13 @@ fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'sta
             *weapons.entry(k.clone()).or_default() += v;
         }
     }
-    let mut ships: Vec<Ship> = by_ship.into_iter().map(|(k, v)| Ship { ship: k.to_string(), group: group(&v, expected) }).collect();
+    let mut ships: Vec<Ship> = by_ship.into_iter().map(|(k, v)| Ship { ship: k.to_string(), group: group(&v, expected, mode) }).collect();
     // played well and played a lot first: PR times the root of the battles; ships without a PR last
     let weight = |s: &Ship| s.group.pr.unwrap_or(0.0) * (s.group.battles as f64).sqrt();
     ships.sort_by(|a, b| weight(b).total_cmp(&weight(a)).then(b.group.battles.cmp(&a.group.battles)).then(a.ship.cmp(&b.ship)));
-    let wo_n = rows.iter().filter(|b| b.log.without.is_some()).count();
+    let wo_n = if clan { 0 } else { rows.iter().filter(|b| b.log.without.is_some()).count() };
     Some(Card {
-        verdict: verdict::day(rows, total.pr),
+        verdict: if clan { "" } else { verdict::day(rows, total.pr) },
         total,
         kd: (deaths > 0).then(|| kills_total as f64 / deaths as f64),
         from: first.start.clone(),
@@ -272,7 +288,7 @@ fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'sta
         ships,
         weapons,
         kills_total,
-        lean: lean(rows),
+        lean: (!clan).then(|| lean(rows)).flatten(),
         wo_n,
         rows: rows.iter().map(|b| brief(b, verdicts[&b.id], expected)).collect(),
     })
@@ -280,22 +296,24 @@ fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'sta
 
 /// A battle as a card lists it, with its verdict `v`.
 pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
+    let clan = b.mode == "clan";
     Brief {
         id: b.id.clone(),
         ship: b.ship.clone(),
         t: b.start.get(11..16).unwrap_or_default().to_string(),
         win: u8::from(b.win),
+        draw: b.draw,
         map: b.map.clone(),
         damage: b.damage,
         kills: b.kills,
         rank: b.rank,
-        wo: b.log.without,
-        with: b.log.with,
-        margin: b.log.forecast(),
+        wo: (!clan).then_some(b.log.without).flatten(),
+        with: (!clan).then_some(b.log.with).flatten(),
+        margin: (!clan).then_some(b.log.forecast()).flatten(),
         p5: b.log.p5,
         pmin: b.log.pmin,
         pmax: b.log.pmax,
-        v,
+        v: if clan { "" } else { v },
         div: b.div,
         alive: b.alive,
         life: b.life,
@@ -308,24 +326,32 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         shots: b.shots,
         xp: b.xp,
         xpw: b.xpw,
-        dr: verdict::damage_ratio(b, expected.get(&b.ship)),
+        dr: (!clan).then(|| verdict::damage_ratio(b, expected.get(&b.ship))).flatten(),
     }
 }
 
-/// The recent-battles page as of `now` (`2026-12-12T04:30:00`, local time). Random battles only.
-pub fn summary(rows: &[Row], now: &str, expected: &ExpectedMap) -> Summary {
-    let mut pvp: Vec<&Row> = rows.iter().filter(|b| b.mode == "pvp").collect();
-    pvp.sort_by(|a, b| a.start.cmp(&b.start));
-    let verdicts: BTreeMap<String, &'static str> = pvp.iter().map(|b| (b.id.clone(), verdict::battle(b, expected.get(&b.ship)))).collect();
+/// The recent-battles page of one mode (`"pvp"`, `"ranked"`, `"clan"`) as of `now` (`2026-12-12T04:30:00`, local time).
+pub fn summary_of(rows: &[Row], now: &str, expected: &ExpectedMap, mode: &str) -> Summary {
+    let mut picked: Vec<&Row> = rows.iter().filter(|b| b.mode == mode).collect();
+    picked.sort_by(|a, b| a.start.cmp(&b.start));
+    let verdicts: BTreeMap<String, &'static str> = picked
+        .iter()
+        .map(|b| (b.id.clone(), if mode == "clan" { "" } else { verdict::battle(b, expected.get(&b.ship)) }))
+        .collect();
     let today = day_of(now);
-    let within = |n: i64| -> Vec<&Row> { pvp.iter().copied().filter(|b| today - day_of(&b.start) < n).collect() };
-    let periods = PERIODS.iter().map(|&(k, n)| (k, card(&within(n), expected, &verdicts))).collect();
+    let within = |n: i64| -> Vec<&Row> { picked.iter().copied().filter(|b| today - day_of(&b.start) < n).collect() };
+    let periods = PERIODS.iter().map(|&(k, n)| (k, card(&within(n), expected, &verdicts, mode))).collect();
     let mut by_day: BTreeMap<i64, Vec<&Row>> = BTreeMap::new();
     for b in within(DAYS) {
         by_day.entry(day_of(&b.start)).or_default().push(b);
     }
-    let days = by_day.into_iter().filter_map(|(d, rs)| Some((civil(d), card(&rs, expected, &verdicts)?))).collect();
+    let days = by_day.into_iter().filter_map(|(d, rs)| Some((civil(d), card(&rs, expected, &verdicts, mode)?))).collect();
     Summary { periods, days, verdicts }
+}
+
+/// The recent-battles page as of `now` (`2026-12-12T04:30:00`, local time). Random battles only.
+pub fn summary(rows: &[Row], now: &str, expected: &ExpectedMap) -> Summary {
+    summary_of(rows, now, expected, "pvp")
 }
 
 #[cfg(test)]
@@ -429,6 +455,158 @@ mod tests {
             }
             _ => (a != b).then(|| format!("{path}: {a} != {b}")),
         }
+    }
+
+    #[test]
+    fn summary_of_splits_by_mode_with_ranked_pr_and_clan_omissions() {
+        let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let base: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
+        let expected = crate::expected::parse(r#"{"data":{"1":{"average_damage_dealt":50000,"average_frags":1.0,"win_rate":50}}}"#).unwrap();
+        let mk = |id: &str, mode: &str, win: bool, damage: f64, kills: u32, xp: f64| {
+            let mut r = base.clone();
+            r.id = id.into();
+            r.start = format!("{}-{}-{}T{}:{}:{}", &id[..4], &id[4..6], &id[6..8], &id[9..11], &id[11..13], &id[13..15]);
+            r.mode = mode.into();
+            r.ship = "1".into();
+            r.win = win;
+            r.draw = false;
+            r.damage = damage;
+            r.kills = kills;
+            r.xp = xp;
+            r.xpw = if win { xp * 1.5 } else { xp };
+            r.log.without = Some(0.35);
+            r.log.with = Some(0.50);
+            r.log.margin = Some(0.55);
+            r.log.p5 = Some(0.65);
+            r
+        };
+        let pvp_id = "20261211_120000";
+        let ranked_id = "20261211_130000";
+        let clan_id = "20261211_140000";
+        let rows = vec![
+            mk(pvp_id, "pvp", true, 50_000.0, 1, 1000.0),
+            mk(ranked_id, "ranked", true, 65_000.0, 2, 1200.0),
+            mk(clan_id, "clan", false, 80_000.0, 1, 1400.0),
+        ];
+        let now = "2026-12-12T04:30:00";
+
+        let pvp = summary_of(&rows, now, &expected, "pvp");
+        assert_eq!(serde_json::to_value(summary(&rows, now, &expected)).unwrap(), serde_json::to_value(&pvp).unwrap());
+        let pvp_card = pvp.periods["today"].as_ref().unwrap();
+        assert_eq!(pvp_card.total.battles, 1);
+        assert_eq!(pvp.verdicts.keys().map(String::as_str).collect::<Vec<_>>(), [pvp_id]);
+
+        let ranked = summary_of(&rows, now, &expected, "ranked");
+        let r_card = ranked.periods["today"].as_ref().unwrap();
+        assert_eq!(r_card.total.battles, 1);
+        assert_eq!(ranked.verdicts.keys().map(String::as_str).collect::<Vec<_>>(), [ranked_id]);
+        let r_ratios = Ratios { damage: 65_000.0 / 50_000.0, frags: 2.0, wins: 2.0 };
+        let want_ranked_pr = 600.0 * ((r_ratios.damage - 0.4) / 0.6)
+            + 350.0 * ((r_ratios.frags - 0.1) / 0.9)
+            + 400.0 * ((r_ratios.wins - 0.7) / 0.3);
+        let got_ranked_pr = r_card.total.pr.unwrap();
+        assert!((got_ranked_pr - want_ranked_pr).abs() < 1e-9, "{got_ranked_pr} != {want_ranked_pr}");
+        assert!((r_card.ships[0].group.pr.unwrap() - want_ranked_pr).abs() < 1e-9);
+        assert!((got_ranked_pr - rating::pr(r_ratios)).abs() > 1.0);
+        assert!(!r_card.verdict.is_empty() && !ranked.verdicts[ranked_id].is_empty());
+        assert!(r_card.lean.is_some());
+
+        let clan = summary_of(&rows, now, &expected, "clan");
+        let c_card = clan.periods["today"].as_ref().unwrap();
+        assert_eq!(c_card.total.battles, 1);
+        assert_eq!(clan.verdicts.keys().map(String::as_str).collect::<Vec<_>>(), [clan_id]);
+        assert_eq!(c_card.total.pr, None);
+        assert_eq!(c_card.ships[0].group.pr, None);
+        assert_eq!(c_card.verdict, "");
+        assert_eq!(clan.verdicts[clan_id], "");
+        assert_eq!(c_card.rows[0].v, "");
+        assert_eq!(c_card.lean, None);
+        assert_eq!(c_card.wo_n, 0);
+        assert_eq!((c_card.rows[0].wo, c_card.rows[0].with, c_card.rows[0].margin), (None, None, None));
+        assert_eq!(c_card.rows[0].p5, Some(0.65));
+        assert_eq!(c_card.total.wins, 0);
+        assert_eq!(c_card.total.win, 0.0);
+        assert_eq!(c_card.total.damage, 80_000.0);
+        assert_eq!(c_card.total.kills, 1.0);
+        assert_eq!(c_card.total.xp, 1400.0);
+        assert_eq!(c_card.total.xpw, 1400.0);
+
+        // Portrait ignores ranked and clan rows
+        assert_eq!(crate::recent::portrait::portrait(&rows[1..]), crate::recent::portrait::Portrait::default());
+    }
+
+    #[test]
+    fn review_mt1_clan_draw_sets_draw_true_and_keeps_empty_verdict() {
+        let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let base: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
+        let expected = crate::expected::parse(r#"{"data":{"1":{"average_damage_dealt":50000,"average_frags":1.0,"win_rate":50}}}"#).unwrap();
+        let mk = |id: &str, mode: &str, win: bool, draw: bool| {
+            let mut r = base.clone();
+            r.id = id.into();
+            r.start = format!("{}-{}-{}T{}:{}:{}", &id[..4], &id[4..6], &id[6..8], &id[9..11], &id[11..13], &id[13..15]);
+            r.mode = mode.into();
+            r.ship = "1".into();
+            r.win = win;
+            r.draw = draw;
+            r
+        };
+        let rows = [
+            mk("20261211_120000", "clan", false, true),
+            mk("20261211_123000", "clan", false, false),
+            mk("20261211_130000", "pvp", false, true),
+        ];
+        let now = "2026-12-12T04:30:00";
+
+        let clan = summary_of(&rows, now, &expected, "clan");
+        let c_rows = &clan.periods["today"].as_ref().unwrap().rows;
+        assert!(c_rows[0].draw);
+        assert_eq!(c_rows[0].v, "");
+        let draw_json = serde_json::to_value(&c_rows[0]).unwrap();
+        assert_eq!(draw_json["draw"], true);
+        assert_eq!(draw_json["v"], "");
+
+        assert!(!c_rows[1].draw);
+        let loss_json = serde_json::to_value(&c_rows[1]).unwrap();
+        assert!(loss_json.get("draw").is_none());
+
+        let pvp = summary_of(&rows, now, &expected, "pvp");
+        let p_rows = &pvp.periods["today"].as_ref().unwrap().rows;
+        assert!(p_rows[0].draw);
+        assert_eq!(p_rows[0].v, "draw");
+        assert_eq!(serde_json::to_value(&p_rows[0]).unwrap()["draw"], true);
+    }
+
+    #[test]
+    fn review_mt1_clan_omits_dr_fr_and_div() {
+        let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let base: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
+        let expected = crate::expected::parse(r#"{"data":{"1":{"average_damage_dealt":50000,"average_frags":1.0,"win_rate":50}}}"#).unwrap();
+        let mk = |id: &str, mode: &str| {
+            let mut r = base.clone();
+            r.id = id.into();
+            r.start = format!("{}-{}-{}T{}:{}:{}", &id[..4], &id[4..6], &id[6..8], &id[9..11], &id[11..13], &id[13..15]);
+            r.mode = mode.into();
+            r.ship = "1".into();
+            r.div = 1;
+            r.damage = 60_000.0;
+            r.kills = 1;
+            r
+        };
+        let rows = [mk("20261211_120000", "clan"), mk("20261211_130000", "ranked")];
+        let now = "2026-12-12T04:30:00";
+
+        let clan = summary_of(&rows, now, &expected, "clan");
+        let c_card = clan.periods["today"].as_ref().unwrap();
+        assert!(c_card.total.dr.is_none() && c_card.total.fr.is_none());
+        assert!(c_card.ships[0].group.dr.is_none() && c_card.ships[0].group.fr.is_none());
+        assert!(c_card.rows[0].dr.is_none());
+        assert!(c_card.div.is_empty());
+
+        let ranked = summary_of(&rows, now, &expected, "ranked");
+        let r_card = ranked.periods["today"].as_ref().unwrap();
+        assert!(r_card.total.dr.is_some() && r_card.total.fr.is_some());
+        assert!(r_card.rows[0].dr.is_some());
+        assert!(r_card.div.contains_key("1"));
     }
 
     #[test]

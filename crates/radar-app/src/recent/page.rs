@@ -41,6 +41,9 @@ pub fn wind_text(wo: Option<f64>) -> String {
 }
 /// Under a column: a win in a room that leaned against, a loss in one that leaned for.
 pub fn upset(b: &Brief) -> Option<&'static str> {
+    if b.is_draw() {
+        return None;
+    }
     match (wind(b.wo)?.0, b.win == 1) {
         (false, true) => Some("翻盘"),
         (true, false) => Some("翻车"),
@@ -81,6 +84,13 @@ pub fn import_line(i: &Import) -> String {
 }
 pub const STILL_READING: &str = " · 还在读";
 pub const EMPTY: &str = "还没随机战记录，打完一局就有了。";
+pub fn empty_for(mode: BattleMode) -> &'static str {
+    match mode {
+        BattleMode::Pvp => EMPTY,
+        BattleMode::Ranked => "还没排位记录，打完一局就有了。",
+        BattleMode::Clan => "还没军团战记录，打完一局就有了。",
+    }
+}
 /// The service stopped answering: `at` is when the numbers shown were read (`10:42`); `RETRY` follows as a link, and
 /// the tip is `down` in assets/tips.json.
 pub fn down_line(at: &str) -> String {
@@ -90,9 +100,33 @@ pub const RETRY: &str = "重试";
 
 // ---------- one battle's page ----------
 
+/// Under the ship's name: `VIII · 双排 · 12-11 21:05` (no division for clan battles).
+pub fn battle_subtitle_for(b: &Brief, t: u8, clan: bool) -> String {
+    let when = battle_when(&b.day, &b.t);
+    let div = if clan || b.mode == "clan" { "" } else { div_name(&b.div.to_string()) };
+    [tier(t), div, &when].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
 /// Under the ship's name: `VIII · 双排 · 12-11 21:05`.
+#[cfg(test)]
 pub fn battle_subtitle(b: &Brief, t: u8) -> String {
-    format!("{} · {} · {} {}", tier(t), div_name(&b.div.to_string()), b.day.get(5..).unwrap_or(""), b.t)
+    battle_subtitle_for(b, t, b.mode == "clan")
+}
+/// The facts shown at the top of an opened battle: nine for random/ranked, eight without XP/rank for clan.
+pub fn facts_for(b: &Brief, clan: bool) -> Vec<(&'static str, String, Option<String>)> {
+    if clan || b.mode == "clan" {
+        vec![
+            ("伤害", sp(Some(b.damage)), None),
+            ("击杀", b.kills.to_string(), None),
+            ("主炮命中", if b.shots > 0 { p2(Some(100.0 * f64::from(b.hits) / f64::from(b.shots))) } else { "–".into() }, None),
+            (if b.alive { "存活" } else { "沉没于" }, if b.alive { "到最后".into() } else { mmss(b.life) }, None),
+            ("5分钟胜率", pc(b.p5), None),
+            ("实况最低/最高", if b.pmin.or(b.pmax).is_some() { format!("{} – {}", pc(b.pmin), pc(b.pmax)) } else { "–".into() }, None),
+            ("对局时长", b.duration.map_or("–".into(), mmss), None),
+            ("剩余船数", b.left.map_or("–".into(), |l| format!("{} : {}", l[0], l[1])), None),
+        ]
+    } else {
+        facts(b).into_iter().collect()
+    }
 }
 /// The nine facts, three to a row: label, value, and a smaller grey part after it (`/ 12`).
 pub fn facts(b: &Brief) -> [(&'static str, String, Option<String>); 9] {
@@ -128,7 +162,7 @@ pub fn left_past(b: &Brief) -> LeftPast {
         under: "开局预判",
         rows: [("分房优劣", lean(b.wo)), ("伤害", sp(Some(b.damage)))],
         map: map_name(&b.map, Default::default()),
-        when: format!("{} {}", b.day.get(5..).unwrap_or(""), b.t),
+        when: battle_when(&b.day, &b.t),
         background: result_color(b),
     }
 }

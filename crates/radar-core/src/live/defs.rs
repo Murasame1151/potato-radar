@@ -82,6 +82,9 @@ impl Defs {
     /// (`register`) over the folder's.
     pub fn load(dir: &Path, client_version: &str) -> Result<Self> {
         let parts: Vec<&str> = client_version.split(',').map(str::trim).collect();
+        if parts.len() < 3 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            bail!("客户端版本 {client_version:?} 格式不对");
+        }
         for name in [4, 3].iter().filter(|n| parts.len() >= **n).map(|n| format!("{}.json", parts[..*n].join("_"))) {
             if let Some((_, bytes)) = BUILTIN.get().and_then(|b| b.iter().find(|(n, _)| *n == name)) {
                 return serde_json::from_slice(bytes).with_context(|| format!("内置实体定义 {name} 读不懂"));
@@ -92,5 +95,32 @@ impl Defs {
             }
         }
         bail!("{} 里没有客户端版本 {client_version} 的实体定义（tools/model/defs.py 生成）", dir.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Defs;
+    use serde_json::json;
+
+    #[test]
+    fn valid_versions_load_and_fallback_to_three_parts() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-defs-valid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let defs = json!({ "version": "15_11_0", "types": [], "entities": [], "hooks": {}, "players": { "player": {}, "bot": {}, "observer": {} } }).to_string();
+        std::fs::write(dir.join("15_11_0.json"), defs).unwrap();
+        assert_eq!(Defs::load(&dir, "15,11,0,12345").unwrap().version, "15_11_0");
+        assert_eq!(Defs::load(&dir, "15, 11, 0, 12345").unwrap().version, "15_11_0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_versions_are_refused_before_fs_access() {
+        let missing = std::env::temp_dir().join(format!("potato-radar-defs-nonexistent-{}", std::process::id()));
+        for bad in [r"\\host\share\evil,1,2", r"..\evil,1,2", "15,11", "15,,0", "", "15,11,0,../x"] {
+            let err = Defs::load(&missing, bad).unwrap_err().to_string();
+            assert!(err.contains("格式不对"), "{bad:?} -> {err}");
+        }
     }
 }

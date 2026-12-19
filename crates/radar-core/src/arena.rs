@@ -47,9 +47,17 @@ fn id_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
     }
 }
 
-/// A player name starting with `:` marks a game-spawned bot.
+/// A player name starting with `:` marks a game-spawned bot (`:` is not allowed in human nicknames).
 pub fn is_bot_name(name: &str) -> bool {
-    name.starts_with(':')
+    name.trim().starts_with(':')
+}
+
+/// A localisation-key bot name used in operation / event battles (e.g. `IDS_OP_10_EN_0101`, `IDS_BER_TR_1`).
+/// Legal human nicknames can share this shape (e.g. `IDS_SNIPER`), so only apply it in modes that spawn key-named bots.
+pub fn is_key_bot_name(name: &str) -> bool {
+    name.trim()
+        .strip_prefix("IDS_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
 }
 
 impl Vehicle {
@@ -74,6 +82,13 @@ pub fn recorded(group: Option<&str>, per_team: Option<u64>) -> bool {
 /// An operation (行动): not in the history, but its log is kept for the upload alone (user, 2026-12-17, "普通剧情是行动不是指人机";
 pub fn operation(group: Option<&str>) -> bool {
     group == Some("pve")
+}
+
+/// Any PvE mode (`pve`, `pve_premade`, `pve_tutorial`, ...), compared case-insensitively after trimming.
+/// Separate from `operation` (which controls the upload path).
+pub fn pve_group(group: Option<&str>) -> bool {
+    let Some(g) = group.map(str::trim) else { return false };
+    g.eq_ignore_ascii_case("pve") || g.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("pve_"))
 }
 
 /// The mode the server says a finished battle was, `commonList[5]` of its results, as a `matchGroup`: the header calls
@@ -125,6 +140,10 @@ pub fn counted_json(arena: &serde_json::Value) -> bool {
 }
 
 impl Arena {
+    /// A battle of Lesta's client (its version, not the region a setting or a guess gave): which ship table it reads.
+    pub fn lesta(&self) -> bool {
+        self.client_version_from_xml.as_deref().is_some_and(crate::live::lesta::is_client)
+    }
     pub fn random(&self) -> bool {
         random(self.match_group.as_deref(), self.players_per_team)
     }
@@ -133,6 +152,18 @@ impl Arena {
     }
     pub fn clan(&self) -> bool {
         self.match_group.as_deref() == Some("clan")
+    }
+    /// Modes that spawn localisation-key bots: PvE modes (`pve`, `pve_*`) and `event`
+    /// (compared case-insensitively after trimming).
+    pub fn key_bots(&self) -> bool {
+        let group = self.match_group.as_deref();
+        pve_group(group) || group.is_some_and(|g| g.trim().eq_ignore_ascii_case("event"))
+    }
+    /// Whether a live-roster seat is a bot (`:` everywhere, plus localisation-key names in `key_bots` modes).
+    /// The player's own seat (`relation == 0`) is never a bot, whatever his name.
+    /// Use only on the live battle path; never in history, prune, seen, digest, or recorded checks.
+    pub fn bot_vehicle(&self, vehicle: &Vehicle) -> bool {
+        vehicle.relation != 0 && (is_bot_name(&vehicle.name) || (self.key_bots() && is_key_bot_name(&vehicle.name)))
     }
     pub fn recorded(&self) -> bool {
         recorded(self.match_group.as_deref(), self.players_per_team) && !(self.random() && self.has_bots())
@@ -171,7 +202,16 @@ pub fn parse_arena_bytes(bytes: &[u8]) -> Result<Arena> {
 /// caller looks again.
 pub fn read_arena(path: &Path) -> Result<Arena> {
     let bytes = std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))?;
-    parse_arena_bytes(&bytes).or_else(|e| lesta_arena(path, &bytes).ok_or(e))
+    parse_arena_bytes(&bytes).or_else(|e| lesta_arena(path, &bytes).or_else(|| finished_lesta(path, &bytes)).ok_or(e))
+}
+
+/// A finished Lesta replay: its header has no `vehicles` either, they are in its own stream's roster (`replay::read`).
+fn finished_lesta(path: &Path, bytes: &[u8]) -> Option<Arena> {
+    if !bytes.starts_with(&MAGIC) {
+        return None;
+    }
+    let (arena, _) = crate::live::replay::read(path).ok()?;
+    parse_arena_bytes(&serde_json::to_vec(&arena).ok()?).ok()
 }
 
 fn lesta_arena(path: &Path, bytes: &[u8]) -> Option<Arena> {
@@ -268,6 +308,115 @@ mod tests {
             let typed = parse_arena_bytes(v.to_string().as_bytes()).unwrap();
             assert_eq!((typed.random(), typed.has_bots(), typed.recorded()), (r, bots, rec));
             assert_eq!((random_json(v), has_bots_json(v), human_random_json(v), recorded_json(v)), (r, bots, hum, rec));
+        }
+    }
+
+    #[test]
+    fn is_bot_name_matches_colon_only_and_key_bot_matches_ids() {
+        assert!(is_bot_name(":Moore:"));
+        assert!(is_bot_name(" :Moore: "));
+        assert!(!is_bot_name("IDS_SNIPER"));
+        assert!(!is_bot_name("IDS_OP_CONVOY_FLAGSHIP"));
+        assert!(!is_bot_name("IDS_BER_TR_1"));
+        assert!(!is_bot_name("Player_01"));
+
+        assert!(is_key_bot_name("IDS_OP_CONVOY_FLAGSHIP"));
+        assert!(is_key_bot_name("IDS_BER_TR_1"));
+        assert!(is_key_bot_name(" IDS_BER_TR_1 "));
+        assert!(is_key_bot_name("IDS_SNIPER"));
+        assert!(!is_key_bot_name("IDS_"));
+        assert!(!is_key_bot_name("IDS_Sniper"));
+        assert!(!is_key_bot_name(":Moore:"));
+        assert!(!is_key_bot_name("Player_01"));
+    }
+
+    #[test]
+    fn pve_group_matches_pve_and_pve_underscore_case_insensitively() {
+        assert!(pve_group(Some("pve")));
+        assert!(pve_group(Some("PVE")));
+        assert!(pve_group(Some(" pve ")));
+        assert!(pve_group(Some("pve_premade")));
+        assert!(pve_group(Some("pve_tutorial")));
+        assert!(pve_group(Some("PVE_TUTORIAL")));
+        assert!(!pve_group(Some("pvp")));
+        assert!(!pve_group(Some("event")));
+        assert!(!pve_group(Some("pve2")));
+        assert!(!pve_group(None));
+    }
+
+    #[test]
+    fn pvp_human_ids_sniper_is_recorded_and_not_a_bot() {
+        let json = serde_json::json!({
+            "vehicles": [
+                { "id": 1, "name": "IDS_SNIPER", "relation": 0, "shipId": 1 },
+                { "id": 2, "name": "Player_02", "relation": 2, "shipId": 1 }
+            ],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12
+        });
+        let arena = parse_arena_bytes(json.to_string().as_bytes()).unwrap();
+        assert!(arena.recorded());
+        assert!(!arena.has_bots());
+        assert!(!arena.bot_vehicle(&arena.vehicles[0]));
+        assert!(arena.bot_vehicle(&Vehicle { id: 9, name: " :Moore: ".into(), relation: 2, ship_id: "1".into() }));
+
+        for group in ["PVP", " ranked ", "Clan"] {
+            let other = Arena { match_group: Some(group.into()), ..arena.clone() };
+            assert!(!other.bot_vehicle(&other.vehicles[0]), "{group} must not treat IDS_SNIPER as key bot");
+        }
+    }
+
+    #[test]
+    fn event_arena_bot_seat_matches_key_and_colon_bots() {
+        let json = serde_json::json!({
+            "vehicles": [
+                { "id": 1, "name": "Ally1", "relation": 0, "shipId": 1 },
+                { "id": 2, "name": "IDS_BER_TR_1", "relation": 2, "shipId": 1 }
+            ],
+            "matchGroup": "event",
+            "playersPerTeam": 12
+        });
+        let arena = parse_arena_bytes(json.to_string().as_bytes()).unwrap();
+        assert!(arena.bot_vehicle(&arena.vehicles[1]));
+        assert!(arena.bot_vehicle(&Vehicle { id: 9, name: " :Moore: ".into(), relation: 2, ship_id: "1".into() }));
+        assert!(!arena.bot_vehicle(&arena.vehicles[0]));
+
+        // the player himself, named like a key, is never a bot, while an enemy sharing that key name still is (B9)
+        let same_name = parse_arena_bytes(
+            br#"{"matchGroup":"event","vehicles":[{"id":1,"name":"IDS_BER_TR_1","relation":0,"shipId":1},{"id":2,"name":"IDS_BER_TR_1","relation":2,"shipId":1}]}"#,
+        )
+        .unwrap();
+        assert!(!same_name.bot_vehicle(&same_name.vehicles[0]));
+        assert!(same_name.bot_vehicle(&same_name.vehicles[1]));
+    }
+
+    #[test]
+    fn key_bots_only_in_pve_and_event_modes() {
+        let base = parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":1}]}"#).unwrap();
+        let enemy_key = Vehicle { id: 2, name: "IDS_SNIPER".into(), relation: 2, ship_id: "1".into() };
+        for group in [Some("brawl"), Some("cooperative"), Some("training"), Some("pvp"), Some("ranked"), Some("clan"), Some(""), None] {
+            let arena = Arena { match_group: group.map(str::to_string), ..base.clone() };
+            assert!(!arena.bot_vehicle(&enemy_key), "{group:?} must not treat IDS_SNIPER as key bot");
+        }
+        for group in ["event", " EVENT ", "pve", "PVE_premade"] {
+            let arena = Arena { match_group: Some(group.to_string()), ..base.clone() };
+            assert!(arena.bot_vehicle(&enemy_key), "{group:?} must treat IDS_SNIPER as key bot");
+        }
+    }
+
+    #[test]
+    fn own_seat_is_never_bot_even_with_colon_prefix() {
+        for group in ["pvp", "event"] {
+            let json = serde_json::json!({
+                "matchGroup": group,
+                "vehicles": [
+                    { "id": 1, "name": ":Self:", "relation": 0, "shipId": 1 },
+                    { "id": 2, "name": ":Bot:", "relation": 2, "shipId": 1 }
+                ]
+            });
+            let arena = parse_arena_bytes(json.to_string().as_bytes()).unwrap();
+            assert!(!arena.bot_vehicle(&arena.vehicles[0]), "{group}: own seat must never be bot");
+            assert!(arena.bot_vehicle(&arena.vehicles[1]), "{group}: enemy colon bot must be bot");
         }
     }
 }

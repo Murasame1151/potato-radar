@@ -33,23 +33,32 @@ pub fn cached(cache: &Path) -> Result<ExpectedMap> {
 }
 
 /// The table the release's zip carries beside the exe (`from`) into the data folder (`cache`), unless the one there is
-/// as new (by the table's own `time`); `from` is removed either way. True when it was taken.
+/// as new (by the table's own `time`); `from` is removed unless writing it failed (it is tried again at the next start).
+/// The file taken is dated by that `time`, so `load` still downloads a newer one when it is older than a day. True when
+/// it was taken.
 pub fn adopt(from: &Path, cache: &Path) -> Result<bool> {
+    if !crate::own::absent(from) && !crate::own::file(from) {
+        anyhow::bail!("{} 不是普通文件", from.display());
+    }
     let text = std::fs::read_to_string(from)?;
     let time = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok().and_then(|v| v["time"].as_f64());
-    let taken = (|| {
-        let newer = !parse(&text)?.is_empty() && std::fs::read_to_string(cache).ok().and_then(|t| time(&t)) < time(&text);
-        if newer {
-            if let Some(dir) = cache.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            crate::cache::replace(cache, &text)?;
-        }
-        Ok(newer)
-    })();
-    // a broken one too: it would only be read and refused again at every start
-    std::fs::remove_file(from).ok();
-    taken
+    let parsed = parse(&text);
+    let made = time(&text);
+    if !(parsed.as_ref().is_ok_and(|m| !m.is_empty()) && std::fs::read_to_string(cache).ok().and_then(|t| time(&t)) < made) {
+        // a broken one too: it would only be read and refused again at every start
+        crate::own::remove_file(from).ok();
+        return parsed.map(|_| false);
+    }
+    if let Some(dir) = cache.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::cache::replace(cache, &text)?;
+    let at = made.and_then(|t| Duration::try_from_secs_f64(t).ok()).and_then(|d| SystemTime::UNIX_EPOCH.checked_add(d));
+    if let Some(at) = at {
+        std::fs::File::options().write(true).open(cache).and_then(|f| f.set_modified(at)).ok();
+    }
+    crate::own::remove_file(from).ok();
+    Ok(true)
 }
 
 /// Uses the cache when it is younger than a day; on download failure falls back to a stale cache.

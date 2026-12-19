@@ -17,15 +17,16 @@ fn every_player_has_an_account_id_from_the_first_part_of_the_stream() {
     let (arena, stream) = replay::read(&file).unwrap();
     let defs = || Defs::load(&model.join("export").join("defs"), arena["clientVersionFromXml"].as_str().unwrap_or_default()).unwrap();
     let ids = replay::accounts(defs(), &stream);
-    let humans: Vec<&str> = arena["vehicles"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).filter(|n| !n.starts_with(':')).collect();
+    let parsed = radar_core::arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
+    let humans: Vec<&str> = parsed.vehicles.iter().filter(|v| !parsed.bot_vehicle(v)).map(|v| v.name.as_str()).collect();
     assert!(!humans.is_empty());
     for name in &humans {
-        assert!(ids.get(*name).is_some_and(|id| *id > 0), "{}: no account id for {name}", file.display());
+        assert!(ids.get(*name).is_some_and(|e| e.human.is_some()), "{}: no account id for {name}", file.display());
     }
     // the roster comes with the first packets: a tenth of the stream has it all
     assert_eq!(replay::accounts(defs(), &stream[..stream.len() / 10]), ids);
     assert!(replay::accounts(defs(), &[]).is_empty());
     if arena["playerName"].as_str().is_some() && std::env::var("RADAR_TEST_CN").is_ok() {
-        assert!(ids.values().all(|id| *id >= 7_000_000_000), "China server accounts start at 7,000,000,000");
+        assert!(ids.values().filter_map(|e| e.human).all(|id| id >= 7_000_000_000), "China server accounts start at 7,000,000,000");
     }
 }

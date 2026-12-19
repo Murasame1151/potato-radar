@@ -1,7 +1,7 @@
 //! What vortex and the clans portal answer, read into the records both sides use. Moved here from
 //! radar-core's `fetch/parse.rs` so the client, a verifying client and the server read an answer the same way.
 use crate::{Account, Combat, Ships};
-use radar_model_sys::{ClanInfo, DeepStats};
+use radar_model_sys::{ClanInfo, DeepStats, PlayerClan};
 use serde_json::Value;
 
 /// `v[a]`, else `v[b]`: WG and vortex name the same number differently.
@@ -25,6 +25,14 @@ pub fn karma_of(account: &Value) -> Option<i64> {
     account["statistics"]["basic"]["karma"].as_i64()
 }
 
+/// Non-hidden account object with a non-empty string `name` and a JSON object `statistics` that omits `pvp`
+/// (measured 2026-12-19: Vortex omits `statistics.pvp` for an existing account with zero random battles).
+pub fn is_zero_pvp_account(account: &Value) -> bool {
+    !is_hidden(account)
+        && account.get("name").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        && account.get("statistics").and_then(Value::as_object).is_some_and(|s| !s.contains_key("pvp"))
+}
+
 /// Vortex `data[id]` or WG `account/info` `data[id]`.
 pub fn parse_deep(account: &Value) -> Option<DeepStats> {
     if account.is_null() || account["deleted"].as_bool() == Some(true) {
@@ -32,7 +40,7 @@ pub fn parse_deep(account: &Value) -> Option<DeepStats> {
     }
     let stats = &account["statistics"];
     let created_at = stats["basic"]["created_at"].as_i64().or_else(|| account["created_at"].as_i64()).or_else(|| account["created_at"].as_f64().map(|x| x as i64));
-    if is_hidden(account) || !stats["pvp"].is_object() {
+    if is_hidden(account) || (!stats["pvp"].is_object() && !is_zero_pvp_account(account)) {
         return (created_at.is_some() || is_hidden(account)).then(|| DeepStats { created_at, has_pvp: false, ..Default::default() });
     }
     let (pvp, rank, club, div2, div3) = (&stats["pvp"], &stats["rank_solo"], &stats["club"], &stats["pvp_div2"], &stats["pvp_div3"]);
@@ -67,9 +75,66 @@ pub fn parse_vortex_ships(v: &Value) -> Option<Ships> {
     Some(v["statistics"].as_object()?.iter().map(|(id, ship)| (id.clone(), parse_combat(&ship["pvp"]))).filter(|(_, c)| c.battles > 0).collect())
 }
 
+/// Civil date-time to Unix seconds (Howard Hinnant's `days_from_civil`); no range checks.
+fn civil_unix(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + hh * 3600 + mm * 60 + ss
+}
+
+/// Civil date-time `YYYY-MM-DDTHH:MM:SS...` to Unix seconds.
+pub fn parse_iso_unix(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    Some(civil_unix(num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?))
+}
+
+/// Vortex `accounts/{id}/clans/`: `None` unless `v` is a non-error JSON object whose `data` object carries
+pub fn parse_vortex_clan_checked(v: &Value) -> Option<PlayerClan> {
+    if !v.is_object() || v["status"].as_str() == Some("error") {
+        return None;
+    }
+    let d = v.get("data")?.as_object()?;
+    let raw_id = d.get("clan_id")?;
+    if raw_id.is_null() {
+        return Some(PlayerClan::default());
+    }
+    let id = raw_id
+        .as_i64()
+        .filter(|&id| u64::try_from(id).is_ok_and(crate::check::valid_account_id))?;
+    let joined_at = d
+        .get("joined_at")
+        .and_then(|j| j.as_i64().or_else(|| j.as_str().and_then(parse_iso_unix)));
+    Some(PlayerClan {
+        clan_id: Some(id),
+        tag: d
+            .get("clan")
+            .and_then(|c| c.get("tag"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        role: d.get("role").and_then(Value::as_str).map(str::to_owned),
+        joined_at,
+    })
+}
+
+/// Vortex `accounts/{id}/clans/` (infallible wrapper; returns `PlayerClan::default()` when invalid).
+pub fn parse_vortex_clan(v: &Value) -> PlayerClan {
+    parse_vortex_clan_checked(v).unwrap_or_default()
+}
+
 /// WG clans portal `clanbase/<id>/claninfo/`.
 pub fn parse_clan_info(clan_id: i64, v: &Value) -> Option<ClanInfo> {
-    let cv = v.get("clanview")?;
+    if !v.is_object() || v["status"].as_str() == Some("error") {
+        return None;
+    }
+    let cv = v.get("clanview").filter(|cv| cv.is_object())?;
     let (wl, mx) = (&cv["wows_ladder"], &cv["wows_ladder"]["max_position"]);
     Some(ClanInfo {
         clan_id,
@@ -92,14 +157,27 @@ impl Account {
             return Some(Account { hidden: true, deep: parse_deep(account), ..Default::default() });
         }
         let stats = &account["statistics"];
-        stats["pvp"].is_object().then(|| Account {
-            hidden: false,
-            pvp: parse_combat(&stats["pvp"]),
-            solo: parse_combat(&stats["pvp_solo"]),
-            karma: karma_of(account),
-            base_xp: stats["pvp"]["original_exp"].as_u64(),
-            deep: parse_deep(account),
-        })
+        if stats["pvp"].is_object() {
+            Some(Account {
+                hidden: false,
+                pvp: parse_combat(&stats["pvp"]),
+                solo: parse_combat(&stats["pvp_solo"]),
+                karma: karma_of(account),
+                base_xp: stats["pvp"]["original_exp"].as_u64(),
+                deep: parse_deep(account),
+                last_battle: stats["basic"]["last_battle_time"].as_u64(),
+            })
+        } else if is_zero_pvp_account(account) {
+            Some(Account {
+                hidden: false,
+                karma: karma_of(account),
+                deep: parse_deep(account),
+                last_battle: stats["basic"]["last_battle_time"].as_u64(),
+                ..Default::default()
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -123,5 +201,92 @@ mod tests {
         assert_eq!(a.deep.map(|d| (d.pvp_battles, d.pvp_xp, d.created_at)), Some((45, 81000, Some(5))));
         assert!(Account::from_vortex(&serde_json::json!({"name": "x", "hidden_profile": true})).unwrap().hidden);
         assert!(Account::from_vortex(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn vortex_clan() {
+        let iso = parse_vortex_clan(&serde_json::json!({"data": {"clan_id": 42, "role": "private", "joined_at": "2024-01-01T00:00:00+00:00", "clan": {"tag": "TAG"}}}));
+        assert_eq!(iso, PlayerClan { clan_id: Some(42), tag: Some("TAG".into()), role: Some("private".into()), joined_at: Some(1_704_067_200) });
+        let num = parse_vortex_clan(&serde_json::json!({"data": {"clan_id": 42, "role": "commander", "joined_at": 1_700_000_000, "clan": {"tag": ""}}}));
+        assert_eq!(num, PlayerClan { clan_id: Some(42), tag: None, role: Some("commander".into()), joined_at: Some(1_700_000_000) });
+        let none = parse_vortex_clan(&serde_json::json!({"data": {"clan_id": null, "role": null, "joined_at": null, "clan": {}}}));
+        assert_eq!(none, PlayerClan::default());
+
+        let max_id = crate::check::MAX_ACCOUNT_ID as i64;
+        assert_eq!(parse_vortex_clan_checked(&serde_json::json!({"status": "ok", "data": {"clan_id": 1}})), Some(PlayerClan { clan_id: Some(1), ..Default::default() }));
+        assert_eq!(parse_vortex_clan_checked(&serde_json::json!({"status": "ok", "data": {"clan_id": max_id}})), Some(PlayerClan { clan_id: Some(max_id), ..Default::default() }));
+        assert_eq!(parse_vortex_clan_checked(&serde_json::json!({"status": "ok", "data": {"clan_id": null, "clan": {"tag": "IGNORED"}}})), Some(PlayerClan::default()));
+        for bad in [
+            serde_json::json!({"status": "ok", "data": {}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": "42"}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": false}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": {}}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": []}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": 42.5}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": 0}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": -1}}),
+            serde_json::json!({"status": "ok", "data": {"clan_id": max_id + 1}}),
+            serde_json::json!({"status": "error", "data": {"clan_id": null}}),
+            serde_json::json!({"status": "error", "data": {"clan_id": 42}}),
+            Value::Null,
+            serde_json::json!([]),
+        ] {
+            assert_eq!(parse_vortex_clan_checked(&bad), None, "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn clan_info_validation() {
+        for bad in [
+            serde_json::json!({"clanview": null}),
+            serde_json::json!({"clanview": []}),
+            serde_json::json!({"clanview": "bad"}),
+            serde_json::json!({"status": "error", "clanview": {"clan": {"tag": "TAG"}}}),
+            Value::Null,
+            serde_json::json!([]),
+        ] {
+            assert_eq!(parse_clan_info(42, &bad), None, "must reject {bad}");
+        }
+        let ok = parse_clan_info(42, &serde_json::json!({"clanview": {"clan": {"tag": "TAG"}, "wows_ladder": {"league": 1}}})).unwrap();
+        assert_eq!((ok.clan_id, ok.tag.as_deref(), ok.league), (42, Some("TAG"), Some(1)));
+    }
+
+    #[test]
+    fn zero_battle_account_without_pvp_reads_as_zero_and_malformed_shapes_stay_none() {
+        let zero_json = serde_json::json!({
+            "statistics": {
+                "mastery_sign": "…",
+                "mark_of_excellence": {"personal": {}, "division": {}}
+            },
+            "name": "Player_9235170860",
+            "created_at": 1_718_576_136.0,
+            "activated_at": 1_718_576_136.0,
+            "visibility_settings": false
+        });
+        let a = Account::from_vortex(&zero_json).expect("zero-battle account without statistics.pvp must parse");
+        assert!(!a.hidden);
+        assert_eq!(a.pvp, Combat::default());
+        assert_eq!(a.solo, Combat::default());
+        assert_eq!(a.base_xp, None);
+        assert_eq!(a.deep, Some(DeepStats { created_at: Some(1_718_576_136), has_pvp: true, ..Default::default() }));
+        assert!(crate::check::sound(&crate::Stats { account: a, ships: crate::Ships::new() }));
+
+        for bad in [
+            serde_json::json!({"name": "Player_1"}),
+            serde_json::json!({"name": "Player_1", "statistics": null}),
+            serde_json::json!({"name": "Player_1", "statistics": []}),
+            serde_json::json!({"statistics": {}}),
+            serde_json::json!({"name": null, "statistics": {}}),
+            serde_json::json!({"name": "", "statistics": {}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": null}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": []}}),
+            serde_json::json!({"name": "Player_1", "statistics": {"pvp": 0}}),
+        ] {
+            assert!(Account::from_vortex(&bad).is_none(), "must reject {bad}");
+        }
+
+        let hidden = Account::from_vortex(&serde_json::json!({"name": "Player_1", "hidden_profile": true, "created_at": 100})).unwrap();
+        assert!(hidden.hidden);
+        assert_eq!(hidden.deep.map(|d| (d.has_pvp, d.created_at)), Some((false, Some(100))));
     }
 }

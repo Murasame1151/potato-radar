@@ -4,10 +4,11 @@ use super::*;
 /// 重点, 阵容 or 数据 of `b`.
 pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, mut y: f32) -> f32 {
     if let (Tab::Focus, Some(brief)) = (v.tab, m.brief.as_ref().filter(|_| m.past.is_some())) {
-        y = history::verdict(pen, brief, d, v, y);
+        y = history::verdict(pen, brief, b.mode == "clan", d, v, y);
     }
     if m.past.is_none() && !b.waits("stats") {
-        y = failed(pen, b, y);
+        // a replay is not the live battle: 重查 would ask the live service
+        y = failed(pen, b, y, d.playback.is_none());
     }
     if let (Tab::Focus, Some(f)) = (v.tab, m.frame.as_ref().filter(|_| !m.ended && m.past.is_none() && !b.waits("stats"))) {
         y = alerts(pen, f, b, v, y);
@@ -50,7 +51,7 @@ pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, 
 }
 
 /// How many players' stats could not be read, and 重试 once nobody is being looked up any more.
-fn failed(pen: &mut Pen, b: &Battle, mut y: f32) -> f32 {
+fn failed(pen: &mut Pen, b: &Battle, mut y: f32, retry: bool) -> f32 {
     let failed: Vec<_> = b.everyone().filter(|p| p.status == "unavailable").collect();
     if failed.is_empty() {
         return y;
@@ -61,7 +62,7 @@ fn failed(pen: &mut Pen, b: &Battle, mut y: f32) -> f32 {
     pen.text(&text, pen.pane.0, line, Align::Left, (16.0, 400, MUTE));
     if failed.iter().any(|p| p.waits("stats")) {
         pen.spin(after, line);
-    } else {
+    } else if retry {
         let w = pen.width("重查", (16.0, 600, INK));
         pen.styled("重查", after, line, Align::Left, (16.0, 600, INK), TextStyle { underline: true, ..Default::default() });
         pen.hit(Rect::new(after, y, w, 24.0), Hit::Retry);
@@ -109,6 +110,15 @@ pub(super) fn cause(c: &Cause, b: &Battle, zh: bool) -> String {
                 Some("ally") => "被我方占领",
                 Some("enemy") => "被敌方占领",
                 _ => "变成中立",
+            })
+        }
+        // the owner stays, the capturer changed (20261218_194019 at 10:32 was 原因不明)
+        "capture" => {
+            let letter = (b'A' + c.zone.unwrap_or(0).min(25) as u8) as char;
+            format!("{letter}点{}", match c.ally {
+                Some(true) => "我方开始占",
+                Some(false) => "敌方开始占",
+                None => "没人占了",
             })
         }
         _ => "原因不明".into(),

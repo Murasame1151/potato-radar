@@ -220,8 +220,8 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         inputs: Inputs::default(),
         pending: raw.pending,
     };
-    // the ship is known whoever sails it
-    let strength = catalog.strength(&view.ship.id);
+    // the ship is known whoever sails it; a test ship by the similar ship standing in for it
+    let strength = catalog.strength(view.ship.stand_in.as_deref().unwrap_or(&view.ship.id));
     view.inputs.ship_std = strength.and_then(|s| s[3]);
     view.inputs.ship_str = view.inputs.ship_std;
     // Mode::Full clan & deep stats (including created_at on hidden profiles) are retained regardless of Ready status
@@ -234,7 +234,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     }
     let o = raw.overall;
     if view.ship.tier > 0 {
-        let near = raw.ships.iter().filter(|(id, _)| (catalog.tier(id).unwrap_or(0) as i32 - view.ship.tier as i32).abs() <= 1);
+        let near = raw.ships.iter().filter(|(id, _)| catalog.tier(id).filter(|t| *t > 0).is_some_and(|t| (t as i32 - view.ship.tier as i32).abs() <= 1));
         let (battles, wins) = near.fold((0, 0), |(b, w), (_, c)| (b + c.battles, w + c.wins));
         view.inputs.band_wr = Some(rating::padded_rate(wins, battles, rating::BAND_PAD));
     }
@@ -288,7 +288,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     let reroll = REROLL_BATTLES.contains(&o.battles)
         && n5 >= REROLL_MIN
         && pr5.is_some_and(|p| p >= REROLL_PR)
-        && (w5 + 25) as f64 / (n5 + 50) as f64 * 100.0 >= REROLL_WR
+        && (w5 as f64 + 25.0) / (n5 as f64 + 50.0) * 100.0 >= REROLL_WR
         && !(raw.solo.battles >= REROLL_SOLO && solo_wr.is_some_and(|s| s < 50.0));
     let monster = view.ship.tier >= 8 && nlo >= MONSTER_MIN && (prlo.is_some_and(|p| p >= MONSTER_PR) || pct(wlo, nlo) >= MONSTER_WR) && pct(wlo, nlo) >= MONSTER_WR_MIN && n8 < MONSTER_HIGH;
     let part = division_part(o, raw.solo);
@@ -390,7 +390,7 @@ fn stand_ins(ships: Vec<(bool, Ship)>) -> Vec<Ship> {
         .collect()
 }
 
-/// `raws` must be in arena vehicle order (as `cache::PlayerCache::plan` and `cache::fetch_cached` return them).
+/// `raws` must be in arena vehicle order (as `cache::PlayerCache::plan` returns them).
 pub fn build(arena: &Arena, region: Region, raws: Vec<RawPlayer>, catalog: &Catalog, expected: &ExpectedMap) -> BattleView {
     let (mut allies, mut enemies) = (Vec::new(), Vec::new());
     let pending = ["stats", "extras"].iter().filter(|what| raws.iter().any(|r| r.pending.iter().any(|p| p == *what))).map(|what| what.to_string()).collect();
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_test_ship_sails_as_the_ship_it_was_matched_against() {
-        let ship = |id: &str, tier: u8, kind: &str| Ship { id: id.into(), name: "x".into(), tier, kind: kind.into(), nation: "usa".into(), stand_in: None };
+        let ship = |id: &str, tier: u8, kind: &str| Ship { id: id.into(), name: "x".into(), tier, kind: kind.into(), nation: "usa".into(), stand_in: None, lesta: false };
         let unknown = |id: &str| ship(id, 0, "Unknown");
         // our side has a test ship where theirs has a tier-10 cruiser no ship of ours matches
         let got = stand_ins(vec![(true, ship("1", 10, "Battleship")), (true, unknown("99")), (false, ship("2", 10, "Battleship")), (false, ship("3", 10, "Cruiser"))]);
@@ -515,6 +515,8 @@ mod tests {
         assert!(!division_part(c(1000, 560), c(400, 200)));
         // the sheet's first, TGLA; an id not on it
         assert!(super_boss(2033246478) && !super_boss(2000000001));
+        // _Saki taken off the list (2026-12-19), and kept off if the list is made again
+        assert!(!super_boss(2007854337));
         // on the list with a hidden profile: still marked
         let catalog = Catalog::load(None);
         let raw = RawPlayer { account_id: Some("2033246478".into()), status: Status::Hidden, ..RawPlayer::new("TGLA") };
@@ -644,5 +646,32 @@ mod tests {
         let v_unk = player_view(raw_low, unknown_t10, false, &catalog, &expected_low_missing);
         let wr_unk = v_unk.ship_stats.as_ref().unwrap().win_rate_adj.unwrap();
         assert!((wr_unk - rating::padded_win_rate(354.0, 510)).abs() < 1e-9, "wr_unk={wr_unk}");
+    }
+
+    #[test]
+    fn audit_s18_c5_player_view_reroll_does_not_overflow_on_large_ship_counts() {
+        let ship_id = "4276041424"; // Yamato (tier 10)
+        let pvp = Combat { battles: 100, wins: 60, damage: 5_000_000, frags: 100, survived: 40 };
+        let big = Combat {
+            battles: u64::MAX - 10,
+            wins: u64::MAX - 20,
+            damage: u64::MAX,
+            frags: u64::MAX,
+            survived: u64::MAX - 20,
+        };
+        let stats = relay_proto::Stats {
+            account: relay_proto::Account { pvp, ..Default::default() },
+            ships: [(ship_id.to_string(), big)].into_iter().collect(),
+        };
+        assert!(crate::relay::plausible_stats(&stats));
+
+        let raw = RawPlayer { status: Status::Ready, overall: pvp, ships: stats.ships, ..RawPlayer::new("overflow") };
+        let catalog = Catalog::load(None);
+        let expected = ExpectedMap::from([(
+            ship_id.to_string(),
+            Expected { damage: 50_000.0, frags: 0.35, win_rate: 50.0 },
+        )]);
+        let v = player_view(raw, catalog.get(ship_id), false, &catalog, &expected);
+        assert!(v.flags.reroll, "near-u64::MAX ship counts must neither panic nor wrap to false");
     }
 }

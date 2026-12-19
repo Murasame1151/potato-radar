@@ -2,17 +2,18 @@
 //! then, in the background, each battle's players are looked up slowly, its replay is run through the live pipeline
 //! on a worker thread, and the log is settled and moved into live-log.
 use crate::feed::{LiveFeed, Plans, Poll};
-use crate::one_battle::{forecast, full_inputs, write_log};
+use crate::capture::{self, Capture};
+use crate::one_battle::{full_inputs, prediction, write_log};
 use crate::serve::{local_now, Recent, Served};
 use anyhow::{Context, Result};
 use radar_core::history::{self, Settler};
 use radar_core::live::{self, model::Blame, replay};
 use radar_core::plan_a::{seat, Mode};
 use radar_core::recent::store::{self, Progress};
-use radar_core::recent::{log, Log};
+use radar_core::recent::{digest, log, Log};
 use radar_core::{arena, battle, cache, expected, fetch, game, relay, ships};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,10 @@ pub(crate) struct Cfg {
     pub(crate) replays: Vec<PathBuf>,
     pub(crate) plans: Option<Plans>,
     pub(crate) blame: Option<Blame>,
+    /// `serve`'s lock of history-results.json, which /history and a backup's import write too.
+    pub(crate) listing: Arc<Mutex<()>>,
+    /// One 录像回放 request at a time (`view`).
+    pub(crate) view_busy: Mutex<()>,
 }
 
 /// How far the import is, for /recent.
@@ -52,6 +57,10 @@ pub(crate) struct Status {
 }
 
 impl Status {
+    pub(crate) fn busy(&self) -> bool {
+        self.phase.load(Ordering::Relaxed) != 0
+    }
+
     /// `import` of /recent: null when none is running. While the replays are read the counts are the sync's.
     pub(crate) fn json(&self, sync: &Progress) -> Value {
         let n = Ordering::Relaxed;
@@ -88,6 +97,10 @@ pub(crate) struct Job {
     pub(crate) full: Option<(seat::FullInputs, usize)>,
     /// "3 人没查到（why）" when lookups failed for a reason that may pass.
     pub(crate) missed: Option<String>,
+    /// This battle's settled session facts, pre-computed during `prepare` when its results layout is known.
+    pub(crate) past: Option<history::PastBattle>,
+    /// Earlier in-flight battles in this import run whose logs are not in `live-log` yet, for `Session`.
+    pub(crate) extra_past: Vec<history::PastBattle>,
 }
 
 impl Job {
@@ -97,8 +110,12 @@ impl Job {
     }
 }
 
-/// Infers the region of one replay from its owner's account id; falls back to `fallback` and logs if absent.
-pub(crate) fn replay_region(file: &Path, fallback: game::Region, id: &str) -> game::Region {
+/// Infers the region of one replay from its owner's account id; falls back to `fallback` and logs if absent. A replay
+/// of Lesta's client (`lesta`, by its version) is Lesta's whatever the client the program watches.
+pub(crate) fn replay_region(file: &Path, fallback: game::Region, lesta: bool, id: &str) -> game::Region {
+    if lesta {
+        return game::Region::Ru;
+    }
     // the China server's ids are not in WG's ranges: a China client's replays stay China
     if fallback == game::Region::Cn {
         return fallback;
@@ -112,11 +129,19 @@ pub(crate) fn replay_region(file: &Path, fallback: game::Region, id: &str) -> ga
     }
 }
 
+/// What a replay worker (`fill`) hands back to `once` to commit into `live-log` in battle order.
+pub(crate) enum Staged {
+    /// Complete log staged in `stage` for `account`; `once` moves it into `live-log` in battle order.
+    File { path: PathBuf, account: i64 },
+    /// Already committed directly into `live-log` (test fillers).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Done(Log),
+}
+
 /// (arena JSON, packet stream) of a finished replay: `replay::read`, or a test's.
 pub(crate) type Read = dyn Fn(&Path) -> Result<(Value, Vec<u8>)> + Send + Sync;
-/// Writes a job's log into live-log, using the folder given for the unfinished file, and returns what the log adds to
-/// the battle's row: `fill`, or a test's.
-pub(crate) type Fill = dyn Fn(&Cfg, &Path, Job) -> Result<Log> + Send + Sync;
+/// Stages a job's log in the given temporary folder and returns `Staged` for `once` to commit in battle order.
+pub(crate) type Fill = dyn Fn(&Cfg, &Path, Job) -> Result<Staged> + Send + Sync;
 
 /// The file that says an import was begun and from when its battles are (civil seconds, as
 /// `history::parse_battle_time` counts them). It stays until every battle has its log, so an import cut short by
@@ -125,21 +150,26 @@ fn marker(data: &Path) -> PathBuf {
     data.join("import.json")
 }
 
+/// An import was cut short: the marker is a plain file (a link or a folder under its name starts nothing).
+fn resumes(data: &Path) -> bool {
+    radar_core::own::file(&marker(data))
+}
+
 /// Runs for as long as `serve` does: an import the marker says was cut short at once, then one per click (`kicked`).
 /// After each import `learner` looks again: the battles it filled now have logs the personal correction learns from.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Served>>, status: Arc<Status>, mut kicked: UnboundedReceiver<()>, read: Arc<Read>, fill: Arc<Fill>, learner: Option<crate::learn::Learner>) {
     let marker = marker(&cfg.data);
-    let mut resume = marker.exists();
+    let mut resume = resumes(&cfg.data);
     loop {
         if !resume {
             if kicked.recv().await.is_none() {
                 return;
             }
             // one that left battles for later keeps its start: a click then goes on with the same month
-            if !marker.exists() {
+            if radar_core::own::absent(&marker) {
                 let now = history::parse_battle_time(&local_now().replace(['-', ':'], "").replace('T', "_")).unwrap_or_default();
-                if let Err(e) = std::fs::write(&marker, json!({ "since": now - DAYS * 86_400 }).to_string()) {
+                if let Err(e) = cache::replace(&marker, json!({ "since": now - DAYS * 86_400 }).to_string()) {
                     eprintln!("导入录像没开始: {e}");
                     status.phase.store(0, Ordering::Relaxed);
                     continue;
@@ -150,16 +180,40 @@ pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Ser
         let since = std::fs::read(&marker).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["since"].as_i64()).unwrap_or_default();
         match once(&cfg, &recent, &state, &status, since, &read, &fill).await {
             // every battle has its log, or never will: the next click starts a new month
-            Ok(0) => drop(std::fs::remove_file(&marker)),
+            Ok(0) => drop(radar_core::own::remove_file(&marker)),
             Ok(left) => eprintln!("导入录像：{left} 局的战绩没查到，下次启动或再点一次接着补"),
             Err(e) => eprintln!("导入录像中断: {e:#}"),
         }
         if let Some(l) = &learner {
             l.kick();
         }
-        status.phase.store(0, Ordering::Relaxed);
         while kicked.try_recv().is_ok() {} // clicks during the run asked for what it was doing
+        // after: a click from here on finds the phase 0 and its kick waits in the channel for the next run
+        status.phase.store(0, Ordering::Relaxed);
     }
+}
+
+/// Ensures `dir` exists as a folder of the radar's own (never a link or junction).
+fn ensure_own_dir(dir: &Path) -> Result<()> {
+    if radar_core::own::absent(dir) {
+        std::fs::create_dir_all(dir)?;
+    }
+    anyhow::ensure!(radar_core::own::dir(dir), "{} 不是本程序自己的目录", dir.display());
+    Ok(())
+}
+
+/// Renames a staged log into `logs` only after verifying `logs` is a folder of our own and `dest` is not a link.
+/// A log of this battle that came meanwhile (a backup imported, `.jsonl` or `.pack`) is kept, never replaced.
+// shortcut: checked, then renamed; a log written in the microseconds between is replaced; no-overwrite MoveFileExW if that ever matters
+fn commit_log(logs: &Path, staged: &Path, dest: &Path, account: i64) -> Result<Log> {
+    ensure_own_dir(logs)?;
+    let there = [dest.to_path_buf(), dest.with_extension("pack")];
+    if !there.iter().all(|p| radar_core::own::absent(p)) {
+        anyhow::ensure!(there.iter().all(|p| radar_core::own::absent(p) || radar_core::own::file(p)), "{} 不是普通文件", dest.display());
+        return Ok(log::facts(dest, account));
+    }
+    std::fs::rename(staged, dest)?;
+    Ok(log::facts(dest, account))
 }
 
 /// One import of the random battles since `since`. Returns how many it left for the next (their lookups failed for a
@@ -167,6 +221,7 @@ pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Ser
 async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, status: &Arc<Status>, since: i64, read: &Arc<Read>, fill: &Arc<Fill>) -> Result<usize> {
     let started = Instant::now();
     let logs = cfg.data.join("live-log");
+    ensure_own_dir(&logs)?;
     // the rows first: the sync the server starts with, or one more for the replays written since
     status.phase.store(1, Ordering::Relaxed);
     {
@@ -181,7 +236,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     let mut todo: Vec<(String, PathBuf)> = recent
         .rows()
         .iter()
-        .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked") && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && !["jsonl", "pack"].iter().any(|x| logs.join(format!("{}.{x}", r.id)).exists()))
+        .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked") && history::parse_battle_time(&r.id).is_some_and(|t| t >= since) && ["jsonl", "pack"].iter().all(|x| radar_core::own::absent(&logs.join(format!("{}.{x}", r.id)))))
         .filter_map(|r| Some((r.id.clone(), files.get(&r.id)?.clone())))
         .collect();
     // oldest first: a battle's seats read the battles of the 90 minutes before it from their logs
@@ -196,26 +251,29 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
         return Ok(0);
     }
 
-    // the replays run on threads of their own, several at once (the user, 2026-12-13: "重放录像这种事情能不能并行加速"),
-    // at most half the cores and below normal priority: the game may be running
+    // the replays run in parallel on threads of their own, below normal priority (the game may be running), at most
+    // half the cores (user, 2026-12-13: "并行加速"). Each battle's 90-minute Session gets any still-running predecessors
+    // from `extra_past` (or waits if a predecessor lacks precomputed facts), and logs/results commit in battle order.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
-    let (jobs, taken) = std::sync::mpsc::channel::<Job>();
+    let (jobs, taken) = std::sync::mpsc::sync_channel::<(usize, Job)>(workers * 2);
     let taken = Arc::new(Mutex::new(taken));
-    let (report, mut reports) = tokio::sync::mpsc::unbounded_channel::<(String, Result<Log>)>();
+    let (report, mut reports) = tokio::sync::mpsc::unbounded_channel::<(usize, String, Result<Staged>)>();
     let stage = cfg.data.join("import-tmp");
-    let _ = std::fs::remove_dir_all(&stage); // what a run that was cut short left
-    for n in 0..workers {
-        let (cfg, fill, taken, report, stage) = (cfg.clone(), fill.clone(), taken.clone(), report.clone(), stage.join(n.to_string()));
+    radar_core::own::remove_dir_all(&stage)?; // what a run that was cut short left
+    ensure_own_dir(&stage)?;
+    for _ in 0..workers {
+        let (cfg, fill, taken, report, stage) = (cfg.clone(), fill.clone(), taken.clone(), report.clone(), stage.clone());
         std::thread::spawn(move || {
             // SAFETY: changes the priority of the calling thread only
             unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
             loop {
                 // the lock is held while waiting for a job, not while working on it
-                let Ok(job) = taken.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
+                let Ok((seq, job)) = taken.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
                 let (id, began) = (job.id.clone(), Instant::now());
-                let done = fill(&cfg, &stage, job);
+                let job_stage = stage.join(&id);
+                let done = fill(&cfg, &job_stage, job);
                 eprintln!("{id}: 导入重放 {:.1}s", began.elapsed().as_secs_f64());
-                if report.send((id, done)).is_err() {
+                if report.send((seq, id, done)).is_err() {
                     return;
                 }
             }
@@ -224,44 +282,211 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     drop(report);
 
     let clients = fetch::Clients::slow()?;
-    let (mut filled, mut skipped, mut left) = (0, 0, Vec::new());
-    let mut finish = |id: String, done: Result<Log>| {
-        match done {
-            Ok(log) => {
-                filled += 1;
-                recent.relog(&id, log);
-                // the result goes into history-results.json now: the battles after this one read it for their seats
-                history::list(&logs, &cfg.replays, &cfg.data.join("history-results.json"));
+    struct Committer<'a> {
+        cfg: &'a Arc<Cfg>,
+        recent: &'a Arc<Recent>,
+        status: &'a Arc<Status>,
+        clients: &'a fetch::Clients,
+        read: &'a Arc<Read>,
+        fill: &'a Arc<Fill>,
+        logs: &'a Path,
+        stage: &'a Path,
+        filled: usize,
+        skipped: usize,
+        commit_seq: usize,
+        ready: BTreeMap<usize, (String, Result<Staged>)>,
+        in_flight: Vec<(usize, String, i64, Option<history::PastBattle>)>,
+        committed_past: Vec<history::PastBattle>,
+        job_deps: HashMap<usize, (PathBuf, Vec<String>)>,
+        failed_ids: HashSet<String>,
+    }
+    impl Committer<'_> {
+        fn committed_extra(&self, start_k: i64) -> Vec<history::PastBattle> {
+            self.committed_past
+                .iter()
+                .filter(|pb| start_k >= pb.start_secs - 60 && start_k - pb.start_secs <= 5_520)
+                .cloned()
+                .collect()
+        }
+
+        async fn commit_one(&mut self, seq: usize, id: String, mut done: Result<Staged>) {
+            let mut past = self.in_flight.iter().find(|(s, _, _, _)| *s == seq).and_then(|(_, _, _, pb)| pb.clone());
+            self.in_flight.retain(|(s, _, _, _)| *s != seq);
+            if let Some((file, deps)) = self.job_deps.remove(&seq) {
+                if done.is_ok() && deps.iter().any(|d| self.failed_ids.contains(d)) {
+                    let redo_stage = self.stage.join(&id);
+                    done = match radar_core::own::remove_dir_all(&redo_stage) {
+                        Err(e) => Err(e.into()),
+                        Ok(()) => match prepare(self.cfg, self.clients, &id, &file, self.read, true, None).await.map(Job::complete) {
+                            Ok(Some(mut job)) => {
+                                let start_k = history::parse_battle_time(&job.id).unwrap_or_default();
+                                past = job.past.clone();
+                                let extra = self.committed_extra(start_k);
+                                job.extra_past = extra;
+                                let (cfg_c, fill_c, stage_c) = (self.cfg.clone(), self.fill.clone(), redo_stage);
+                                tokio::task::spawn_blocking(move || fill_c(&cfg_c, &stage_c, job)).await.unwrap_or_else(|e| Err(e.into()))
+                            }
+                            Ok(None) => Err(anyhow::anyhow!("前序对局失败后重查未全")),
+                            Err(e) => Err(e),
+                        },
+                    };
+                }
             }
-            Err(e) => {
-                skipped += 1;
-                eprintln!("{id}: 导入跳过，{e:#}");
+            let committed = match done {
+                Ok(Staged::File { path, account }) => {
+                    let dest = self.logs.join(format!("{id}.jsonl"));
+                    let res = commit_log(self.logs, &path, &dest, account);
+                    let _ = radar_core::own::remove_dir_all(&self.stage.join(&id));
+                    res
+                }
+                Ok(Staged::Done(log)) => Ok(log),
+                Err(e) => {
+                    let _ = radar_core::own::remove_dir_all(&self.stage.join(&id));
+                    Err(e)
+                }
+            };
+            match committed {
+                Ok(log) => {
+                    self.filled += 1;
+                    if let Some(pb) = past {
+                        self.committed_past.push(pb);
+                    }
+                    self.recent.relog(&id, log);
+                    // the result goes into history-results.json now: the battles after this one read it for their seats
+                    let _held = self.cfg.listing.lock().unwrap_or_else(|e| e.into_inner());
+                    history::list(self.logs, &self.cfg.replays, &self.cfg.data.join("history-results.json"), &self.cfg.models.join("defs"));
+                }
+                Err(e) => {
+                    self.failed_ids.insert(id.clone());
+                    self.skipped += 1;
+                    eprintln!("{id}: 导入跳过，{e:#}");
+                }
+            }
+            self.status.finished(&id);
+        }
+
+        async fn drain_ready(&mut self, reports: &mut tokio::sync::mpsc::UnboundedReceiver<(usize, String, Result<Staged>)>) {
+            while let Ok((seq, rid, done)) = reports.try_recv() {
+                self.ready.insert(seq, (rid, done));
+            }
+            while let Some((rid, done)) = self.ready.remove(&self.commit_seq) {
+                let seq = self.commit_seq;
+                self.commit_one(seq, rid, done).await;
+                self.commit_seq += 1;
             }
         }
-        status.finished(&id);
+    }
+
+    let mut left = Vec::new();
+    let mut next_seq = 0usize;
+    let mut c = Committer {
+        cfg,
+        recent,
+        status,
+        clients: &clients,
+        read,
+        fill,
+        logs: &logs,
+        stage: &stage,
+        filled: 0,
+        skipped: 0,
+        commit_seq: 0,
+        ready: BTreeMap::new(),
+        in_flight: Vec::new(),
+        committed_past: Vec::new(),
+        job_deps: HashMap::new(),
+        failed_ids: HashSet::new(),
     };
+
     // a battle whose lookups failed for a passing reason is tried once more after the others
     for round in 0..2 {
-        for (id, file) in std::mem::take(if round == 0 { &mut todo } else { &mut left }) {
-            while let Ok((id, done)) = reports.try_recv() {
-                finish(id, done);
+        let batch = std::mem::take(if round == 0 { &mut todo } else { &mut left });
+        if round == 1 && !batch.is_empty() {
+            while c.commit_seq < next_seq {
+                c.drain_ready(&mut reports).await;
+                if c.commit_seq < next_seq {
+                    if let Some((seq, rid, done)) = reports.recv().await {
+                        c.ready.insert(seq, (rid, done));
+                    } else {
+                        break;
+                    }
+                }
             }
+        }
+        for (id, file) in batch {
+            c.drain_ready(&mut reports).await;
             // a battle being played goes first: its lookups, and what it writes into the player cache
             while state.lock().unwrap().fetching {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             match prepare(cfg, &clients, &id, &file, read, true, None).await.map(Job::complete) {
-                Ok(Some(job)) => drop(jobs.send(job)),
+                Ok(Some(mut job)) => {
+                    let start_k = history::parse_battle_time(&job.id).unwrap_or_default();
+                    c.drain_ready(&mut reports).await;
+                    // If an earlier in-flight battle within 90m has no precomputed PastBattle (e.g. Lesta or mock),
+                    // wait until it has committed to live-log and history-results.json before dispatching this one.
+                    if let Some(wait_seq) = c.in_flight.iter().filter(|(_, _, sj, pb)| pb.is_none() && start_k >= *sj - 60 && start_k - *sj <= 5_520).map(|(s, _, _, _)| *s).max() {
+                        while c.commit_seq <= wait_seq {
+                            c.drain_ready(&mut reports).await;
+                            if c.commit_seq <= wait_seq {
+                                if let Some((seq, rid, done)) = reports.recv().await {
+                                    c.ready.insert(seq, (rid, done));
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut deps = Vec::new();
+                    let mut extra = c.committed_extra(start_k);
+                    for (_, jid, sj, pb) in &c.in_flight {
+                        if start_k >= *sj - 60 && start_k - *sj <= 5_520 {
+                            if let Some(pb) = pb {
+                                deps.push(jid.clone());
+                                extra.push(pb.clone());
+                            }
+                        }
+                    }
+                    job.extra_past = extra;
+                    let seq = next_seq;
+                    next_seq += 1;
+                    c.in_flight.push((seq, job.id.clone(), start_k, job.past.clone()));
+                    c.job_deps.insert(seq, (file.clone(), deps));
+                    let mut pending = (seq, job);
+                    loop {
+                        match jobs.try_send(pending) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                                pending = returned;
+                                c.drain_ready(&mut reports).await;
+                                if let Some((rseq, rid, done)) = reports.recv().await {
+                                    c.ready.insert(rseq, (rid, done));
+                                    c.drain_ready(&mut reports).await;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                }
                 Ok(None) => left.push((id, file)),
-                Err(e) => finish(id, Err(e)),
+                Err(e) => {
+                    c.skipped += 1;
+                    eprintln!("{id}: 导入跳过，{e:#}");
+                    status.finished(&id);
+                }
             }
         }
     }
     drop(jobs);
-    while let Some((id, done)) = reports.recv().await {
-        finish(id, done);
+    while let Some((seq, id, done)) = reports.recv().await {
+        c.ready.insert(seq, (id, done));
+        c.drain_ready(&mut reports).await;
     }
-    let _ = std::fs::remove_dir_all(&stage);
+    c.drain_ready(&mut reports).await;
+    let (filled, skipped) = (c.filled, c.skipped);
+    let _ = radar_core::own::remove_dir_all(&stage);
     for (id, _) in &left {
         status.finished(id);
     }
@@ -280,30 +505,31 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
     let _one = ONE.lock().await;
     let began = Instant::now();
     let (read, path) = (read.clone(), file.to_path_buf());
-    let (arena, stream) = tokio::task::spawn_blocking(move || read(&path)).await??;
-    if ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))).plays_test_ship(&arena) {
+    let (arena_json, stream) = tokio::task::spawn_blocking(move || read(&path)).await??;
+    if ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), false).plays_test_ship(&arena_json) {
         anyhow::bail!("本人开的是测试船，不读");
     }
-    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
+    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena_json)?)?;
     if only_random && !arena.recorded() {
         anyhow::bail!("不是纯真人随机战或排位");
     }
     let defs = live::Defs::load(&cfg.models.join("defs"), arena.client_version_from_xml.as_deref().context("录像里没有客户端版本")?)?;
     let opts = cfg.opts.of(&arena);
-    let region = replay_region(file, cfg.region, id);
+    let region = replay_region(file, cfg.region, arena.lesta(), id);
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     // read again for every battle: a battle played meanwhile has written to it
     let file_of = cfg.data.join("players.json");
     let mut cache = tokio::task::spawn_blocking(move || cache::PlayerCache::load(Some(file_of))).await?;
     let mut plan = cache.plan(region, &names, opts, cache::KEEP_SECS);
     // everyone by the id in the replay's roster: no name search (none at all on the China server)
-    plan.know(&live::replay::accounts(defs, &stream));
+    plan.know(&arena, &live::replay::accounts(defs, &stream));
+    plan.mark_bots(&arena);
     let mut players = plan.players.clone();
     // the shared cache first, as a battle asks it (录像回放 only; user, 2026-12-18: a player in China got 23 of 24 timed
     // out replaying what a battle had looked up fast): its up-to-date rows are not fetched
     let mut fetch_plan = plan.clone();
     if let Some(answer) = match relay {
-        Some(r) => r.lookup(region, relay::ids(&plan.players).into_iter().map(|(_, id)| id).collect(), Vec::new(), Vec::new()).await,
+        Some(r) => r.lookup(region, relay::ids(&plan.players).into_iter().map(|(_, id)| id).collect(), Vec::new(), Vec::new(), 0).await,
         None => None,
     } {
         let fresh = relay::round(&answer, &plan.players, opts).fresh;
@@ -326,7 +552,8 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
         }
     }
     cache.store(region, &plan, &players, opts, true);
-    if let Err(e) = cache.save() {
+    // a battle played meanwhile has written to it as well
+    if let Err(e) = cache.merge_save() {
         eprintln!("玩家缓存保存失败: {e:#}");
     }
     let (requests, secs) = (clients.vortex.started() - before, began.elapsed().as_secs_f64());
@@ -338,7 +565,56 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
     if let Some(m) = &missed {
         eprintln!("{id}: {m}");
     }
-    Ok(Job { id: id.into(), file: file.into(), region, players, full, missed })
+    let past = past_battle(id, &arena_json, &arena, &stream, &players);
+    Ok(Job { id: id.into(), file: file.into(), region, players, full, missed, past, extra_past: Vec::new() })
+}
+
+/// Pre-computes a battle's 90-minute session facts from its replay header, stream results, and looked-up players.
+/// Returns `None` when results or column layout (e.g. Lesta) are unavailable.
+fn past_battle(id: &str, arena_json: &Value, arena: &arena::Arena, stream: &[u8], players: &[fetch::RawPlayer]) -> Option<history::PastBattle> {
+    let start_secs = history::parse_battle_time(id)?;
+    let results = replay::results(stream)?;
+    let (result, dur) = replay::outcome(&results)?;
+    let dur = if dur > 0 { dur.min(86_400) as i64 } else { 900 };
+    let cols = digest::columns_of(arena_json, &results)?;
+    // Lesta's public results have no per-player damage column: no facts, the battle waits for the ones before it
+    if cols.own_full {
+        return None;
+    }
+    let damage = cols.damage;
+    let dmg: HashMap<i64, i64> = results["playersPublicInfo"]
+        .as_object()?
+        .values()
+        .filter_map(|v| {
+            let arr = v.as_array()?;
+            Some((arr.first()?.as_i64()?, arr.get(damage)?.as_f64()? as i64))
+        })
+        .collect();
+    let mut list = Vec::new();
+    for (v, raw) in arena.vehicles.iter().zip(players) {
+        let Some(acc) = raw.account_id.as_deref().and_then(|s| s.parse::<i64>().ok()).filter(|&a| a > 0) else {
+            continue;
+        };
+        let is_ally = v.is_ally();
+        let won = matches!((result, is_ally), ("win", true) | ("loss", false));
+        list.push(history::PastPlayer { account: acc, ship: v.ship_id.to_string(), won, damage: dmg.get(&acc).copied() });
+    }
+    Some(history::PastBattle { id: id.into(), start_secs, end_secs: start_secs.saturating_add(dur), players: list })
+}
+
+/// Builds the 90-minute `Session` from committed `live-log` battles plus still-in-flight predecessors (`extra_past`).
+fn session_with_extra(logs: &Path, results_cache: &Path, expected: &expected::ExpectedMap, battle_date_time: &str, extra_past: &[history::PastBattle]) -> seat::Session {
+    let Some(before_secs) = history::parse_battle_time(battle_date_time) else {
+        return seat::Session::default();
+    };
+    let mut past = history::recent_battles(logs, results_cache, before_secs, 5_400);
+    let have: HashSet<String> = past.iter().map(|b| b.id.clone()).collect();
+    for b in extra_past {
+        if !have.contains(&b.id) && before_secs - b.start_secs > 0 && before_secs - b.start_secs <= 5_400 && b.end_secs <= before_secs {
+            past.push(b.clone());
+        }
+    }
+    seat::Session::from_battles(&past, expected)
 }
 
 /// The battle `id` made again from its replay, as a pack, for the server's check (`upload::send_again`; user, 2026-12-17:
@@ -346,14 +622,16 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
 /// after. None when the replay is gone or will not run.
 pub(crate) async fn again(cfg: &Arc<Cfg>, id: &str) -> Option<Vec<u8>> {
     let made = async {
+        let stage = cfg.data.join("again-tmp");
+        anyhow::ensure!(radar_core::own::under(&cfg.data, &stage), "{} 不是本程序自己的目录", stage.display());
         let file = radar_core::upload::find_replay(&cfg.replays, id).context("录像已经不在了")?;
         let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
         let job = prepare(cfg, &fetch::Clients::slow()?, id, &file, &read, false, None).await?.complete().context("有人的战绩没查到")?;
-        let (cfg, stage) = (cfg.clone(), cfg.data.join("again-tmp"));
+        let cfg = cfg.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let (staged, _) = run_through(&cfg, &stage, job)?;
+            let (staged, _) = run_through(&cfg, &stage, job, true)?;
             let packed = radar_core::log_pack::pack(&std::fs::read(&staged)?);
-            let _ = std::fs::remove_dir_all(&stage);
+            let _ = radar_core::own::remove_dir_all(&stage);
             packed
         })
         .await?
@@ -395,10 +673,9 @@ pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state
     eprintln!("个人修正：最近 {DAYS} 天有 {} 局随机战没有开局战绩，后台慢速去查（缓存里有的人不重查）", todo.len());
     let Ok(clients) = fetch::Clients::slow() else { return };
     let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
-    let catalog = ships::Catalog::load(Some(cfg.data.join("ships-extra.json")));
-    let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
     let (started, mut done, mut left, mut failed) = (Instant::now(), 0, 0, 0);
     for (id, file) in todo {
+        let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
         // a battle being played and an import go first
         while state.lock().unwrap().fetching || status.phase.load(Ordering::Relaxed) != 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -410,6 +687,8 @@ pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state
             let Some(job) = prepare(&cfg, &clients, &id, &file, &read, true, None).await?.complete() else { return Ok(false) };
             let (arena, _) = replay::read(&job.file)?;
             let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
+            // the tables as they are on disk now (the startup's updates of them may have landed meanwhile), the realm's
+            let catalog = ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), arena.lesta());
             let view = battle::build(&arena, job.region, job.players, &catalog, &expected);
             let session = seat::Session::from_history(&logs, &cfg.data.join("history-results.json"), &expected, &view.date_time);
             seat::keep(&cfg.data, &id, &seat::plan_view(&view, &session))?;
@@ -434,13 +713,20 @@ pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state
     learner.kick();
 }
 
-/// One battle's log (`run_through`), written in `stage` and moved into live-log whole, so nothing ever reads half of it.
-pub(crate) fn fill(cfg: &Cfg, stage: &Path, job: Job) -> Result<Log> {
-    let id = job.id.clone();
-    let (staged, account) = run_through(cfg, stage, job)?;
-    let path = cfg.data.join("live-log").join(format!("{id}.jsonl"));
-    std::fs::rename(&staged, &path)?;
-    Ok(log::facts(&path, account))
+/// One battle's log (`run_through`), staged in `stage` for `once` to move into `live-log` in battle order.
+pub(crate) fn fill(cfg: &Cfg, stage: &Path, job: Job) -> Result<Staged> {
+    let (path, account) = run_through(cfg, stage, job, false)?;
+    Ok(Staged::File { path, account })
+}
+
+/// Whether `file` (or its parent directory) lies inside `dir`, normalizing case and `..` when `dir` exists.
+fn inside(file: &Path, dir: &Path) -> bool {
+    if file.starts_with(dir) {
+        return true;
+    }
+    let Ok(d) = std::fs::canonicalize(dir) else { return false };
+    std::fs::canonicalize(file).is_ok_and(|f| f.starts_with(&d))
+        || file.parent().and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(&d))
 }
 
 /// 录像回放 (实验): where the log of one replay is, as {"dir", "id"}, or {"error"}. A battle with a log in the history is
@@ -449,17 +735,29 @@ pub(crate) fn fill(cfg: &Cfg, stage: &Path, job: Job) -> Result<Log> {
 pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &Path) -> String {
     let answer = || -> Result<Value> {
         let cfg = cfg.context("后台还没准备好，稍等再试")?;
+        let _busy = match cfg.view_busy.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => anyhow::bail!("上一次回放还在准备"),
+        };
         let name = file.file_name().and_then(|n| n.to_str()).filter(|_| replay::is_replay(file)).context("不是对局录像")?;
+        let src_dir = cfg.data.join("replay-view-src");
+        let stage = cfg.data.join("replay-view");
+        // check the caller's original path against both temp dirs before `file` is shadowed by a staged copy
+        anyhow::ensure!(!inside(file, &src_dir) && !inside(file, &stage), "不能直接回放临时目录里的录像");
         let (arena, stream) = replay::read(file)?;
         // a renamed replay: the id is the battle's own time, and the settler finds it by that prefix, so it gets a copy named so
         let (id, file) = match store::replay_id(name) {
             Some(id) => (id.to_string(), file.to_path_buf()),
             None => {
-                let id = crate::serve::replay_stamp(arena["dateTime"].as_str().context("录像里没有对局时间")?);
-                let dir = cfg.data.join("replay-view-src");
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir)?;
-                let copy = dir.join(format!("{id}_{name}"));
+                let raw = arena["dateTime"].as_str().context("录像里没有对局时间")?;
+                let id = crate::serve::parse_replay_stamp(raw).context("录像里的对局时间看不懂")?;
+                radar_core::own::remove_dir_all(&src_dir)?;
+                std::fs::create_dir_all(&src_dir)?;
+                anyhow::ensure!(radar_core::own::dir(&src_dir), "{} 不是本程序自己的目录", src_dir.display());
+                let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("wowsreplay");
+                let copy = src_dir.join(format!("{id}_replay.{ext}"));
+                anyhow::ensure!(radar_core::own::absent(&copy), "{} 写不进去", copy.display());
                 std::fs::copy(file, &copy)?;
                 (id, copy)
             }
@@ -469,6 +767,9 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
             return Ok(json!({ "dir": logs, "id": id }));
         }
         replay::results(&stream).context("录像里没有结算：对局没打完")?;
+        if !radar_core::own::absent(&stage) && !radar_core::own::dir(&stage) {
+            radar_core::own::remove_dir_all(&stage)?;
+        }
         let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
         let file = file.as_path();
         // one battle's lookups, as a battle being played makes them: the slow clients are for imports of dozens (user,
@@ -476,11 +777,13 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
         let clients = fetch::Clients::new()?;
         // multi-threaded: the full mode's lookups use block_in_place
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        // the shared cache through a client of its own: the server's pooled connections would be driven by this
+        // runtime's tasks, which die with it below
+        let own = relay.and_then(|_| relay::Relay::new(&cfg.data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok());
         // shown with whoever was found: a replay view goes nowhere, and a later one looks the rest up again
-        let job = runtime.block_on(prepare(cfg, &clients, &id, file, &read, false, relay))?;
+        let job = runtime.block_on(prepare(cfg, &clients, &id, file, &read, false, own.as_ref()))?;
         let missed = job.missed.clone();
-        let stage = cfg.data.join("replay-view");
-        run_through(cfg, &stage, job)?;
+        run_through(cfg, &stage, job, true)?;
         Ok(json!({ "dir": stage, "id": id, "missed": missed }))
     };
     answer().unwrap_or_else(|e| json!({ "error": format!("{e:#}") })).to_string()
@@ -488,42 +791,65 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
 
 /// One battle's log as `serve` would have written it: the battle with its pre-battle chances (marked `imported`),
 /// every live line of the replay's stream, and the settled frame, in `stage`. Returns the file and whose replay it is.
-fn run_through(cfg: &Cfg, stage: &Path, job: Job) -> Result<(PathBuf, i64)> {
-    let (arena, stream) = replay::read(&job.file)?;
-    let account = replay::results(&stream).context("录像里没有结算")?["accountDBID"].as_i64().context("结算里没有本人")?;
-    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
+fn run_through(cfg: &Cfg, stage: &Path, job: Job, keep_unrecorded: bool) -> Result<(PathBuf, i64)> {
+    let (header, stream) = replay::read(&job.file)?;
+    let again = stage == cfg.data.join("again-tmp");
+    let results = replay::results(&stream).or_else(|| {
+        (again && header["matchGroup"] == "pve").then(|| radar_core::research::operation_results(&stream)).flatten()
+    }).context("录像里没有结算")?;
+    let account = results["accountDBID"].as_i64().context("结算里没有本人")?;
+    let arena = arena::parse_arena_bytes(&serde_json::to_vec(&header)?)?;
     // the tables as they are on disk: the program keeps them up to date at every start
-    let (catalog, expected_file) = (ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))), cfg.data.join("expected.json"));
+    let (catalog, expected_file) = (ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), arena.lesta()), cfg.data.join("expected.json"));
     let expected = expected::cached(&expected_file).unwrap_or_default();
+    let stats = capture::history(&job.players, &arena, &catalog);
     let mut view = battle::build(&arena, job.region, job.players, &catalog, &expected);
     let logs = cfg.data.join("live-log");
-    let session = seat::Session::from_history(&logs, &cfg.data.join("history-results.json"), &expected, &view.date_time);
+    let session = session_with_extra(&logs, &cfg.data.join("history-results.json"), &expected, &view.date_time, &job.extra_past);
     let personal = cfg.personal.then_some(cfg.data.as_path());
-    view.win = forecast(cfg.plans.map(|p| p.mode), &view, crate::map_id(&arena), &session, personal);
+    let mode = cfg.plans.map(|p| p.mode);
+    let (win, branch) = prediction(mode, &view, crate::map_id(&arena), &session, personal);
+    view.win = win;
     let mut battle = serde_json::to_value(&view)?;
     battle["imported"] = json!(true);
     let seats = serde_json::to_string(&seat::plan_view(&view, &session))?;
     let plan = cfg.plans.map(|p| (p, session, personal.map(Path::to_path_buf)));
     let mut feed = LiveFeed::open(&arena, &view, &cfg.models, None, &expected_file, plan)?;
+    let source = if again { "again" } else { "import" };
+    let mut capture = Capture::new(&arena, job.region, source, mode, cfg.personal, &catalog, &expected);
+    capture.snapshot(&seats, stats, view.win.margin, None, 0, branch);
+    feed.capture();
     if let Some((inputs, missing)) = job.full {
         feed.full(inputs, missing);
     }
-    let lines = lines(&mut feed, &stream, &job.id);
+    let (lines, interrupted) = lines(&mut feed, &stream, &job.id);
+    capture.finish(&mut feed, &catalog, interrupted);
+    // Operations have no settlement pass in live-log. The replay is already open on regeneration.
+    if arena::operation(arena.match_group.as_deref()) && !capture.data.is_null() {
+        if let Some(labels) = radar_core::research::labels(&job.file, &header, &results, &capture.data["roster"]) {
+            capture.data["labels"] = labels;
+        }
+    }
     // settled where it is the only log, by the settler `serve` has: it looks at the newest logs of a folder
-    let _ = std::fs::remove_dir_all(stage);
+    if stage.starts_with(&cfg.data) {
+        anyhow::ensure!(radar_core::own::under(&cfg.data, stage), "{} 不是本程序自己的目录", stage.display());
+    }
+    radar_core::own::remove_dir_all(stage)?;
     std::fs::create_dir_all(stage)?;
+    anyhow::ensure!(radar_core::own::dir(stage), "{} 不是本程序自己的目录", stage.display());
     let staged = stage.join(format!("{}.jsonl", job.id));
-    drop(write_log(&staged, &battle.to_string(), &seats, &lines)?);
+    drop(write_log(&staged, &battle.to_string(), &seats, &lines, &capture.data)?);
     let replays = job.file.parent().context("录像没有文件夹")?.to_path_buf();
-    if Settler::new(stage.into(), replays, cfg.blame).with_due(expected_file).with_defs(cfg.models.join("defs")).poll().is_none() {
+    if Settler::new(stage.into(), replays, cfg.blame).with_due(expected_file).with_defs(cfg.models.join("defs")).keep_unrecorded(keep_unrecorded).poll().is_none() {
         eprintln!("{}: 导入的这一局没有结算帧", job.id);
     }
+    anyhow::ensure!(radar_core::own::file(&staged), "这局不是要留底的模式，不记");
     Ok((staged, account))
 }
 
 /// Every live line of a finished replay's stream, as `one_battle` logs them: one per piece of `pieces`. An error
 /// ends them where the live feed would have stopped.
-fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> Vec<String> {
+fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     for piece in pieces(stream) {
         match feed.push(piece) {
@@ -531,12 +857,12 @@ fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> Vec<String> {
             Ok(_) => {}
             Err(e) => {
                 eprintln!("{id}: 实况中断: {e:#}");
-                return out;
+                return (out, true);
             }
         }
     }
     out.extend(feed.close());
-    out
+    (out, false)
 }
 
 /// A packet stream in the pieces the game might have written it in: each ends with the first packet of a new second
@@ -617,7 +943,7 @@ mod tests {
         players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
         players.save().unwrap();
         let recent = Arc::new(Recent::open(store::Store::open(data.join("recent.jsonl"))));
-        let cfg = Cfg { models: data.join("models"), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: vec![replays], plans: None, blame: None, data };
+        let cfg = Cfg { models: data.join("models"), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: vec![replays], plans: None, blame: None, data, listing: Default::default(), view_busy: Default::default() };
         (Arc::new(cfg), recent, ids)
     }
 
@@ -645,7 +971,7 @@ mod tests {
             }
             let path = cfg.data.join("live-log").join(format!("{}.jsonl", job.id));
             writeln!(std::fs::File::create(&path)?, "{{\"battle\":{{\"win\":{{\"margin\":0.6}},\"imported\":true}}}}")?;
-            Ok(log::facts(&path, 1))
+            Ok(Staged::Done(log::facts(&path, 1)))
         })
     }
 
@@ -657,6 +983,438 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the import did not get there in 10 s");
+    }
+
+    #[tokio::test]
+    async fn parallel_import_gives_battle_n_the_session_of_earlier_battles() {
+        let (cfg, _recent, _) = folder("parallel_session");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+        let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
+        for dir in [&logs, &replays, &defs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(defs.join("15_11_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+        let ship = "4279154384";
+        std::fs::write(cfg.data.join("expected.json"), json!({ "data": { ship: { "average_damage_dealt": 50_000.0, "average_frags": 0.8, "win_rate": 50.0 } } }).to_string()).unwrap();
+
+        let today = local_now()[..10].replace('-', "");
+        let dd_mm_yyyy = format!("{}.{}.{}", &today[6..8], &today[4..6], &today[0..4]);
+        let ids = ["120000", "122000", "124000"].map(|t| format!("{today}_{t}"));
+        let dts = ["12:00:00", "12:20:00", "12:40:00"].map(|t| format!("{dd_mm_yyyy} {t}"));
+        let fixture: Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
+        let mut rows = String::new();
+        for id in &ids {
+            let mut r = fixture["rows"][0].clone();
+            (r["id"], r["mode"], r["margin"]) = (json!(id), json!("pvp"), Value::Null);
+            rows += &format!("{r}\n");
+            std::fs::write(replays.join(format!("{id}_x.wowsreplay")), "").unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), rows).unwrap();
+
+        let mut players = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Asia, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("101".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
+
+        let make_stream = |winner: i64, dmg: i64| -> Vec<u8> {
+            let mut row = vec![json!(0); 550];
+            (row[0], row[1], row[6], row[7], row[438]) = (json!(101), json!("Player_01"), json!(0), json!(4279154384u64), json!(dmg));
+            let res = json!({
+                "arenaUniqueID": 1,
+                "accountDBID": 101,
+                "commonList": [0, 0, 0, winner, 0, 0, 0, 0, 600],
+                "playersPublicInfo": { "101": row }
+            });
+            let body = serde_json::to_vec(&res).unwrap();
+            let mut payload = (body.len() as u32).to_le_bytes().to_vec();
+            payload.extend_from_slice(&body);
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.extend_from_slice(&600.0f32.to_le_bytes());
+            pkt.extend_from_slice(&payload);
+            pkt
+        };
+
+        let (id0, id1) = (ids[0].clone(), ids[1].clone());
+        let (dt0, dt1, dt2) = (dts[0].clone(), dts[1].clone(), dts[2].clone());
+        let read: Arc<Read> = Arc::new(move |file: &Path| {
+            let s = file.to_string_lossy();
+            let (dt, winner, dmg) = if s.contains(&id0) {
+                (&dt0, 0, 100_000)
+            } else if s.contains(&id1) {
+                (&dt1, 1, 25_000)
+            } else {
+                (&dt2, 0, 50_000)
+            };
+            Ok((
+                json!({
+                    "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+                    "matchGroup": "pvp",
+                    "playersPerTeam": 12,
+                    "mapName": "spaces/46_Estuary",
+                    "dateTime": dt,
+                    "clientVersionFromXml": "15,11,0,1",
+                    "clientVersionFromExe": "15,11,0,1"
+                }),
+                make_stream(winner, dmg),
+            ))
+        });
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let sessions = Arc::new(Mutex::new(HashMap::<String, seat::SessionStat>::new()));
+        let fill_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (id0_f, id1_f) = (ids[0].clone(), ids[1].clone());
+        let (sessions_f, fill_order_f, barrier_f) = (sessions.clone(), fill_order.clone(), barrier.clone());
+
+        let fill: Arc<Fill> = Arc::new(move |cfg: &Cfg, stage: &Path, job: Job| {
+            // Prove true parallel worker overlap: battle 0 waits for battle 1 to enter `fill`,
+            // then sleeps so battle 1 finishes `fill` BEFORE battle 0.
+            if workers >= 2 {
+                if job.id == id0_f {
+                    barrier_f.wait();
+                    std::thread::sleep(Duration::from_millis(80));
+                } else if job.id == id1_f {
+                    barrier_f.wait();
+                }
+            }
+            let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
+            let dt = if job.id == id0_f { &dts[0] } else if job.id == id1_f { &dts[1] } else { &dts[2] };
+            let sess = session_with_extra(&cfg.data.join("live-log"), &cfg.data.join("history-results.json"), &expected, dt, &job.extra_past);
+            sessions_f.lock().unwrap().insert(job.id.clone(), sess.get(101));
+            fill_order_f.lock().unwrap().push(job.id.clone());
+
+            std::fs::create_dir_all(stage)?;
+            let staged = stage.join(format!("{}.jsonl", job.id));
+            let b = json!({
+                "battle": {
+                    "allies": { "players": [{ "account_id": "101", "ship": { "id": ship } }] },
+                    "enemies": { "players": [] },
+                    "win": { "margin": 0.6 },
+                    "imported": true
+                }
+            });
+            std::fs::write(&staged, format!("{b}\n"))?;
+            Ok(Staged::File { path: staged, account: 101 })
+        });
+
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let (state, marker, status) = (Arc::new(Mutex::new(Served::default())), marker(&cfg.data), Arc::new(Status::default()));
+        let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(cfg.clone(), recent, state, status.clone(), kicked, read, fill, None));
+        kick.send(()).unwrap();
+        until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
+        task.abort();
+
+        let got = sessions.lock().unwrap();
+        assert_eq!(got[&ids[0]], seat::SessionStat::NONE);
+        assert_eq!(got[&ids[1]].n, 1);
+        assert!((got[&ids[1]].wr - 1.0).abs() < 1e-9);
+        assert!((got[&ids[1]].dmg - 1.0).abs() < 1e-9);
+        assert_eq!(got[&ids[2]].n, 2);
+        assert!((got[&ids[2]].wr - 0.5).abs() < 1e-9);
+        assert!((got[&ids[2]].dmg - 0.25).abs() < 1e-9);
+        if workers >= 2 {
+            let order = fill_order.lock().unwrap();
+            assert_eq!(order[0], ids[1], "battle 1 should finish fill before battle 0 in parallel mode: {order:?}");
+        }
+        for id in &ids {
+            assert!(logs.join(format!("{id}.jsonl")).exists());
+        }
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_import_redo_after_failed_predecessor_keeps_committed_session() {
+        let (cfg, _recent, _) = folder("parallel_redo_session");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+        let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
+        for dir in [&logs, &replays, &defs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(defs.join("15_11_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+        let ship = "4279154384";
+        std::fs::write(cfg.data.join("expected.json"), json!({ "data": { ship: { "average_damage_dealt": 50_000.0, "average_frags": 0.8, "win_rate": 50.0 } } }).to_string()).unwrap();
+
+        let today = local_now()[..10].replace('-', "");
+        let dd_mm_yyyy = format!("{}.{}.{}", &today[6..8], &today[4..6], &today[0..4]);
+        let ids = ["120000", "122000", "124000"].map(|t| format!("{today}_{t}"));
+        let dts = ["12:00:00", "12:20:00", "12:40:00"].map(|t| format!("{dd_mm_yyyy} {t}"));
+        let fixture: Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
+        let mut rows = String::new();
+        for id in &ids {
+            let mut r = fixture["rows"][0].clone();
+            (r["id"], r["mode"], r["margin"]) = (json!(id), json!("pvp"), Value::Null);
+            rows += &format!("{r}\n");
+            std::fs::write(replays.join(format!("{id}_x.wowsreplay")), "").unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), rows).unwrap();
+
+        let mut players = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Asia, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("101".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
+
+        let make_stream = |winner: i64, dmg: i64| -> Vec<u8> {
+            let mut row = vec![json!(0); 550];
+            (row[0], row[1], row[6], row[7], row[438]) = (json!(101), json!("Player_01"), json!(0), json!(4279154384u64), json!(dmg));
+            let res = json!({
+                "arenaUniqueID": 1,
+                "accountDBID": 101,
+                "commonList": [0, 0, 0, winner, 0, 0, 0, 0, 600],
+                "playersPublicInfo": { "101": row }
+            });
+            let body = serde_json::to_vec(&res).unwrap();
+            let mut payload = (body.len() as u32).to_le_bytes().to_vec();
+            payload.extend_from_slice(&body);
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.extend_from_slice(&600.0f32.to_le_bytes());
+            pkt.extend_from_slice(&payload);
+            pkt
+        };
+
+        let (id0, id1) = (ids[0].clone(), ids[1].clone());
+        let (dt0, dt1, dt2) = (dts[0].clone(), dts[1].clone(), dts[2].clone());
+        let read: Arc<Read> = Arc::new(move |file: &Path| {
+            let s = file.to_string_lossy();
+            let (dt, winner, dmg) = if s.contains(&id0) {
+                (&dt0, 0, 100_000)
+            } else if s.contains(&id1) {
+                (&dt1, 1, 25_000)
+            } else {
+                (&dt2, 0, 50_000)
+            };
+            Ok((
+                json!({
+                    "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+                    "matchGroup": "pvp",
+                    "playersPerTeam": 12,
+                    "mapName": "spaces/46_Estuary",
+                    "dateTime": dt,
+                    "clientVersionFromXml": "15,11,0,1",
+                    "clientVersionFromExe": "15,11,0,1"
+                }),
+                make_stream(winner, dmg),
+            ))
+        });
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let attempts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let battle2_sessions = Arc::new(Mutex::new(Vec::<seat::SessionStat>::new()));
+        let (id0_f, id1_f, id2_f) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        let (dt2_f, barrier_f, attempts_f, sessions_f) = (dts[2].clone(), barrier.clone(), attempts.clone(), battle2_sessions.clone());
+
+        let fill: Arc<Fill> = Arc::new(move |cfg: &Cfg, stage: &Path, job: Job| {
+            let attempt = {
+                let mut map = attempts_f.lock().unwrap();
+                let n = map.entry(job.id.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if job.id == id1_f {
+                if workers >= 2 {
+                    barrier_f.wait();
+                }
+                anyhow::bail!("simulated replay failure");
+            }
+            if job.id == id2_f {
+                if workers >= 2 && attempt == 1 {
+                    barrier_f.wait();
+                }
+                let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
+                let sess = session_with_extra(&cfg.data.join("live-log"), &cfg.data.join("history-results.json"), &expected, &dt2_f, &job.extra_past);
+                sessions_f.lock().unwrap().push(sess.get(101));
+            }
+            let _ = &id0_f;
+            std::fs::create_dir_all(stage)?;
+            let staged = stage.join(format!("{}.jsonl", job.id));
+            let b = json!({
+                "battle": {
+                    "allies": { "players": [{ "account_id": "101", "ship": { "id": ship } }] },
+                    "enemies": { "players": [] },
+                    "win": { "margin": 0.6 },
+                    "imported": true
+                }
+            });
+            std::fs::write(&staged, format!("{b}\n"))?;
+            Ok(Staged::File { path: staged, account: 101 })
+        });
+
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let (state, marker, status) = (Arc::new(Mutex::new(Served::default())), marker(&cfg.data), Arc::new(Status::default()));
+        let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(cfg.clone(), recent, state, status.clone(), kicked, read, fill, None));
+        kick.send(()).unwrap();
+        until(|| status.done.load(Ordering::Relaxed) == 3 && !marker.exists()).await;
+        task.abort();
+
+        assert!(logs.join(format!("{}.jsonl", ids[0])).exists());
+        assert!(!logs.join(format!("{}.jsonl", ids[1])).exists());
+        assert!(logs.join(format!("{}.jsonl", ids[2])).exists());
+        assert_eq!(status.last_json(), json!({ "filled": 2, "skipped": 1, "left": 0 }));
+
+        let got = battle2_sessions.lock().unwrap();
+        if workers >= 2 {
+            assert_eq!(got.len(), 2, "battle 2 should run once speculatively and once redone after battle 1 fails: {got:?}");
+            assert_eq!(got[0].n, 2, "speculative run should see battle 0 and battle 1: {got:?}");
+        }
+        let final_sess = *got.last().unwrap();
+        assert_eq!(final_sess.n, 1, "redone battle must still include committed earlier battle 0 in its session");
+        assert!((final_sess.wr - 1.0).abs() < 1e-9);
+        assert!((final_sess.dmg - 1.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmarks sequential vs parallel import on local replays"]
+    async fn parallel_import_matches_sequential_and_speeds_up_local_replays() {
+        let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("potato-radar");
+        let models = crate::models_dir(&local);
+        let mut replays = Vec::new();
+        store::replays(Path::new(r"D:\World_of_Warships\replays"), &mut replays);
+        replays.sort();
+        // Pick up to 6 consecutive random replays whose players are all in the local player cache (no network calls)
+        let mut raw_cache: Value = serde_json::from_slice(&std::fs::read(local.join("players.json")).unwrap()).unwrap();
+        let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        if let Some(obj) = raw_cache.as_object_mut() {
+            for e in obj.values_mut() {
+                e["at"] = json!(now_secs);
+            }
+        }
+        let cache_bytes = serde_json::to_vec(&raw_cache).unwrap();
+        let cached_check = cache::PlayerCache::load(Some(local.join("players.json")));
+        let mut picked = Vec::new();
+        for p in replays.into_iter().rev() {
+            let Ok((arena_j, stream)) = replay::read(&p) else { continue };
+            let Ok(arena) = arena::parse_arena_bytes(&serde_json::to_vec(&arena_j).unwrap()) else { continue };
+            if !arena.recorded() || replay::results(&stream).is_none() {
+                continue;
+            }
+            let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+            let region = replay_region(&p, game::Region::Asia, arena.lesta(), "bench");
+            if cached_check.plan(region, &names, fetch::Options::default(), u64::MAX).need_stats.iter().all(|n| !*n) {
+                picked.push(p);
+                if picked.len() == 6 {
+                    break;
+                }
+            }
+        }
+        picked.reverse();
+        assert!(picked.len() >= 2, "not enough cached local replays found");
+
+        let setup = |tag: &str| {
+            let data = std::env::temp_dir().join(format!("potato-radar-bench-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data);
+            std::fs::create_dir_all(data.join("live-log")).unwrap();
+            std::fs::create_dir_all(data.join("replays")).unwrap();
+            for f in ["expected.json", "ships-extra.json", "clans.json"] {
+                if local.join(f).exists() {
+                    std::fs::copy(local.join(f), data.join(f)).unwrap();
+                }
+            }
+            std::fs::write(data.join("players.json"), &cache_bytes).unwrap();
+            for p in &picked {
+                std::fs::copy(p, data.join("replays").join(p.file_name().unwrap())).unwrap();
+            }
+            let recent = Arc::new(Recent::open(store::Store::open(data.join("recent.jsonl"))));
+            let cfg = Arc::new(Cfg {
+                data: data.clone(),
+                models: models.clone(),
+                region: game::Region::Asia,
+                opts: fetch::Options::default(),
+                personal: false,
+                replays: vec![data.join("replays")],
+                plans: Plans::load(Mode::NoApi).ok(),
+                blame: Blame::load(),
+                listing: Default::default(),
+                view_busy: Default::default(),
+            });
+            (data, cfg, recent)
+        };
+
+        // Sequential baseline (prepare + run_through + commit one by one)
+        let (seq_data, seq_cfg, seq_recent) = setup("seq");
+        let t_seq = Instant::now();
+        {
+            let logs = seq_cfg.data.join("live-log");
+            seq_recent.sync_now(&seq_cfg.replays, &logs);
+            let clients = fetch::Clients::slow().unwrap();
+            let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+            let mut files = Vec::new();
+            store::replays(&seq_cfg.replays[0], &mut files);
+            files.sort();
+            for f in files {
+                let Some(id) = store::replay_id(f.file_name().unwrap().to_str().unwrap()).map(str::to_string) else { continue };
+                if let Ok(Some(job)) = prepare(&seq_cfg, &clients, &id, &f, &read, true, None).await.map(Job::complete) {
+                    if let Ok(Staged::File { path, account }) = fill(&seq_cfg, &seq_cfg.data.join("import-tmp").join(&id), job) {
+                        let dest = logs.join(format!("{id}.jsonl"));
+                        std::fs::rename(&path, &dest).unwrap();
+                        seq_recent.relog(&id, log::facts(&dest, account));
+                        history::list(&logs, &seq_cfg.replays, &seq_cfg.data.join("history-results.json"), &seq_cfg.models.join("defs"));
+                    }
+                }
+            }
+        }
+        let seq_secs = t_seq.elapsed().as_secs_f64();
+
+        // Parallel `once`
+        let (par_data, par_cfg, par_recent) = setup("par");
+        let t_par = Instant::now();
+        let state = Mutex::new(Served::default());
+        let status = Arc::new(Status::default());
+        let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let fill_fn: Arc<Fill> = Arc::new(fill);
+        once(&par_cfg, &par_recent, &state, &status, 0, &read, &fill_fn).await.unwrap();
+        let par_secs = t_par.elapsed().as_secs_f64();
+
+        // Compare logs (strip non-deterministic/stake/imported differences if any; both are imported so compare seats + frames)
+        let mut seq_logs: Vec<_> = std::fs::read_dir(seq_data.join("live-log")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut par_logs: Vec<_> = std::fs::read_dir(par_data.join("live-log")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        seq_logs.sort();
+        par_logs.sort();
+        assert_eq!(seq_logs, par_logs);
+        fn json_close(a: &Value, b: &Value) -> bool {
+            match (a, b) {
+                (Value::Number(x), Value::Number(y)) => {
+                    if x == y {
+                        return true;
+                    }
+                    if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
+                        return (xf - yf).abs() <= 1e-9 * xf.abs().max(yf.abs()).max(1.0);
+                    }
+                    false
+                }
+                (Value::Array(xs), Value::Array(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| json_close(x, y)),
+                (Value::Object(xo), Value::Object(yo)) => {
+                    fn keys(o: &serde_json::Map<String, Value>) -> std::collections::BTreeSet<&str> {
+                        o.keys().map(String::as_str).filter(|k| *k != "stake").collect()
+                    }
+                    let (ka, kb) = (keys(xo), keys(yo));
+                    ka == kb && ka.iter().all(|k| json_close(&xo[*k], &yo[*k]))
+                }
+                _ => a == b,
+            }
+        }
+        for name in &seq_logs {
+            let a = std::fs::read_to_string(seq_data.join("live-log").join(name)).unwrap();
+            let b = std::fs::read_to_string(par_data.join("live-log").join(name)).unwrap();
+            let lines_a: Vec<Value> = a.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let lines_b: Vec<Value> = b.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            assert_eq!(lines_a.len(), lines_b.len(), "line count mismatch for {name}");
+            assert_eq!(lines_a[0]["seats"]["session"], lines_b[0]["seats"]["session"], "session mismatch for {name}");
+            assert!(lines_a.iter().zip(&lines_b).all(|(x, y)| json_close(x, y)), "log mismatch for {name}");
+        }
+        eprintln!("l02-10 benchmark ({} replays): sequential={seq_secs:.2}s, parallel={par_secs:.2}s, speedup={:.2}x", seq_logs.len(), seq_secs / par_secs.max(0.001));
+        let _ = std::fs::remove_dir_all(&seq_data);
+        let _ = std::fs::remove_dir_all(&par_data);
     }
 
     #[tokio::test]
@@ -813,6 +1571,51 @@ mod tests {
         std::fs::remove_dir_all(&cfg.data).unwrap();
     }
 
+    #[tokio::test]
+    async fn prepare_marks_key_bots_in_event_replay() {
+        let (base_cfg, _, ids) = folder("key_bots");
+        let cfg = Cfg {
+            data: base_cfg.data.clone(),
+            models: base_cfg.models.clone(),
+            region: game::Region::Cn,
+            opts: base_cfg.opts,
+            personal: base_cfg.personal,
+            replays: base_cfg.replays.clone(),
+            plans: None,
+            blame: None,
+            listing: Default::default(),
+            view_busy: Default::default(),
+        };
+        let mut cache = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = cache.plan(game::Region::Cn, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        cache.store(game::Region::Cn, &plan, &[p], fetch::Options::default(), true);
+        cache.save().unwrap();
+
+        let clients = fetch::Clients::slow().unwrap();
+        let file = cfg.replays[0].join(format!("{}_x.wowsreplay", ids[0]));
+        let read: Arc<Read> = Arc::new(|_| {
+            Ok((
+                json!({
+                    "vehicles": [
+                        { "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 },
+                        { "id": 2, "name": "IDS_BER_TR_1", "relation": 2, "shipId": 4279154384u64 }
+                    ],
+                    "matchGroup": "event",
+                    "playersPerTeam": 12,
+                    "clientVersionFromXml": "15,11,0,1"
+                }),
+                Vec::new(),
+            ))
+        });
+        let job = prepare(&cfg, &clients, &ids[0], &file, &read, false, None).await.unwrap();
+        assert_eq!(job.players[0].status, fetch::Status::Ready);
+        assert_eq!(job.players[1].status, fetch::Status::Bot);
+        assert_eq!(clients.vortex.started(), 0);
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
     #[test]
     fn replay_region_infers_from_header_and_falls_back() {
         let dir = std::env::temp_dir().join(format!("potato-radar-import-region-{}", std::process::id()));
@@ -831,10 +1634,13 @@ mod tests {
         std::fs::write(&eu, make(&[b"{}", b"{}", b"676290577.2672910269405981"])).unwrap();
         std::fs::write(&asia, make(&[b"{}", b"{}", b"2031646775.2257840335098075"])).unwrap();
         std::fs::write(&none, make(&[b"{}"])).unwrap();
-        assert_eq!(replay_region(&eu, game::Region::Asia, "eu"), game::Region::Eu);
-        assert_eq!(replay_region(&asia, game::Region::Eu, "asia"), game::Region::Asia);
-        assert_eq!(replay_region(&none, game::Region::Na, "none"), game::Region::Na);
-        assert_eq!(replay_region(&asia, game::Region::Cn, "cn"), game::Region::Cn);
+        assert_eq!(replay_region(&eu, game::Region::Asia, false, "eu"), game::Region::Eu);
+        assert_eq!(replay_region(&asia, game::Region::Eu, false, "asia"), game::Region::Asia);
+        assert_eq!(replay_region(&none, game::Region::Na, false, "none"), game::Region::Na);
+        assert_eq!(replay_region(&asia, game::Region::Cn, false, "cn"), game::Region::Cn);
+        // a Lesta replay opened by a program watching China's client (it used to stay China) or with no id in its header
+        assert_eq!(replay_region(&asia, game::Region::Cn, true, "lesta in cn"), game::Region::Ru);
+        assert_eq!(replay_region(&none, game::Region::Asia, true, "lesta"), game::Region::Ru);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -865,6 +1671,7 @@ mod tests {
         let grown = std::env::temp_dir().join(format!("potato-radar-import-live-{}.wowsreplay", std::process::id()));
         let mut out = std::fs::File::create(&grown).unwrap();
         let mut live = LiveFeed::open(&arena, &view, &models, Some(&grown), &expected_file, plan()).unwrap();
+        live.capture();
         let mut want = Vec::new();
         for piece in pieces(&stream) {
             out.write_all(piece).unwrap();
@@ -872,11 +1679,15 @@ mod tests {
                 want.push(line.to_string());
             }
         }
+        let live_trace = live.take_trace(false).unwrap();
         drop((out, live));
         std::fs::remove_file(&grown).unwrap();
 
         let mut feed = LiveFeed::open(&arena, &view, &models, None, &expected_file, plan()).unwrap();
-        let got = lines(&mut feed, &stream, "test");
+        feed.capture();
+        let (got, interrupted) = lines(&mut feed, &stream, "test");
+        assert!(!interrupted);
+        assert!(live_trace == feed.take_trace(interrupted).unwrap(), "live and imported observations differ");
         eprintln!("{}: {} 行，{} 字节", file.display(), got.len(), got.iter().map(String::len).sum::<usize>());
         assert!(got.len() > 300, "only {} lines", got.len());
         // the seal's stakes differ by design (an import is marked as one) and the import closes its chain with one more
@@ -897,21 +1708,170 @@ mod tests {
     fn logs_for_comparing_two_builds() {
         let (Some(list), Some(out)) = (std::env::var_os("RADAR_COMPARE_REPLAYS"), std::env::var_os("RADAR_COMPARE_OUT")) else { return };
         let data = radar_core::data::dir();
-        let cfg = Cfg { data: data.clone(), models: crate::models_dir(&data), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(), blame: Blame::load() };
+        let cfg = Cfg { data: data.clone(), models: crate::models_dir(&data), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(), blame: Blame::load(), listing: Default::default(), view_busy: Default::default() };
         let players = cache::PlayerCache::load(Some(data.join("players.json")));
         for file in std::fs::read_to_string(list).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from) {
             let id = store::replay_id(file.file_name().unwrap().to_str().unwrap()).unwrap().to_string();
             let (arena, _) = replay::read(&file).unwrap();
             let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
             let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
-            let job = Job { id: id.clone(), file, region: game::Region::Asia, players: players.plan(game::Region::Asia, &names, fetch::Options::default(), u64::MAX).players, full: None, missed: None };
+            let job = Job { id: id.clone(), file, region: game::Region::Asia, players: players.plan(game::Region::Asia, &names, fetch::Options::default(), u64::MAX).players, full: None, missed: None, past: None, extra_past: Vec::new() };
             let started = Instant::now();
-            match run_through(&cfg, &Path::new(&out).join(&id), job) {
+            match run_through(&cfg, &Path::new(&out).join(&id), job, true) {
                 Ok(_) => eprintln!("{id}: {:.2}s", started.elapsed().as_secs_f64()),
                 Err(e) => eprintln!("{id}: skipped, {e:#}"),
             }
         }
     }
+
+    #[test]
+    #[ignore = "RADAR_AGAIN_LIST: recorded battles and operations with settlements, no network"]
+    fn research_again_rebuilds_the_same_labels_as_import() {
+        let files = std::fs::read_to_string(std::env::var_os("RADAR_AGAIN_LIST").unwrap()).unwrap();
+        let data = std::env::temp_dir().join(format!("radar-again-research-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let cfg = Cfg {
+            models: crate::models_dir(&radar_core::data::dir()), data, region: game::Region::Asia,
+            opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(),
+            blame: Blame::load(), listing: Default::default(), view_busy: Default::default(),
+        };
+        let (mut recorded, mut ops) = (0, 0);
+        for file in files.lines().filter(|s| !s.is_empty()).map(PathBuf::from) {
+            let id = store::replay_id(file.file_name().unwrap().to_str().unwrap()).unwrap();
+            assert!(history::is_id(id));
+            let (header, _) = replay::read(&file).unwrap();
+            let arena = arena::parse_arena_bytes(&serde_json::to_vec(&header).unwrap()).unwrap();
+            let make = |stage: &str| {
+                let job = Job {
+                    id: id.to_owned(), file: file.clone(), region: replay_region(&file, cfg.region, arena.lesta(), id),
+                    players: arena.vehicles.iter().map(|v| fetch::RawPlayer::new(&v.name)).collect(),
+                    full: None, missed: None, past: None, extra_past: Vec::new(),
+                };
+                let (staged, _) = run_through(&cfg, &cfg.data.join(stage), job, true).unwrap();
+                let pack = radar_core::log_pack::pack(&std::fs::read(staged).unwrap()).unwrap();
+                assert!(radar_core::seal::closed(&pack));
+                assert!(radar_core::seal::seal(&pack).unwrap().as_bytes().len() <= 1 << 20);
+                radar_core::research::read(&radar_core::log_pack::unpack(&pack).unwrap()).unwrap()
+            };
+            let again = make("again-tmp");
+            assert_eq!(again["battle_meta"]["source_kind"], "again");
+            assert_eq!(again["quality"]["result_source"], "commonList");
+            if arena::operation(arena.match_group.as_deref()) {
+                ops += 1;
+            } else {
+                let imported = make("import");
+                assert_eq!(imported["battle_meta"]["source_kind"], "import");
+                for field in ["roster", "ship_state", "combat_events", "results", "interactions"] {
+                    assert!(imported[field] == again[field], "regenerated {field} differs");
+                }
+                recorded += 1;
+            }
+        }
+        assert!(ops > 0 && recorded > 0);
+        eprintln!("rebuilt {recorded} recorded and {ops} operations");
+    }
+
+    #[test]
+    #[ignore = "RADAR_AGAIN_LIST: real replay of every upload mode plus Lesta, synthetic historical headers"]
+    fn refresh_real_modes_without_network_or_old_predictions() {
+        use radar_core::{log_pack, research, seal, upload};
+        let files = std::fs::read_to_string(std::env::var_os("RADAR_AGAIN_LIST").unwrap()).unwrap();
+        let cfg = Cfg {
+            models: crate::models_dir(&radar_core::data::dir()), data: std::env::temp_dir().join("refresh-modes"),
+            region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(),
+            plans: None, blame: None, listing: Default::default(), view_busy: Default::default(),
+        };
+        let mut seen = HashSet::new();
+        for file in files.lines().filter(|s| !s.is_empty()).map(PathBuf::from) {
+            let id = store::replay_id(file.file_name().unwrap().to_str().unwrap()).unwrap();
+            let (header, stream) = replay::read(&file).unwrap();
+            let arena = arena::parse_arena_bytes(&serde_json::to_vec(&header).unwrap()).unwrap();
+            let region = replay_region(&file, cfg.region, arena.lesta(), id);
+            let players = arena.vehicles.iter().map(|v| fetch::RawPlayer::new(&v.name)).collect();
+            let battle = battle::build(&arena, region, players, &ships::Catalog::load_for(None, arena.lesta()), &Default::default());
+            let mode = battle.mode.clone();
+            let old = json!({"battle": battle}).to_string();
+            let pack = crate::refresh_build::build(&cfg, &file, id, old.as_bytes(), std::slice::from_ref(&mode), || false)
+                .unwrap().unwrap_or_else(|| panic!("no refresh for {mode} Lesta={}", arena.lesta()));
+            assert!(seal::closed(&pack));
+            let log = log_pack::unpack(&pack).unwrap();
+            let data = research::read(&log).unwrap();
+            let results = replay::results(&stream).or_else(|| research::operation_results(&stream)).unwrap();
+            let labels = research::labels(&file, &header, &results, &data["roster"]).unwrap();
+            assert!(data["results"] == labels["results"] && data["interactions"] == labels["interactions"]);
+            assert_eq!(data["quality"]["stake_source"], "replay");
+            seen.insert((mode, arena.lesta()));
+        }
+        for mode in upload::MODES {
+            assert!(seen.contains(&(mode.to_owned(), false)));
+        }
+        assert!(seen.contains(&("pvp".to_owned(), true)));
+    }
+
+    #[test]
+    #[ignore = "RADAR_REFRESH_LOGS, RADAR_REFRESH_REPLAYS: isolated historical packs and matching replay copies"]
+    fn historical_pairs_preserve_old_players_and_only_send_closed_refreshes() {
+        use radar_core::{log_pack, research, seal, upload};
+        let dir = |var: &str| PathBuf::from(std::env::var_os(var).unwrap());
+        let logs = dir("RADAR_REFRESH_LOGS");
+        let replays = dir("RADAR_REFRESH_REPLAYS");
+        let data = std::env::temp_dir().join(format!("refresh-pairs-{}", std::process::id()));
+        let cfg = Cfg {
+            models: crate::models_dir(&radar_core::data::dir()), data, region: game::Region::Asia,
+            opts: fetch::Options::default(), personal: false, replays: vec![replays.clone()], plans: None,
+            blame: None, listing: Default::default(), view_busy: Default::default(),
+        };
+        let modes = upload::MODES.map(str::to_owned);
+        let (mut paired, mut reused, mut sizes, mut outcomes) = (0, 0, Vec::new(), 0);
+        let mut skipped = Vec::new();
+        let output = std::env::var_os("RADAR_REFRESH_SEALED").map(PathBuf::from);
+        if let Some(dest) = &output { std::fs::create_dir(dest).unwrap(); }
+        let head = |log: &[u8]| -> Value { serde_json::from_slice(log.split(|&b| b == b'\n').next().unwrap()).unwrap() };
+        for file in std::fs::read_dir(replays).unwrap().map(|e| e.unwrap().path()) {
+            let Some(id) = store::replay_id(file.file_name().unwrap().to_str().unwrap()) else { continue };
+            let Some(old) = history::read_log(&logs, id) else { continue };
+            paired += 1;
+            let build = |m: &[String]| crate::refresh_build::build(&cfg, &file, id, &old, m, || false).unwrap();
+            let Some(pack) = build(&modes) else { skipped.push(id.to_owned()); continue };
+            let new = log_pack::unpack(&pack).unwrap();
+            let (before, after) = (head(&old), head(&new));
+            assert!(before["battle"] == after["battle"] && before.get("seats") == after.get("seats"), "historical inputs changed");
+            assert_eq!(upload::battle_of(&before, 0), upload::battle_of(&after, 0));
+            let data = research::read(&new).unwrap();
+            assert_eq!(data["battle_meta"]["source_kind"], "history_refresh");
+            assert_eq!(data["quality"]["input_source"], "legacy_head");
+            if !data["results"].is_null() { outcomes += 1; }
+            let fresh = seal::trail(&new).unwrap();
+            assert!(!fresh.frames.is_empty() && fresh.closing.is_some());
+            if let Ok(prior) = seal::trail(&old) {
+                if prior.closing.is_some() {
+                    assert!(fresh.closing == prior.closing && fresh.frames.len() == prior.frames.len());
+                    for (a, b) in fresh.frames.iter().zip(prior.frames) {
+                        assert!(a.frame.line_digest == b.frame.line_digest && a.stake == b.stake);
+                    }
+                    reused += 1;
+                }
+            }
+            if sizes.is_empty() {
+                assert!(build(&[]).is_none());
+                assert!(crate::refresh_build::build(&cfg, &file, "20000101_000000", &old, &modes, || false).unwrap().is_none());
+            }
+            let sealed = upload::seal_for_upload(&pack).unwrap();
+            if let Some(dest) = &output {
+                use std::io::Write;
+                let key = upload::battle_of(&after, 0).unwrap();
+                let path = dest.join(format!("{}_{}_1.research1.seal", key.fingerprint, key.start));
+                std::fs::File::create_new(path).unwrap().write_all(sealed.as_bytes()).unwrap();
+            }
+            sizes.push(sealed.as_bytes().len());
+            assert!(sealed.as_bytes().len() <= 1 << 20);
+        }
+        sizes.sort_unstable();
+        eprintln!("paired={paired} reused={reused} with_results={outcomes} refreshed={} skipped={skipped:?}", sizes.len());
+        assert!(reused > 0 && reused < sizes.len() && outcomes > 0);
+        eprintln!("sealed bytes median={} p95={} max={}", sizes[sizes.len()/2], sizes[sizes.len()*95/100], sizes.last().unwrap());
+    }
+
 
     /// for the replays in RADAR_PLACES_REPLAYS (files or folders, a path list), the share of ships with a place and in
     /// sight while the battle runs, ours and theirs, and what the places add to the packed log. Nobody is looked up;
@@ -944,7 +1904,8 @@ mod tests {
                 eprintln!("{name}: no definitions for this client");
                 continue;
             };
-            let lines = lines(&mut feed, &stream, &name);
+            let (lines, interrupted) = lines(&mut feed, &stream, &name);
+            assert!(!interrupted);
             let frames: Vec<Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
             let with = frames.iter().filter(|f| f["live"].get("places").is_some()).count();
             if mode != "clan" && mode != "ranked" {
@@ -987,5 +1948,372 @@ mod tests {
         }
         let pct = |s: [usize; 3], i: usize| s[i] as f64 * 100.0 / s[0].max(1) as f64;
         eprintln!("all: ours placed {:.1}% seen {:.1}%, theirs placed {:.1}% seen {:.1}%; packs {} -> {} bytes", pct(shares[0], 1), pct(shares[0], 2), pct(shares[1], 1), pct(shares[1], 2), sizes[0], sizes[1]);
+    }
+
+    fn make_replay(arena: &Value, results: Option<&Value>) -> Vec<u8> {
+        const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];
+        let arena_s = arena.to_string();
+        let res_s = results.map(Value::to_string).unwrap_or_default();
+        let mut out = vec![0x12, 0x32, 0x34, 0x11];
+        out.extend_from_slice(&3u32.to_le_bytes());
+        for b in [arena_s.as_bytes(), res_s.as_bytes(), b"7.123"] {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&EMPTY_STREAM);
+        out
+    }
+
+    #[test]
+    fn view_rejects_bad_date_time_and_stages_long_renamed_replay_short() {
+        let (cfg, _, _) = folder("view_dt");
+        let cfg = Arc::new(Cfg { ..Arc::try_unwrap(cfg).ok().unwrap() });
+        let arena = |dt: &str| {
+            json!({
+                "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+                "matchGroup": "pvp",
+                "playersPerTeam": 12,
+                "dateTime": dt,
+                "clientVersionFromXml": "26,12,0,1"
+            })
+        };
+        for bad in ["CON", "", "01.01.2026 -1:00:00", "2026-12-18"] {
+            let p = cfg.data.join("my.wowsreplay");
+            std::fs::write(&p, make_replay(&arena(bad), None)).unwrap();
+            let ans: Value = serde_json::from_str(&view(Some(&cfg), None, &p)).unwrap();
+            assert!(ans["error"].as_str().is_some_and(|e| e.contains("录像里的对局时间看不懂")), "{bad}: {ans}");
+            assert!(!cfg.data.join("replay-view-src").exists(), "{bad}");
+        }
+        let long_name = format!("{}.wowsreplay", "a".repeat(200));
+        let long_path = cfg.data.join(long_name);
+        std::fs::write(&long_path, make_replay(&arena("18.12.2026 10:00:00"), None)).unwrap();
+        let ans: Value = serde_json::from_str(&view(Some(&cfg), None, &long_path)).unwrap();
+        assert!(ans["error"].as_str().is_some_and(|e| e.contains("没有结算")), "{ans}");
+        assert!(cfg.data.join("replay-view-src").join("20261218_100000_replay.wowsreplay").is_file());
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[test]
+    fn view_serializes_concurrent_calls_and_preserves_source_in_replay_view_src() {
+        let (cfg, _, _) = folder("view_busy");
+        let cfg = Arc::new(Cfg { ..Arc::try_unwrap(cfg).ok().unwrap() });
+        let src_dir = cfg.data.join("replay-view-src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let bytes = make_replay(
+            &json!({
+                "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+                "matchGroup": "pvp",
+                "playersPerTeam": 12,
+                "dateTime": "18.12.2026 10:00:00",
+                "clientVersionFromXml": "26,12,0,1"
+            }),
+            None,
+        );
+        let src = src_dir.join("renamed.wowsreplay");
+        std::fs::write(&src, &bytes).unwrap();
+
+        let held = cfg.view_busy.lock().unwrap();
+        let busy_ans: Value = serde_json::from_str(&view(Some(&cfg), None, &src)).unwrap();
+        assert_eq!(busy_ans["error"], "上一次回放还在准备");
+        drop(held);
+
+        let cfg_p = cfg.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = cfg_p.view_busy.lock().unwrap();
+            panic!("simulated view panic");
+        })
+        .join();
+        let self_ans: Value = serde_json::from_str(&view(Some(&cfg), None, &src)).unwrap();
+        assert_ne!(self_ans["error"], "上一次回放还在准备");
+        assert!(self_ans["error"].as_str().is_some_and(|e| e.contains("临时目录")), "{self_ans}");
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn view_refuses_junction_at_replay_view_and_replay_view_src() {
+        let (cfg, _, _) = folder("view_junc");
+        let cfg = Arc::new(Cfg { ..Arc::try_unwrap(cfg).ok().unwrap() });
+        std::fs::write(cfg.models.join("defs").join("26_12_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+        let outside = cfg.data.with_file_name(format!("{}-outside", cfg.data.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+
+        let mut row = vec![json!(0); 550];
+        (row[0], row[1], row[6], row[7], row[438]) = (json!(1), json!("Player_01"), json!(0), json!(4279154384u64), json!(10000));
+        let res = json!({
+            "arenaUniqueID": 1,
+            "accountDBID": 1,
+            "commonList": [0, 0, 0, 0, 0, 0, 0, 0, 600],
+            "playersPublicInfo": { "1": row }
+        });
+        let arena = json!({
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12,
+            "mapName": "spaces/46_Estuary",
+            "dateTime": "18.12.2026 10:00:00",
+            "clientVersionFromXml": "26,12,0,1"
+        });
+        let finished = cfg.data.join("20261218_100000_x.wowsreplay");
+        std::fs::write(&finished, make_replay(&arena, Some(&res))).unwrap();
+
+        let rv = cfg.data.join("replay-view");
+        radar_core::own::junction(&rv, &outside).unwrap();
+        let ans: Value = serde_json::from_str(&view(Some(&cfg), None, &finished)).unwrap();
+        assert!(ans["error"].is_string(), "{ans}");
+        assert!(outside.join("keep.txt").is_file());
+        assert!(!outside.join("20261218_100000.jsonl").exists());
+        assert!(!radar_core::own::absent(&rv));
+
+        let job = Job {
+            id: "20261218_100000".into(),
+            file: finished.clone(),
+            region: game::Region::Asia,
+            players: vec![fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") }],
+            full: None,
+            missed: None,
+            past: None,
+            extra_past: Vec::new(),
+        };
+        assert!(run_through(&cfg, &rv, job, true).is_err());
+        assert!(outside.join("keep.txt").is_file());
+        assert!(!outside.join("20261218_100000.jsonl").exists());
+
+        let renamed = cfg.data.join("renamed.wowsreplay");
+        std::fs::write(&renamed, make_replay(&arena, Some(&res))).unwrap();
+        let rv_src = cfg.data.join("replay-view-src");
+        radar_core::own::junction(&rv_src, &outside).unwrap();
+        let ans2: Value = serde_json::from_str(&view(Some(&cfg), None, &renamed)).unwrap();
+        assert!(ans2["error"].is_string(), "{ans2}");
+        assert!(outside.join("keep.txt").is_file());
+        assert!(!outside.join("20261218_100000_replay.wowsreplay").exists());
+        assert!(!radar_core::own::absent(&rv_src));
+
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    #[test]
+    fn past_battle_clamps_extreme_duration_without_overflow() {
+        let arena_json = json!({
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12,
+            "clientVersionFromExe": "15,11,0,1"
+        });
+        let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena_json).unwrap()).unwrap();
+        let players = vec![fetch::RawPlayer { account_id: Some("101".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") }];
+        let stream_with_dur = |dur_json: Value| -> Vec<u8> {
+            let mut row = vec![json!(0); 550];
+            (row[0], row[1], row[6], row[7], row[438]) = (json!(101), json!("Player_01"), json!(0), json!(4279154384u64), json!(50000));
+            let res = json!({
+                "arenaUniqueID": 1,
+                "accountDBID": 101,
+                "commonList": [0, 0, 0, 0, 0, 0, 0, 0, dur_json],
+                "playersPublicInfo": { "101": row }
+            });
+            let body = serde_json::to_vec(&res).unwrap();
+            let mut payload = (body.len() as u32).to_le_bytes().to_vec();
+            payload.extend_from_slice(&body);
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.extend_from_slice(&600.0f32.to_le_bytes());
+            pkt.extend_from_slice(&payload);
+            pkt
+        };
+        let start = history::parse_battle_time("20261218_100000").unwrap();
+        for extreme in [json!(u64::MAX), json!(1e20), json!(i64::MAX)] {
+            let pb = past_battle("20261218_100000", &arena_json, &arena, &stream_with_dur(extreme), &players).unwrap();
+            assert_eq!(pb.end_secs, start + 86_400);
+        }
+        let normal = past_battle("20261218_100000", &arena_json, &arena, &stream_with_dur(json!(600)), &players).unwrap();
+        assert_eq!(normal.end_secs, start + 600);
+        let zero = past_battle("20261218_100000", &arena_json, &arena, &stream_with_dur(json!(0)), &players).unwrap();
+        assert_eq!(zero.end_secs, start + 900);
+    }
+
+    fn finished_lesta_replay_bytes() -> Vec<u8> {
+        let mut row = vec![json!(0); 550];
+        (row[0], row[1], row[6], row[7], row[438]) = (json!(1), json!("Player_01"), json!(0), json!(4279154384u64), json!(10000));
+        let res = json!({
+            "arenaUniqueID": 1,
+            "accountDBID": 1,
+            "commonList": [0, 0, 0, 0, 0, 0, 0, 0, 600],
+            "playersPublicInfo": { "1": row }
+        });
+        let arena = json!({
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12,
+            "mapName": "spaces/46_Estuary",
+            "dateTime": "18.12.2026 10:00:00",
+            "clientVersionFromXml": "26,12,0,1"
+        });
+        make_replay(&arena, Some(&res))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn once_and_commit_refuse_junction_at_live_log() {
+        let (cfg, _recent, _) = folder("once_junc");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+        let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&defs).unwrap();
+        std::fs::write(defs.join("26_12_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+
+        let outside = cfg.data.with_file_name(format!("{}-outside", cfg.data.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut players = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Asia, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
+
+        std::fs::write(replays.join("20261218_100000_x.wowsreplay"), finished_lesta_replay_bytes()).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
+        let mut r = fixture["rows"][0].clone();
+        (r["id"], r["mode"], r["margin"]) = (json!("20261218_100000"), json!("pvp"), Value::Null);
+        std::fs::write(cfg.data.join("recent.jsonl"), format!("{r}\n")).unwrap();
+        radar_core::own::junction(&logs, &outside).unwrap();
+
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let (state, status) = (Mutex::new(Served::default()), Arc::new(Status::default()));
+        let read_fn: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let fill_fn: Arc<Fill> = Arc::new(fill);
+
+        assert!(once(&cfg, &recent, &state, &status, 0, &read_fn, &fill_fn).await.is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "outside folder must stay empty when live-log is a junction");
+        assert!(!radar_core::own::absent(&logs));
+
+        // Direct commit_log check: junction at logs, then junction at dest
+        let staged = cfg.data.join("staged.jsonl");
+        std::fs::write(&staged, "{\"battle\":{}}\n").unwrap();
+        assert!(commit_log(&logs, &staged, &logs.join("20261218_100000.jsonl"), 1).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+        std::fs::remove_dir(&logs).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let dest_junc = logs.join("20261218_100000.jsonl");
+        radar_core::own::junction(&dest_junc, &outside).unwrap();
+        assert!(commit_log(&logs, &staged, &dest_junc, 1).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        std::fs::remove_dir(&dest_junc).unwrap();
+        // a log that came meanwhile, either form, is kept: never replaced by the import's
+        for theirs in ["20261218_100000.jsonl", "20261218_100000.pack"] {
+            std::fs::write(logs.join(theirs), "theirs").unwrap();
+            assert!(commit_log(&logs, &staged, &logs.join("20261218_100000.jsonl"), 1).is_ok());
+            assert_eq!(std::fs::read_to_string(logs.join(theirs)).unwrap(), "theirs");
+            assert!(staged.is_file() && (theirs.ends_with(".jsonl") || radar_core::own::absent(&logs.join("20261218_100000.jsonl"))));
+            std::fs::remove_file(logs.join(theirs)).unwrap();
+        }
+        let _ = std::fs::remove_file(&staged);
+
+        // Sanity: with a real live-log folder, the same import succeeds and writes the log
+        assert_eq!(once(&cfg, &recent, &state, &status, 0, &read_fn, &fill_fn).await.unwrap(), 0);
+        assert!(logs.join("20261218_100000.jsonl").is_file());
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[test]
+    fn view_preserves_renamed_replay_in_replay_view() {
+        let (cfg, _, _) = folder("view_preserve_rv");
+        let cfg = Arc::new(Cfg { ..Arc::try_unwrap(cfg).ok().unwrap() });
+        std::fs::write(cfg.models.join("defs").join("26_12_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+
+        let rv = cfg.data.join("replay-view");
+        std::fs::create_dir_all(&rv).unwrap();
+        let src = rv.join("my_game.wowsreplay");
+        let bytes = finished_lesta_replay_bytes();
+        std::fs::write(&src, &bytes).unwrap();
+
+        let ans: Value = serde_json::from_str(&view(Some(&cfg), None, &src)).unwrap();
+        assert!(ans["error"].as_str().is_some_and(|e| e.contains("临时目录")), "{ans}");
+        assert_eq!(std::fs::read(&src).unwrap(), bytes, "renamed replay in replay-view must not be deleted");
+        assert!(radar_core::own::absent(&cfg.data.join("replay-view-src")));
+
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_plain_marker_resumes_an_import() {
+        let data = std::env::temp_dir().join(format!("potato-radar-import-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("elsewhere")).unwrap();
+        assert!(!resumes(&data));
+        radar_core::own::junction(&marker(&data), &data.join("elsewhere")).unwrap();
+        let linked = resumes(&data);
+        std::fs::remove_dir(marker(&data)).unwrap();
+        std::fs::write(marker(&data), "{}").unwrap();
+        let plain = resumes(&data);
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(!linked && plain);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn import_tmp_and_again_tmp_junctions_are_not_emptied() {
+        let (cfg, _recent, _) = folder("tmp_junc");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+        let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
+        for dir in [&logs, &replays, &defs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(defs.join("26_12_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+
+        let mut players = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Asia, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
+
+        std::fs::write(replays.join("20261218_100000_x.wowsreplay"), finished_lesta_replay_bytes()).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
+        let mut r = fixture["rows"][0].clone();
+        (r["id"], r["mode"], r["margin"]) = (json!("20261218_100000"), json!("pvp"), Value::Null);
+        std::fs::write(cfg.data.join("recent.jsonl"), format!("{r}\n")).unwrap();
+        let outside = cfg.data.with_file_name(format!("{}-outside", cfg.data.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+
+        let import_tmp = cfg.data.join("import-tmp");
+        radar_core::own::junction(&import_tmp, &outside).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let (state, status) = (Mutex::new(Served::default()), Arc::new(Status::default()));
+        let read_fn: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let fill_fn: Arc<Fill> = Arc::new(fill);
+        assert!(once(&cfg, &recent, &state, &status, 0, &read_fn, &fill_fn).await.is_err());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!radar_core::own::absent(&import_tmp));
+        std::fs::remove_dir(&import_tmp).unwrap();
+
+        let again_tmp = cfg.data.join("again-tmp");
+        radar_core::own::junction(&again_tmp, &outside).unwrap();
+        assert!(again(&cfg, "20261218_100000").await.is_none());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!radar_core::own::absent(&again_tmp));
+        std::fs::remove_dir(&again_tmp).unwrap();
+
+        // Sanity: without the junction, `again` succeeds and returns a packed log
+        assert!(again(&cfg, "20261218_100000").await.is_some_and(|b| !b.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&cfg.data);
     }
 }

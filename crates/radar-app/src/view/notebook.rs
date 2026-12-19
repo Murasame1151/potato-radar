@@ -25,7 +25,7 @@ pub(super) fn tag_text(tag: &str) -> String {
 pub(super) fn meta(pen: &Pen, l: &Line) -> String {
     let day = crate::recent::local_date(l.at);
     let map = (!l.map.is_empty()).then(|| crate::battle::map_name(&l.map, pen.maps));
-    let ship = (!l.ship_name.is_empty()).then(|| crate::battle::local_ship_name(&l.ship, pen.zh).unwrap_or(&l.ship_name).to_string());
+    let ship = (!l.ship_name.is_empty()).then(|| crate::battle::local_ship_name_for(&l.ship, pen.zh, l.lesta).unwrap_or(&l.ship_name).to_string());
     [Some(day[5..].to_string()), map, ship].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
@@ -82,7 +82,7 @@ pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f3
     }
     let add = Rect::new(x, y + high + 6.0, width, BOX - 2.0);
     pen.fill(add.x, add.y, add.w, add.h, 4.0, if v.hover == Some(Hit::NoteAdd) { WHITE } else { Color { a: 0.7, ..WHITE } });
-    pen.text("＋记一条：回车保存，Esc 取消", add.x + 8.0, add.y + base(add.h, 14.0), Align::Left, (14.0, 400, MUTE));
+    pen.ell("＋记一条：回车保存，Esc 取消", add.x + 8.0, add.y + base(add.h, 14.0), add.w - 16.0, Align::Left, (14.0, 400, MUTE));
     pen.hit(add, Hit::NoteAdd);
     let mut y = add.y + BOX + 4.0;
     let (count, more) = shown(notes, account, v.note_all);
@@ -244,9 +244,10 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     pen.section("mod-ask");
     let (w, h) = v.size;
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
-    const W: f32 = 520.0;
+    // wider in a wider window: fewer lines
+    let wide = (w - 48.0).clamp(520.0, 680.0);
     const PAD: f32 = 24.0;
-    let room = W - 2.0 * PAD;
+    let room = wide - 2.0 * PAD;
     let say = (15.0, 400, INK);
     let warn = (15.0, 600, THEM);
     let first: Vec<Vec<String>> = says.iter().map(|s| wrap(s, room, &|t| pen.wide(t, say))).collect();
@@ -254,9 +255,16 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let lines = first.iter().chain(&warns).map(Vec::len).sum::<usize>();
     let path_h = if show_path { 22.0 } else { 0.0 };
     let height = PAD + 30.0 + 12.0 + 22.0 * lines as f32 + 8.0 * (first.len() + warns.len()) as f32 + path_h + 20.0 + 36.0 + PAD;
-    let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
-    let (x, right) = (left + PAD, left + W - PAD);
-    pen.fill(left, top, W, height, 12.0, WHITE);
+    // no taller than the window: in a low one the text is cut above the answers, which stay in sight
+    let height = height.min(h - 16.0);
+    let (left, top) = ((w - wide) / 2.0, ((h - height) / 2.0).max(8.0));
+    let (x, right) = (left + PAD, left + wide - PAD);
+    let buttons = top + height - PAD - 36.0;
+    pen.fill(left, top, wide, height, 12.0, WHITE);
+    let whole = pen.clip;
+    let text = Rect::new(left, top, wide, (buttons - 20.0 - top).max(0.0));
+    pen.item(Kind::PushClip { rect: text, radius: 0.0 });
+    pen.clip = super::parts::within(text, whole);
     pen.cut(&title, x, top + PAD + base(30.0, 20.0), room, Align::Left, (20.0, 600, INK));
     let mut at = top + PAD + 30.0 + 12.0;
     for (lines, ink) in first.iter().map(|l| (l, say)).chain(warns.iter().map(|l| (l, warn))) {
@@ -268,10 +276,10 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     }
     if show_path {
         pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
-        at += 22.0;
     }
-    at += 20.0;
-    let mut end = right;
+    pen.item(Kind::PopClip);
+    pen.clip = whole;
+    let (at, mut end) = (buttons, right);
     for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)] {
         let ink = (15.0, 600, if main { WHITE } else { INK });
         let wide = pen.width(label, ink) + 48.0;

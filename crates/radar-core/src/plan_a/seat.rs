@@ -123,33 +123,98 @@ fn shiptool() -> &'static Table {
     TABLE.get_or_init(|| crate::shiptool::load(None))
 }
 
+/// The bundled ship catalog (`ships.json`), cached for `logged`.
+fn bundled_catalog() -> &'static crate::ships::Catalog {
+    static CAT: OnceLock<crate::ships::Catalog> = OnceLock::new();
+    CAT.get_or_init(|| crate::ships::Catalog::load(None))
+}
+
 /// Where the seats of battle `id` are kept when its log has none: looked up afterwards (`keep`).
-fn kept(data: &Path, id: &str) -> std::path::PathBuf {
-    data.join("seats").join(format!("{id}.json.gz"))
+fn kept(data: &Path, id: &str) -> Option<std::path::PathBuf> {
+    history::is_id(id).then(|| data.join("seats").join(format!("{id}.json.gz")))
 }
 
 /// Keeps the seats of a battle whose log has none (played without this program, or logged before 2026-12-17), as
 /// they were looked up afterwards for the personal correction. Written beside and swapped in.
 pub fn keep(data: &Path, id: &str, view: &PlanView) -> anyhow::Result<()> {
-    let file = kept(data, id);
-    std::fs::create_dir_all(file.parent().unwrap_or(data))?;
-    let tmp = file.with_extension("tmp");
-    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&tmp)?, flate2::Compression::default());
+    let Some(file) = kept(data, id) else { anyhow::bail!("无效的对局编号: {id}"); };
+    let dir = file.parent().unwrap_or(data);
+    if !crate::own::under(data, dir) {
+        anyhow::bail!("{} 不是本程序的目录", dir.display());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut buf = Vec::new();
+    let mut gz = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
     serde_json::to_writer(&mut gz, view)?;
     gz.finish()?;
-    std::fs::rename(&tmp, &file)?;
+    crate::cache::replace(&file, buf)?;
     Ok(())
+}
+
+/// `(ally, name, ship_id) -> stand_in` from the battle's first log line (`battle::stand_ins`), when logged.
+fn logged_stand_ins(battle: &serde_json::Value) -> HashMap<(bool, String, String), String> {
+    let mut out = HashMap::new();
+    for (side, ally) in [("allies", true), ("enemies", false)] {
+        for p in battle[side]["players"].as_array().into_iter().flatten() {
+            let Some(name) = p["name"].as_str() else { continue };
+            let Some(ship_id) = p["ship"]["id"].as_str() else { continue };
+            let Some(stand_in) = p["ship"]["stand_in"].as_str() else { continue };
+            out.insert((ally, name.to_owned(), ship_id.to_owned()), stand_in.to_owned());
+        }
+    }
+    out
 }
 
 /// The seats of battle `id` in the data folder `data`, with the ship tables put back: what the models were given of
 /// its players while it was played (`history::seats`, from the battle's log), else what was looked up of them
 /// afterwards (`keep`). None when neither is there: the battle teaches the personal correction nothing until then.
 pub fn logged(data: &Path, id: &str) -> Option<PlanView> {
-    let looked_up = || serde_json::from_reader(flate2::read::GzDecoder::new(std::fs::File::open(kept(data, id)).ok()?)).ok();
-    let mut view = crate::history::seats(&data.join("live-log"), id).or_else(looked_up)?;
+    let kept_path = kept(data, id)?;
+    let logs = data.join("live-log");
+    let looked_up = || serde_json::from_reader(flate2::read::GzDecoder::new(std::fs::File::open(&kept_path).ok()?)).ok();
+    let from_log = crate::history::seats(&logs, id);
+    let has_log_seats = from_log.is_some();
+    let mut view = from_log.or_else(looked_up)?;
+    let battle = crate::history::first_battle(&logs, id);
+    let stand_ins = battle.as_ref().map(logged_stand_ins).unwrap_or_default();
+    let table = shiptool();
     let specs = ShipSpecs::bundled();
+    if has_log_seats && battle.is_some() {
+        for p in &mut view.players {
+            let by = stand_ins.get(&(p.ally, p.name.clone(), p.ship_id.clone())).map(String::as_str).unwrap_or(&p.ship_id);
+            (p.shiptool, p.spec) = (table.ships.get(by).copied(), specs.get(by).cloned());
+        }
+        return Some(view);
+    }
+    let extra: Option<HashMap<String, crate::ships::CatalogShip>> = std::fs::read_to_string(data.join("ships-extra.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let in_catalog = |ship_id: &str| {
+        bundled_catalog().tier(ship_id).is_some_and(|t| t > 0)
+            || extra.as_ref().and_then(|m| m.get(ship_id)).is_some_and(|s| s.tier > 0)
+    };
+    let known = |ship_id: &str| table.ships.contains_key(ship_id) || specs.get(ship_id).is_some();
+    let fallback: Vec<(bool, u8, String, String)> = view
+        .players
+        .iter()
+        .filter(|p| known(&p.ship_id))
+        .map(|p| (p.ally, p.tier, p.kind.clone(), p.ship_id.clone()))
+        .collect();
     for p in &mut view.players {
-        (p.shiptool, p.spec) = (shiptool().ships.get(&p.ship_id).copied(), specs.get(&p.ship_id).cloned());
+        let by = stand_ins
+            .get(&(p.ally, p.name.clone(), p.ship_id.clone()))
+            .map(String::as_str)
+            .or_else(|| {
+                (!in_catalog(&p.ship_id) && !known(&p.ship_id)).then(|| {
+                    fallback
+                        .iter()
+                        .find(|(a, t, k, _)| *a != p.ally && *t == p.tier && *k == p.kind)
+                        .or_else(|| fallback.iter().find(|(_, t, k, _)| *t == p.tier && *k == p.kind))
+                        .map(|(_, _, _, s)| s.as_str())
+                })?
+            })
+            .unwrap_or(&p.ship_id);
+        (p.shiptool, p.spec) = (table.ships.get(by).copied(), specs.get(by).cloned());
     }
     Some(view)
 }
@@ -228,5 +293,159 @@ mod tests {
         assert!((s202.dmg - (-0.8 + -1.0) / 2.0).abs() < 1e-9);
 
         assert_eq!(sess.get(999), SessionStat::NONE);
+    }
+
+    #[test]
+    fn logged_restores_stand_in_shiptool_and_spec() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seat-logged-{}", std::process::id()));
+        let logs = dir.join("live-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let stand_in = "3319740400";
+        let want_st = shiptool().ships.get(stand_in).copied().expect("stand-in in shiptool");
+        let want_spec = ShipSpecs::bundled().get(stand_in).cloned().expect("stand-in in specs");
+
+        // 1) Logged battle: stand_in is recorded on battle.allies.players[].ship.stand_in
+        let test_seat = SeatPlayer { ally: true, name: "Tester".into(), ship_id: "9999000001".into(), tier: 10, kind: "Cruiser".into(), ..Default::default() };
+        let opp_seat = SeatPlayer { ally: false, name: "Enemy".into(), ship_id: stand_in.into(), tier: 10, kind: "Cruiser".into(), ..Default::default() };
+        let view = PlanView { players: vec![test_seat.clone(), opp_seat.clone()], session: Vec::new() };
+        let first = serde_json::json!({
+            "battle": {
+                "allies": { "players": [{ "name": "Tester", "ship": { "id": "9999000001", "stand_in": stand_in } }] },
+                "enemies": { "players": [{ "name": "Enemy", "ship": { "id": stand_in } }] }
+            },
+            "seats": view
+        });
+        std::fs::write(logs.join("20261218_110000.jsonl"), format!("{first}\n")).unwrap();
+        let reloaded = logged(&dir, "20261218_110000").unwrap();
+        assert_eq!(reloaded.players[0].shiptool, Some(want_st));
+        assert_eq!(reloaded.players[0].spec.as_ref().map(|s| s.hull_top_hp), Some(want_spec.hull_top_hp));
+
+        // 2) Kept seats (no live-log): falls back to matching known ship of same (tier, kind), preferring opposite side
+        keep(&dir, "20261218_120000", &view).unwrap();
+        let reloaded_kept = logged(&dir, "20261218_120000").unwrap();
+        assert_eq!(reloaded_kept.players[0].shiptool, Some(want_st));
+        assert_eq!(reloaded_kept.players[0].spec.as_ref().map(|s| s.hull_top_hp), Some(want_spec.hull_top_hp));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn review_c10_4_logged_does_not_fabricate_stand_in_for_catalog_ship() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-review-c10-4-{}", std::process::id()));
+        let logs = dir.join("live-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let cordillera = "3247387984";
+        let victoria_b = "3331274160";
+        assert!(!shiptool().ships.contains_key(cordillera));
+        assert!(ShipSpecs::bundled().get(cordillera).is_none());
+        assert!(shiptool().ships.contains_key(victoria_b));
+        assert!(ShipSpecs::bundled().get(victoria_b).is_some());
+
+        let ally_seat = SeatPlayer { ally: true, name: "Ally".into(), ship_id: cordillera.into(), tier: 9, kind: "Battleship".into(), ..Default::default() };
+        let enemy_seat = SeatPlayer { ally: false, name: "Enemy".into(), ship_id: victoria_b.into(), tier: 9, kind: "Battleship".into(), ..Default::default() };
+        let view = PlanView { players: vec![ally_seat, enemy_seat.clone()], session: Vec::new() };
+
+        // Case A: logged battle with no stand_in recorded for Cordillera
+        let first = serde_json::json!({
+            "battle": {
+                "allies": { "players": [{ "name": "Ally", "ship": { "id": cordillera } }] },
+                "enemies": { "players": [{ "name": "Enemy", "ship": { "id": victoria_b } }] }
+            },
+            "seats": view
+        });
+        std::fs::write(logs.join("20261218_130000.jsonl"), format!("{first}\n")).unwrap();
+        let reloaded_log = logged(&dir, "20261218_130000").unwrap();
+        assert_eq!(reloaded_log.players[0].shiptool, None);
+        assert!(reloaded_log.players[0].spec.is_none());
+        assert!(reloaded_log.players[1].shiptool.is_some());
+        assert!(reloaded_log.players[1].spec.is_some());
+
+        // Case B: kept seats (no live-log) for bundled catalog ship Cordillera
+        keep(&dir, "20261218_130100", &view).unwrap();
+        let reloaded_kept = logged(&dir, "20261218_130100").unwrap();
+        assert_eq!(reloaded_kept.players[0].shiptool, None);
+        assert!(reloaded_kept.players[0].spec.is_none());
+
+        // Case C: kept seats (no live-log) for official ship added in ships-extra.json
+        let extra_ship = "9999000099";
+        std::fs::write(
+            dir.join("ships-extra.json"),
+            serde_json::json!({ (extra_ship): { "name_en-us": "ExtraBB", "nation": "usa", "tier": 9, "type": "Battleship" } }).to_string(),
+        )
+        .unwrap();
+        let extra_seat = SeatPlayer { ally: true, name: "AllyExtra".into(), ship_id: extra_ship.into(), tier: 9, kind: "Battleship".into(), ..Default::default() };
+        let extra_view = PlanView { players: vec![extra_seat, enemy_seat], session: Vec::new() };
+        keep(&dir, "20261218_130200", &extra_view).unwrap();
+        let reloaded_extra = logged(&dir, "20261218_130200").unwrap();
+        assert_eq!(reloaded_extra.players[0].shiptool, None);
+        assert!(reloaded_extra.players[0].spec.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn seat_rejects_unvalidated_battle_ids() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seat-bad-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seats")).unwrap();
+
+        let view = PlanView {
+            players: vec![SeatPlayer { ally: true, name: "Decoy".into(), ..Default::default() }],
+            session: Vec::new(),
+        };
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(dir.join("x.json.gz")).unwrap(), flate2::Compression::default());
+        serde_json::to_writer(&mut gz, &view).unwrap();
+        gz.finish().unwrap();
+        let before = std::fs::read(dir.join("x.json.gz")).unwrap();
+
+        let updated = PlanView {
+            players: vec![SeatPlayer { ally: true, name: "Changed".into(), ..Default::default() }],
+            session: Vec::new(),
+        };
+        for bad in ["../x", r"..\x", r"\\host\share\x", r"C:\x", "CON", ""] {
+            assert_eq!(kept(&dir, bad), None, "{bad}");
+            assert!(logged(&dir, bad).is_none(), "{bad}");
+            assert!(keep(&dir, bad, &updated).is_err(), "{bad}");
+        }
+        assert_eq!(std::fs::read(dir.join("x.json.gz")).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.join("seats")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keep_does_not_use_fixed_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seat-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seats").join("20261218_120000.json.tmp")).unwrap();
+        let view = PlanView {
+            players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }],
+            session: Vec::new(),
+        };
+        keep(&dir, "20261218_120000", &view).unwrap();
+        assert_eq!(logged(&dir, "20261218_120000").unwrap().players[0].name, "Tester");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_refuses_junction_seats_dir() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-seat-junc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (outside, data) = (dir.join("outside"), dir.join("data"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        crate::own::junction(&data.join("seats"), &outside).unwrap();
+
+        let view = PlanView {
+            players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }],
+            session: Vec::new(),
+        };
+        assert!(keep(&data, "20261218_120000", &view).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

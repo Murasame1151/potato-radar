@@ -1,5 +1,6 @@
 //! Ship catalog: ApeRadar's bundled ships.json plus encyclopedia lookups for new ids.
 //! Names stay in English.
+pub mod archive;
 use crate::api::Http;
 use crate::game::Region;
 use anyhow::Result;
@@ -29,6 +30,9 @@ pub struct Ship {
     /// read this id (`battle::stand_ins`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<String>,
+    /// True when resolved from the Lesta (Mir Korabley) catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lesta: bool,
 }
 
 #[derive(Deserialize)]
@@ -40,15 +44,48 @@ struct CatalogFile {
 pub struct Catalog {
     ships: HashMap<String, CatalogShip>,
     cache_file: Option<PathBuf>,
+    /// Lesta's table lies on top (`load_for`): no encyclopedia lookups, nothing saved.
+    lesta: bool,
+    /// The ships this catalogue took from WG's encyclopedia: what `save` adds to `ships-extra.json`.
+    learned: HashSet<String>,
     /// How strong each ship is among its tier and class (`shiptool`), by the ships known when the catalogue was read:
     /// a ship learned later has none until the next battle.
     strength: std::sync::Arc<crate::shiptool::Strength>,
+    strength_table: std::sync::Arc<crate::shiptool::Table>,
     /// The ships still in testing (`testing_of`): the last whole encyclopedia's, else the bundled list.
     testing: HashSet<String>,
 }
 
 /// experimental ships and Schlieffen (co-op only), by the game's own groups on 2026-12-17.
 const NOT_IN_TESTING: [&str; 7] = ["3531519984", "3540989648", "3550394096", "3550427120", "3551442384", "3552491344", "3330225968"];
+
+/// serve's fill_all and a battle's fill_missing may save at once: one read-and-write at a time for both
+/// `ships-extra.json` and `ships-testing.json`.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn bundled_testing() -> HashSet<String> {
+    serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json")
+}
+
+/// Single-ship testing check (`fill_missing`): `has_demo_profile`, or `demoWithoutStatsPrem` (neither premium nor
+fn looks_testing(id: &str, s: &serde_json::Value) -> bool {
+    if !s.is_object() || NOT_IN_TESTING.contains(&id) {
+        return false;
+    }
+    let flag = |k: &str| s[k].as_bool().unwrap_or(false);
+    let has_next = s["next_ships"].as_object().is_some_and(|n| !n.is_empty());
+    flag("has_demo_profile") || !(flag("is_premium") || flag("is_special") || has_next)
+}
+
+fn parse_ship(s: &serde_json::Value) -> Option<CatalogShip> {
+    let (Some(name), Some(tier)) = (s["name"].as_str(), s["tier"].as_u64()) else { return None };
+    Some(CatalogShip {
+        name: name.into(),
+        nation: s["nation"].as_str().unwrap_or("unknown").into(),
+        tier: tier as u8,
+        kind: s["type"].as_str().unwrap_or("Unknown").into(),
+    })
+}
 
 /// The encyclopedia's ships still in testing (ST, CC, NDA): the game's groups `demoWithoutStats`, flagged
 /// `has_demo_profile`, and `demoWithoutStatsPrem`, which has no flag and shows as a ship neither premium nor special in
@@ -84,18 +121,64 @@ fn testing_file(cache_file: Option<&PathBuf>) -> Option<PathBuf> {
     cache_file.map(|p| p.with_file_name("ships-testing.json"))
 }
 
-fn bundled() -> HashMap<String, CatalogShip> {
+fn bundled_wg() -> HashMap<String, CatalogShip> {
     serde_json::from_str::<CatalogFile>(include_str!("../resources/ships.json")).expect("bundled ships.json").ships
 }
 
+fn bundled_lesta() -> HashMap<String, CatalogShip> {
+    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-lesta.json")).expect("bundled ships-lesta.json").ships
+}
+
 impl Catalog {
-    /// `cache_file` keeps ships fetched from the encyclopedia between runs.
+    /// Snapshot of the effective table, including locally filled ships. Never include the cache path.
+    pub fn table_versions(&self, expected: &crate::expected::ExpectedMap) -> (String, Option<String>) {
+        use sha2::{Digest, Sha256};
+        let mut ships: Vec<_> = self.ships.iter().collect();
+        ships.sort_unstable_by_key(|(k, _)| *k);
+        let mut table = Sha256::new();
+        for (id, ship) in ships {
+            table.update(id.as_bytes());
+            table.update([0, ship.tier]);
+            table.update(ship.kind.as_bytes());
+            table.update([0]);
+        }
+        let mut rows: Vec<_> = expected.iter().collect();
+        rows.sort_unstable_by_key(|(k, _)| *k);
+        let mut values = Sha256::new();
+        for (id, row) in rows {
+            values.update(id.as_bytes());
+            values.update([0]);
+            for n in [row.damage, row.frags, row.win_rate] {
+                values.update(n.to_le_bytes());
+            }
+        }
+        (crate::seal::hex(&table.finalize()), (!expected.is_empty()).then(|| crate::seal::hex(&values.finalize())))
+    }
+
+    /// `cache_file` keeps ships fetched from the encyclopedia between runs. Both realms' ships, WG's where an id is
+    /// both's: for what has no battle to tell the realm by (the models' kept seats, tests).
     pub fn load(cache_file: Option<PathBuf>) -> Self {
-        let mut ships = bundled();
+        let mut ships = bundled_lesta();
+        ships.extend(bundled_wg());
+        Self::finish_load(ships, cache_file, false)
+    }
+
+    /// The table of one realm: WG's (with what the encyclopedia added, `ships-extra.json`), and for a battle of Lesta's
+    /// client (`Arena::lesta`) Lesta's on top of it, where the same id can be another ship (3340711376: WG's Rodina
+    /// Golden, tier 10; Lesta's Nesokrushimy, tier 11).
+    pub fn load_for(cache_file: Option<PathBuf>, lesta: bool) -> Self {
+        Self::finish_load(bundled_wg(), cache_file, lesta)
+    }
+
+    fn finish_load(mut ships: HashMap<String, CatalogShip>, cache_file: Option<PathBuf>, lesta: bool) -> Self {
         if let Some(extra) = cache_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
             if let Ok(extra) = serde_json::from_str::<HashMap<String, CatalogShip>>(&extra) {
                 ships.extend(extra);
             }
+        }
+        // over what the encyclopedia (WG's) gave: an id of both realms is Lesta's ship in Lesta's battles
+        if lesta {
+            ships.extend(bundled_lesta());
         }
         // ShipTool's table lies beside the catalogue file (`shiptool::refresh` puts it there); without one, the built-in
         let table = crate::shiptool::load(cache_file.as_deref().and_then(|p| p.parent()).map(crate::shiptool::file).as_deref());
@@ -103,8 +186,8 @@ impl Catalog {
         let testing = testing_file(cache_file.as_ref())
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json"));
-        Self { ships, cache_file, strength: std::sync::Arc::new(strength), testing }
+            .unwrap_or_else(bundled_testing);
+        Self { ships, cache_file, lesta, learned: HashSet::new(), strength: std::sync::Arc::new(strength), strength_table: std::sync::Arc::new(table), testing }
     }
 
     /// A ship no table has (a test ship from a test client, or one the encyclopedia has not got yet) or one in testing.
@@ -128,13 +211,17 @@ impl Catalog {
 
     pub fn get(&self, id: &str) -> Ship {
         match self.ships.get(id) {
-            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone(), stand_in: None },
-            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into(), stand_in: None },
+            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone(), stand_in: None, lesta: self.lesta },
+            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into(), stand_in: None, lesta: self.lesta },
         }
     }
 
     pub fn tier(&self, id: &str) -> Option<u8> {
         self.ships.get(id).map(|s| s.tier)
+    }
+
+    pub(crate) fn group_key(&self, id: &str) -> Option<(&str, u8, &str)> {
+        self.ships.get(id).map(|s| (s.kind.as_str(), s.tier, s.nation.as_str()))
     }
 
     /// The ids among `ids` that are in no table yet.
@@ -147,23 +234,70 @@ impl Catalog {
 
     /// One encyclopedia entry; false when it is no ship (an id WG does not know answers with null) or known already.
     fn take(&mut self, id: &str, s: &serde_json::Value) -> bool {
-        let (Some(name), Some(tier), false) = (s["name"].as_str(), s["tier"].as_u64(), self.ships.contains_key(id)) else { return false };
-        let ship = CatalogShip { name: name.into(), nation: s["nation"].as_str().unwrap_or("unknown").into(), tier: tier as u8, kind: s["type"].as_str().unwrap_or("Unknown").into() };
+        if self.ships.contains_key(id) {
+            return false;
+        }
+        let Some(ship) = parse_ship(s) else { return false };
         self.ships.insert(id.into(), ship);
+        self.learned.insert(id.into());
         true
     }
 
-    /// Fetches unknown ids from the encyclopedia (ApeRadar `getShips`), then persists them.
+    /// Fetches unknown ids from the encyclopedia (ApeRadar `getShips`), then persists them. Not for Lesta's table:
+    /// WG's encyclopedia would answer an id Lesta's new ship shares with another ship of WG's.
     pub async fn fill_missing(&mut self, http: &Http, region: Region, ids: &[String]) -> Result<()> {
-        let mut added = 0;
+        if self.lesta {
+            return Ok(());
+        }
+        let (mut fetched, mut flagged) = (Vec::new(), Vec::new());
         for batch in self.missing(ids).chunks(100) {
             let joined = batch.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
             let url = encyclopedia(http, region, &[("ship_id", &joined), ("limit", "100")])?;
             let data = http.wg_json(&url).await?["data"].clone();
-            added += batch.iter().filter(|id| self.take(id, &data[id.as_str()])).count();
+            for id in batch {
+                let ship = &data[id.as_str()];
+                if let Some(parsed) = parse_ship(ship) {
+                    if looks_testing(id, ship) {
+                        flagged.push(id.to_string());
+                    }
+                    fetched.push((id.to_string(), parsed));
+                }
+            }
         }
-        if added > 0 {
+        // Persist testing flags before taking ships into `self.ships` / `ships-extra.json`, so a failure never leaves an
+        // NDA test ship known without its testing flag.
+        if !flagged.is_empty() {
+            self.merge_testing(&flagged)?;
+            self.testing.extend(flagged);
+        }
+        if !fetched.is_empty() {
+            self.learned.extend(fetched.iter().map(|(id, _)| id.clone()));
+            self.ships.extend(fetched);
             self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Adds newly flagged test ships to `ships-testing.json` on disk under `SAVING` without clobbering concurrent `fill_all` updates.
+    fn merge_testing(&self, flagged: &[String]) -> Result<()> {
+        if let Some(path) = testing_file(self.cache_file.as_ref()) {
+            let _held = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut on_disk: HashSet<String> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(bundled_testing);
+            on_disk.extend(flagged.iter().cloned());
+            let mut ids: Vec<&String> = on_disk.iter().collect();
+            ids.sort();
+            crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces `ships-testing.json` wholesale from the full encyclopedia under `SAVING`.
+    fn replace_testing(&self, testing: &HashSet<String>) -> Result<()> {
+        if let Some(path) = testing_file(self.cache_file.as_ref()) {
+            let _held = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<&String> = testing.iter().collect();
+            ids.sort();
+            crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
         }
         Ok(())
     }
@@ -172,37 +306,37 @@ impl Catalog {
     /// written even when nothing was: its age says when this last succeeded. The ships in testing are worked out
     /// afresh from the whole of it (`testing_of`), so a ship out of testing leaves the list.
     pub async fn fill_all(&mut self, http: &Http, region: Region) -> Result<usize> {
+        anyhow::ensure!(!self.lesta, "莱服船表不和 WG 百科对");
         let (mut added, mut page, mut pages, mut all) = (0, 1, 1, serde_json::Map::new());
         while page <= pages {
             let url = encyclopedia(http, region, &[("limit", "100"), ("page_no", &page.to_string())])?;
             let answer = http.wg_json(&url).await?;
             pages = answer["meta"]["page_total"].as_u64().unwrap_or(1);
             for (id, ship) in answer["data"].as_object().into_iter().flatten() {
-                added += self.take(id, ship) as usize;
                 all.insert(id.clone(), ship.clone());
             }
             page += 1;
         }
-        self.save()?;
         let testing = testing_of(&all);
         // a season has some tens; hundreds mean the answer lost its flags, and would keep the player's own battles out
         anyhow::ensure!(testing.len() <= 200, "测试船名单算出 {} 条，不像真的，没换", testing.len());
-        if let Some(path) = testing_file(self.cache_file.as_ref()) {
-            let mut ids: Vec<&String> = testing.iter().collect();
-            ids.sort();
-            crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
-        }
+        self.replace_testing(&testing)?;
         self.testing = testing;
+        for (id, ship) in &all {
+            added += self.take(id, ship) as usize;
+        }
+        self.save()?;
         Ok(added)
     }
 
-    /// The ships the bundled table lacks, to the file: these and the ones already there, which another task may have
-    /// added since this catalogue was read.
+    /// The ships learned from the encyclopedia, to the file: these and the ones already there, which another task may
+    /// have added since this catalogue was read. Only what WG's encyclopedia gave, never a bundled table's ship (a
+    /// Lesta one would read as WG's in WG's battles).
     fn save(&self) -> Result<()> {
         let Some(path) = &self.cache_file else { return Ok(()) };
-        let base = bundled();
+        let _held = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut extra: HashMap<String, CatalogShip> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        extra.extend(self.ships.iter().filter(|(id, _)| !base.contains_key(*id)).map(|(id, ship)| (id.clone(), ship.clone())));
+        extra.extend(self.learned.iter().filter_map(|id| self.ships.get(id).map(|ship| (id.clone(), ship.clone()))));
         Ok(crate::cache::replace(path, serde_json::to_vec_pretty(&extra)?)?)
     }
 }
@@ -287,5 +421,85 @@ mod tests {
         let mut lesta = battle(testing, known);
         lesta["clientVersionFromXml"] = serde_json::json!("26.12.0.0");
         assert!(!c.plays_test_ship(&lesta), "Lesta's battles are not filtered");
+    }
+
+    #[test]
+    fn review_c04_1_fill_missing_respects_not_in_testing() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-ships-not-testing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ships-extra.json");
+        let mut http = Http::new(Default::default()).unwrap();
+        http.answer = Some(std::sync::Arc::new(|_: &str| {
+            let ship = serde_json::json!({"name": "Exp", "nation": "usa", "tier": 10, "type": "Cruiser", "is_premium": false, "is_special": false, "has_demo_profile": false, "next_ships": {}});
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "meta": {"page_total": 1}, "data": { (NOT_IN_TESTING[0]): ship }})))
+        }));
+        let mut catalog = Catalog::load(Some(file.clone()));
+        catalog.ships.remove(NOT_IN_TESTING[0]);
+        catalog.testing.remove(NOT_IN_TESTING[0]);
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(catalog.fill_missing(&http, Region::Asia, &[NOT_IN_TESTING[0].to_string()])).unwrap();
+        let got = [catalog.is_test(NOT_IN_TESTING[0]), Catalog::load(Some(file)).is_test(NOT_IN_TESTING[0])];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, [false, false]);
+    }
+
+    #[test]
+    fn lesta_and_wg_catalogs_are_isolated_by_realm() {
+        let (wg, ru) = (Catalog::load_for(None, false), Catalog::load_for(None, true));
+        assert_eq!(wg.get("3257808336").tier, 0); // Veles is Lesta-only
+        assert_eq!(ru.get("3257808336").name, "Veles");
+        assert_eq!(ru.get("3248404240").name, "Statenland");
+        // one id, two ships
+        assert_eq!((wg.get(SHARED).name.as_str(), wg.get(SHARED).tier, wg.get(SHARED).lesta), ("Rodina Golden", 10, false));
+        assert_eq!((ru.get(SHARED).name.as_str(), ru.get(SHARED).tier, ru.get(SHARED).lesta), ("Nesokrushimy", 11, true));
+        assert_eq!(Catalog::load(None).get(SHARED).tier, 10, "both realms' table: WG's where the id is both's");
+    }
+
+    /// WG's Rodina Golden and Lesta's Nesokrushimy.
+    const SHARED: &str = "3340711376";
+
+    /// `ships-extra.json` is WG's encyclopedia: it lies under Lesta's table, and takes what the encyclopedia gave even
+    /// where Lesta has another ship of that id; it never takes a bundled table's ship.
+    #[test]
+    fn the_encyclopedias_ships_stay_wgs() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-ships-realms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ships-extra.json");
+        let rodina = serde_json::json!({"name_en-us": "Rodina Golden", "nation": "ussr", "tier": 10, "type": "Battleship"});
+        std::fs::write(&file, serde_json::json!({ SHARED: rodina }).to_string()).unwrap();
+        assert_eq!(Catalog::load_for(Some(file.clone()), true).get(SHARED).tier, 11, "Lesta's ship over the cached WG one");
+
+        // WG's encyclopedia gets a ship under an id only Lesta's table has (Veles)
+        let mut http = Http::new(Default::default()).unwrap();
+        http.answer = Some(std::sync::Arc::new(|_: &str| {
+            let ship = serde_json::json!({"name": "New WG", "nation": "usa", "tier": 8, "type": "Cruiser", "is_premium": true});
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "meta": {"page_total": 1}, "data": {"3257808336": ship}})))
+        }));
+        let (mut wg, ids) = (Catalog::load_for(Some(file.clone()), false), ["3257808336".to_string()]);
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(wg.fill_missing(&http, Region::Eu, &ids)).unwrap();
+        let saved: HashMap<String, CatalogShip> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut ids: Vec<&str> = saved.keys().map(String::as_str).collect();
+        ids.sort();
+        let got = (ids, Catalog::load_for(Some(file.clone()), false).get("3257808336").name, Catalog::load_for(Some(file.clone()), true).get("3257808336").name);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, (vec!["3257808336", SHARED], "New WG".to_string(), "Veles".to_string()));
+    }
+
+    /// Lesta's table asks WG's encyclopedia nothing: it would answer with WG's ship of an id Lesta's new ship shares.
+    #[test]
+    fn lestas_table_asks_the_encyclopedia_nothing() {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut http = Http::new(Default::default()).unwrap();
+        let count = asked.clone();
+        http.answer = Some(std::sync::Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "meta": {"page_total": 1}, "data": {}})))
+        }));
+        let mut ru = Catalog::load_for(None, true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(ru.fill_missing(&http, Region::Ru, &["1".to_string()])).unwrap();
+        assert!(rt.block_on(ru.fill_all(&http, Region::Ru)).is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

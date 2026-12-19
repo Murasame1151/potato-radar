@@ -30,6 +30,15 @@ impl Lang {
             _ => Lang::En,
         }
     }
+    /// The `?lang=` the 界面设置 page takes (radar-cli layout.html `LANG`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh",
+            Lang::Tw => "tw",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+        }
+    }
 }
 
 thread_local! {
@@ -134,6 +143,98 @@ const EXTRA: &[(&str, [&str; 3])] = &[
             "刪了沒法撤銷，只能從之前「匯出資料」的備份裡恢復。",
         ],
     ),
+    ("帮助和反馈", ["Help & Feedback", "ヘルプとご意見", "說明與回饋"]),
+    ("反馈 ›", ["Feedback ›", "ご意見 ›", "回饋 ›"]),
+    ("收起反馈", ["Close feedback", "閉じる", "收起回饋"]),
+    (
+        "输入建议、吐槽或遇到的问题（最多 500 字，Ctrl+Enter 发送）",
+        [
+            "Share a feature idea, feedback, or bug (up to 500 chars, Ctrl+Enter to send)",
+            "ご要望・ご意見・不具合を入力（最大 500 文字、Ctrl+Enter で送信）",
+            "輸入建議、想法或遇到的問題（最多 500 字，Ctrl+Enter 發送）",
+        ],
+    ),
+    (
+        "会附上：程序日志、设置、版本和系统信息、游戏账号名和区服",
+        [
+            "Attached: app log, settings, version & OS info, player name & region",
+            "添付：ログ、設定、バージョンとOS情報、プレイヤー名とサーバー",
+            "會附上：程式日誌、設定、版本與系統資訊、遊戲帳號名與伺服器",
+        ],
+    ),
+    ("今天还能发 {} 条", ["{} left today", "本日あと {} 件", "今天還能發 {} 則"]),
+    ("发送", ["Send", "送信", "發送"]),
+    ("正在发送…", ["Sending…", "送信中…", "正在發送…"]),
+    ("已发送，编号 {}", ["Sent, ID {}", "送信済み、ID {}", "已發送，編號 {}"]),
+    (
+        "今天已经发了 3 条，明天再来",
+        [
+            "3 sent today — try again tomorrow",
+            "本日は 3 件送信済みです。明日またお試しください",
+            "今天已經發了 3 則，明天再來",
+        ],
+    ),
+    (
+        "没发出去：{}，文字已保留，稍后再试",
+        [
+            "Not sent: {} — text kept, try again later",
+            "送信できませんでした：{}（入力内容は保持しています）",
+            "沒發出去：{}，文字已保留，稍後再試",
+        ],
+    ),
+    ("后台没有回应", ["no response from local service", "ローカルサービスが応答しません", "後台沒有回應"]),
+    ("连不上服务器", ["cannot reach server", "サーバーに接続できません", "連不上伺服器"]),
+    ("服务器暂不可用 ({})", ["server unavailable ({})", "サーバー一時利用不可 ({})", "伺服器暫時無法使用 ({})"]),
+    ("无法加密反馈", ["cannot seal feedback", "暗号化できません", "無法加密回饋"]),
+    ("内容超出限制", ["content exceeds limit", "サイズ上限を超えています", "內容超出限制"]),
+    ("内容不能为空", ["message is empty", "内容が空です", "內容不能為空"]),
+    ("字数不能超过 500 字", ["over 500 chars", "500 文字以内にしてください", "字數不能超過 500 字"]),
+    ("行数不能超过 30 行", ["over 30 lines", "30 行以内にしてください", "行數不能超過 30 行"]),
+    ("请 {} 秒后再试", ["wait {} s", "{} 秒後にお試しください", "請 {} 秒後再試"]),
+    ("输入超 500 字或 30 行", ["over 500 chars or 30 lines", "500 文字または 30 行を超えています", "輸入超過 500 字或 30 行"]),
+    ("内容序列化失败", ["failed to encode message", "内容のエンコードに失敗しました", "內容序列化失敗"]),
+    ("内容超出大小限制", ["message exceeds size limit", "内容がサイズ上限を超えています", "內容超出大小限制"]),
+    ("日志打包失败", ["failed to pack logs", "ログの圧縮に失敗しました", "日誌打包失敗"]),
+    ("配置打包失败", ["failed to pack settings", "設定の圧縮に失敗しました", "設定打包失敗"]),
+    ("日志超出大小限制", ["logs exceed size limit", "ログがサイズ上限を超えています", "日誌超出大小限制"]),
+    ("请求格式不对", ["invalid request", "リクエスト形式が不正です", "請求格式不對"]),
+    (
+        "点击写意见或报 bug：会自动附上程序日志、设置、版本和系统信息、当前账号和区服，加密后发给作者。每天最多 3 条。",
+        [
+            "Send feedback or report a bug: attaches app log, settings, version/OS, and current account/region, encrypted for the author. Up to 3 per day.",
+            "ご意見や不具合を送信します：ログ、設定、バージョン/OS、現在のアカウントとサーバーを暗号化して作者へ送ります（1日3件まで）。",
+            "點擊寫意見或回報 bug：會自動附上程式日誌、設定、版本與系統資訊、目前帳號與伺服器，加密後發給作者。每天最多 3 則。",
+        ],
+    ),
+    (
+        "请先在「对局数据上传」弹窗点确定，再发送反馈。",
+        [
+            "Please confirm the upload notice dialog before sending feedback.",
+            "フィードバックを送る前に、まずデータ送信の確認ウィンドウで「OK」を押してください。",
+            "請先在「對局資料上傳」視窗點確定，再發送回饋。",
+        ],
+    ),
+    ("海猴通鉴 v{} 已准备就绪", ["Potato Radar v{} is ready", "海猿図鑑 v{} の準備ができました", "海猴通鑑 v{} 已準備就緒"]),
+    ("海猴通鉴 v{} 的更新内容", ["What's new in Potato Radar v{}", "海猿図鑑 v{} の更新内容", "海猴通鑑 v{} 的更新內容"]),
+    ("{} 发布", ["Released {}", "{} 公開", "{} 發布"]),
+    ("当前版本", ["Current", "現在のバージョン", "目前版本"]),
+    ("新版本", ["New", "新バージョン", "新版本"]),
+    ("更新前", ["Before", "更新前", "更新前"]),
+    ("旧版", ["Older", "旧版", "舊版"]),
+    ("下载 {} MB", ["{} MB download", "ダウンロード {} MB", "下載 {} MB"]),
+    ("发布签名有效", ["Release signature valid", "リリース署名は有効", "發布簽章有效"]),
+    ("优先 GitHub", ["GitHub first", "GitHub を優先", "優先 GitHub"]),
+    ("优先加速站", ["Mirror first", "ミラーを優先", "優先加速站"]),
+    ("展开所有", ["Expand all", "すべて展開", "展開所有"]),
+    ("折叠所有", ["Collapse all", "すべて折りたたむ", "摺疊所有"]),
+    ("{} 项更改", ["{} changes", "{} 件の変更", "{} 項更改"]),
+    ("在 GitHub 上查看", ["View on GitHub", "GitHub で見る", "在 GitHub 上查看"]),
+    ("重启并更新", ["Restart and update", "再起動して更新", "重新啟動並更新"]),
+    ("稍后", ["Later", "後で", "稍後"]),
+    ("新功能", ["New", "新機能", "新功能"]),
+    ("改进", ["Improved", "改善", "改進"]),
+    ("修复", ["Fixed", "修正", "修復"]),
+    ("注意", ["Note", "注意", "注意"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
@@ -198,8 +299,8 @@ impl Table {
 
     /// `word`, and how many of the Chinese characters of `s` it still says in Chinese.
     fn said<'a>(&'a self, s: &'a str, lang: Lang, depth: u8) -> (Cow<'a, str>, usize) {
-        // a ship's own name in that language is said as it is
-        if lang == Lang::Zh || !s.chars().any(han) || crate::battle::is_ship_name(s) {
+        // a ship's or a map's own name in that language is said as it is
+        if lang == Lang::Zh || !s.chars().any(han) || crate::battle::is_ship_name(s) || (lang == Lang::Ja && crate::battle::is_map_name(s)) {
             return (Cow::Borrowed(s), 0);
         }
         let col = lang as usize - 1;
@@ -233,10 +334,14 @@ impl Table {
                 best = Some((n, parts.into_iter().map(|p| p.0).collect::<Vec<_>>().join(" · ")));
             }
         }
-        // sentences put together (a day's few lines): each on its own, an English one ended the English way
-        if s.trim_end_matches(['。', '；']).contains(['。', '；']) && best.as_ref().is_none_or(|b| b.0 > 0) {
-            let parts: Vec<_> = s.split_inclusive(['。', '；']).map(|p| {
-                let (body, end) = p.strip_suffix('。').map(|b| (b, "。")).or_else(|| p.strip_suffix('；').map(|b| (b, "；"))).unwrap_or((p, ""));
+        // sentences put together (a day's few lines), then, if that still leaves Chinese, clauses or a list
+        // (`战列、巡洋线输了，驱逐线赢了`): each on its own, an English one ended the English way
+        for ends in [&['。', '；'][..], &['，', '、'][..]] {
+            if !s.trim_end_matches(ends).contains(ends) || best.as_ref().is_some_and(|b| b.0 == 0) {
+                continue;
+            }
+            let parts: Vec<_> = s.split_inclusive(ends).map(|p| {
+                let (body, end) = p.strip_suffix(ends).map_or((p, ""), |b| (b, &p[b.len()..]));
                 (self.said(body, lang, depth - 1), end)
             }).collect();
             let n = parts.iter().map(|p| p.0 .1).sum::<usize>();
@@ -244,7 +349,9 @@ impl Table {
                 let said = parts.iter().map(|((w, _), end)| match (lang, *end) {
                     (Lang::En, "") => w.to_string(),
                     (Lang::En, "。") => format!("{}. ", w.trim_end_matches('.')),
-                    (Lang::En, _) => format!("{}; ", w.trim_end_matches(['.', ';'])),
+                    (Lang::En, "；") => format!("{}; ", w.trim_end_matches(['.', ';'])),
+                    (Lang::En, _) => format!("{}, ", w.trim_end_matches(['.', ','])),
+                    (Lang::Ja, "，") => format!("{w}、"),
                     _ => format!("{w}{end}"),
                 });
                 best = Some((n, said.collect::<String>().trim_end().to_string()));
