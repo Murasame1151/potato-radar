@@ -23,7 +23,7 @@ cargo build --release -p radar-app --target-dir target/portable
 
 胜率计算是预编译好的 `crates/radar-model-sys/lib/x86_64-pc-windows-msvc/radar_model.lib`，编译时直接链接，不用另外准备文件，只支持 Windows x64。
 
-读对局要用游戏的实体定义。编译时 `crates/radar-app/build.rs` 从 `RADAR_MODELS`(默认 `%LOCALAPPDATA%\potato-radar\model\export`)下的 `defs\<游戏版本>.json` 把它嵌进 exe；没有时编译照样通过，只是会打印警告，编出来的程序跟不了对局中的实况。Releases 里的 exe 带着它。
+读对局要用游戏的实体定义（公开仓库不包含这些文件）。编译时 `crates/radar-app/build.rs` 从 `RADAR_MODELS`(默认 `%LOCALAPPDATA%\potato-radar\model\export`)下的 `defs\<游戏版本>.json` 把它嵌进 exe；没有时编译照样通过，只会打印警告，但编出来的程序**只能显示开局预估胜率，2 分钟后不会有实时预测，结算后也看不到每个人的表现**（结算回填依赖对局中记录的实况帧）。需要完整功能请直接使用 Releases 里的 exe，或在编译/运行前把对应版本的 `defs\<游戏版本>.json` 放到 `RADAR_MODELS`（默认 `<数据目录>\model\export\defs\`，即 `%LOCALAPPDATA%\potato-radar\model\export\defs\`）。
 
 ## 测试
 
