@@ -804,6 +804,7 @@ pub enum Hit {
     BookDropTag(usize),
     BookDropPerson,
     Contacts,
+    WatchList,
     /// A question of 帮助, opened under its row or closed, and its top-level category pill.
     Help(usize),
     HelpCat(usize),
@@ -819,6 +820,9 @@ pub enum Hit {
     /// 导入好友分组's groups read from the game, one to tick (`View::pick`; `Pick` above is 阵容's), and 导入选中的; the window that asks
     /// before the mod goes into the game: 装 and 不装.
     Group(usize),
+    MapTag(usize),
+    PickTarget(usize, usize),
+    PickTargetCustom(usize),
     Take,
     ModYes,
     ModNo,
@@ -881,6 +885,8 @@ pub struct View {
     /// 导入好友分组: the groups ticked, a bit each by their place in `Lists::found`; the window asking whether the
     /// mod may go into the game is open, and for which of the two that use it.
     pub pick: u32,
+    /// WatchList import: which row currently has its target-tag selector expanded.
+    pub map_open: Option<usize>,
     pub mod_ask: Option<Ask>,
     pub hover: Option<Hit>,
     /// Where the pointer has rested long enough for a tip.
@@ -960,6 +966,7 @@ pub(crate) use history::{active_mode, hist_rows, mode_segments, Entry};
 pub(crate) use stats::stats_mode_segments;
 pub(crate) use notebook::RECENT as NOTEBOOK_RECENT;
 pub(crate) use notebook::section_keys as notebook_sections;
+pub(crate) use notebook::target_choices as watchlist_target_choices;
 pub(crate) use update::{before_entries, news_entries};
 
 /// Something that scrolls: where it is seen, and how high all of it is.

@@ -179,6 +179,13 @@ struct Kept {
     ships: Scroll,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ImportFrom {
+    #[default]
+    Contacts,
+    WatchList,
+}
+
 /// Lightweight snapshot of every input that can change the drawn `Scene` without `fx` moving.
 #[derive(Clone, PartialEq)]
 struct SceneKey {
@@ -195,6 +202,7 @@ struct SceneKey {
     help_tab: view::HelpTab,
     help_cat: usize,
     pick: u32,
+    map_open: Option<usize>,
     mod_ask: Option<Ask>,
     hover: Option<Hit>,
     tip: Option<(u32, u32)>,
@@ -224,7 +232,7 @@ struct SceneKey {
     recent_sig: (usize, usize, bool, bool, Option<i64>),
     live_sig: (bool, bool, bool, u64, bool, usize, usize, usize, Option<u64>),
     opened_sig: (Option<Id>, Option<u64>),
-    misc_sig: ((usize, usize, usize, usize, usize, usize, usize, usize), (bool, usize, usize, Option<radar_core::streamer::Link>, bool, bool, Option<i64>)),
+    misc_sig: ((usize, usize, usize, usize, usize, usize, usize, usize, usize), (bool, usize, usize, Option<radar_core::streamer::Link>, bool, bool, Option<i64>)),
 }
 
 pub struct Radar {
@@ -314,8 +322,12 @@ pub struct Radar {
     drop_tag: Option<String>,
     noting: Arc<AtomicBool>,
     contacts: String,
-    /// 导入好友分组: the groups read and not yet put on; the folder the mod would go into.
+    watchlist: String,
+    watchlist_picking: Arc<AtomicBool>,
+    /// 导入好友分组 / 导入 ApeRadar 名单: the groups read and not yet put on, optional target tag per group (WatchList), and which row initiated them; the folder the mod would go into.
     found: Vec<radar_core::notes::Group>,
+    found_targets: Vec<String>,
+    found_from: ImportFrom,
     mod_at: String,
     /// 帮助和反馈: feedback card state, draft text, remaining today quota, live edit sync, sequence guard.
     feedback_open: bool,
@@ -466,6 +478,7 @@ impl Radar {
             help_tab: v.help_tab,
             help_cat: v.help_cat,
             pick: v.pick,
+            map_open: v.map_open,
             mod_ask: v.mod_ask,
             hover: v.hover,
             tip: v.tip.map(|(x, y)| (x.to_bits(), y.to_bits())),
@@ -522,6 +535,7 @@ impl Radar {
                     self.book_open.len(),
                     self.replay.len(),
                     self.contacts.len(),
+                    self.watchlist.len(),
                     self.backup[0].len(),
                     self.backup[1].len(),
                     self.game_pick.len(),
@@ -763,7 +777,11 @@ impl Radar {
             drop_tag: None,
             noting: Arc::default(),
             contacts: String::new(),
+            watchlist: String::new(),
+            watchlist_picking: Arc::default(),
             found: Vec::new(),
+            found_targets: Vec::new(),
+            found_from: ImportFrom::Contacts,
             mod_at: String::new(),
             feedback_open: false,
             feedback_draft: String::new(),
@@ -1845,6 +1863,7 @@ impl Radar {
                 }
             }
             Hit::Contacts => self.contacts(),
+            Hit::WatchList => self.pick_watchlist(),
             Hit::Help(i) => {
                 self.view.help = if self.view.help == Some(i) { None } else { Some(i) };
                 self.reset_bar_hint();
@@ -1907,11 +1926,42 @@ impl Radar {
             // a bit of `pick` each, for the 32 listed (Gemini's second review: unguarded)
             Hit::Group(i) if i < 32 => self.view.pick ^= 1 << i,
             Hit::Group(_) => {}
+            Hit::MapTag(i) if i < self.found_targets.len() => {
+                self.view.map_open = if self.view.map_open == Some(i) { None } else { Some(i) };
+                self.reset_bar_hint();
+            }
+            Hit::MapTag(_) => {}
+            Hit::PickTarget(i, choice) if i < self.found.len() && i < self.found_targets.len() => {
+                let picked = view::watchlist_target_choices(&self.notes, &self.found[i].tag, &self.found_targets[i]).get(choice).map(|s| (*s).to_string());
+                if let Some(tag) = picked {
+                    self.found_targets[i] = tag;
+                    if i < 32 {
+                        self.view.pick |= 1 << i;
+                    }
+                    self.view.map_open = None;
+                    self.reset_bar_hint();
+                }
+            }
+            Hit::PickTarget(_, _) => {}
+            Hit::PickTargetCustom(i) => self.type_target(i),
             Hit::Take if self.view.pick != 0 => {
                 let pick = self.view.pick;
+                let targets = std::mem::take(&mut self.found_targets);
                 // the 32 listed only: `pick` has a bit each (Gemini's review, 2026-12-18: a 33rd shifted past it)
-                let chosen = std::mem::take(&mut self.found).into_iter().take(32).enumerate().filter(|(i, _)| pick & (1 << i) != 0).map(|(_, g)| g).collect();
+                let chosen = std::mem::take(&mut self.found)
+                    .into_iter()
+                    .take(32)
+                    .enumerate()
+                    .filter(|(i, _)| pick & (1 << i) != 0)
+                    .map(|(i, mut g)| {
+                        if let Some(t) = targets.get(i).filter(|t| !t.is_empty()) {
+                            g.tag = t.clone();
+                        }
+                        g
+                    })
+                    .collect();
                 self.view.pick = 0;
+                self.view.map_open = None;
                 self.took(chosen);
             }
             Hit::Take => {}
@@ -2059,23 +2109,81 @@ impl Radar {
         self.view.mod_ask = Some(ask);
     }
 
+    /// 导入 ApeRadar 名单: picks a `WatchList.json` on a thread of its own (read-only) and parses its categories for the group picker.
+    fn pick_watchlist(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        if self.watchlist_picking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (owner, picking, lang) = (dialog::owner(), self.watchlist_picking.clone(), self.view.prefs.lang);
+        std::thread::spawn(move || {
+            crate::lang::set(lang);
+            if let Some(path) = dialog::pick_watchlist(owner) {
+                let t = |s: &str| crate::lang::t(s).into_owned();
+                let res = notes::read_aperadar_watchlist(&path, &t("正面"), &t("负面"), &t("外挂/脚本")).map_err(|e| {
+                    eprintln!("ApeRadar WatchList not read ({}): {e}", path.display());
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        t("文件格式不对，请选 ApeRadar 的 WatchList.json")
+                    } else {
+                        t("文件没读出来")
+                    }
+                });
+                let _ = post.send(News::WatchList(res));
+                waker.wake();
+            }
+            picking.store(false, Ordering::Release);
+        });
+    }
+
     /// The groups read from the game, to pick from before any goes on.
     fn found(&mut self, groups: Vec<radar_core::notes::Group>) {
+        self.found_from = ImportFrom::Contacts;
         self.view.pick = 0;
+        self.view.map_open = None;
+        self.found_targets.clear();
         self.contacts = crate::lang::t(if groups.is_empty() { "游戏里没读到好友和分组" } else { "读到了，选要导入的分组" }).into_owned();
         self.found = groups;
     }
 
-    /// The groups the mod wrote, put on: how many people that changed, and how many each group has.
+    /// The groups read from an ApeRadar `WatchList.json`, to pick from before any goes on.
+    fn found_watchlist(&mut self, groups: Vec<radar_core::notes::Group>) {
+        self.found_from = ImportFrom::WatchList;
+        self.view.pick = 0;
+        self.view.map_open = None;
+        self.found_targets = groups.iter().map(|g| g.tag.clone()).collect();
+        self.watchlist = crate::lang::t(if groups.is_empty() { "文件里没有可导入的名单" } else { "读到了，选要导入的分组" }).into_owned();
+        self.found = groups;
+        self.bump_scene();
+    }
+
+    /// The groups picked for import, put on: how many people that changed, and how many each group has.
     fn took(&mut self, groups: Vec<radar_core::notes::Group>) {
         if groups.is_empty() {
-            self.contacts = crate::lang::t("游戏里没读到好友和分组").into_owned();
+            let empty = crate::lang::t(match self.found_from {
+                ImportFrom::Contacts => "游戏里没读到好友和分组",
+                ImportFrom::WatchList => "文件里没有可导入的名单",
+            })
+            .into_owned();
+            match self.found_from {
+                ImportFrom::Contacts => self.contacts = empty,
+                ImportFrom::WatchList => self.watchlist = empty,
+            }
             return;
         }
         let mut changed = 0;
         self.note("", "", |n, now| changed = n.import(&groups, now));
-        let each: Vec<String> = groups.iter().map(|g| format!("{} {}", g.tag, g.people.len())).collect();
-        self.contacts = format!("{} · {}", crate::lang::t(&format!("新贴了 {} 人", changed)), each.join(" · "));
+        let each: Vec<String> = groups
+            .iter()
+            .map(|g| {
+                let shown = if notes::QUICK.contains(&g.tag.as_str()) { crate::lang::t(&g.tag).into_owned() } else { g.tag.clone() };
+                format!("{shown} {}", g.people.len())
+            })
+            .collect();
+        let summary = format!("{} · {}", crate::lang::t(&format!("新贴了 {} 人", changed)), each.join(" · "));
+        match self.found_from {
+            ImportFrom::Contacts => self.contacts = summary,
+            ImportFrom::WatchList => self.watchlist = summary,
+        }
     }
 
     /// 玩家备注: `f` on the notes as the file has them now (an import may have changed it since), then written back.
@@ -2130,6 +2238,25 @@ impl Radar {
         std::thread::spawn(move || {
             let got = input::ask(owner, at, scale, &text, max, hwnd_slot);
             finish_note(&post, || waker.wake(), &noting, account, name, what, &text, got);
+        });
+    }
+
+    /// One-line input box over `＋自定义` in the WatchList target-tag selector.
+    fn type_target(&mut self, idx: usize) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        if idx >= self.found_targets.len() {
+            return;
+        }
+        let Some(mut at) = self.hits.borrow().iter().find(|h| h.1 == Hit::PickTargetCustom(idx)).map(|h| h.0) else { return };
+        if self.noting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        (at.y, at.w, at.h) = (at.y - 2.0, at.w.max(140.0), at.h + 4.0);
+        input::arm_multiline(&self.note_hwnd);
+        let (owner, scale, noting, hwnd_slot) = (dialog::owner(), self.view.scale.max(0.5), self.noting.clone(), self.note_hwnd.clone());
+        std::thread::spawn(move || {
+            let got = input::ask(owner, at, scale, "", notes::TAG_MAX, hwnd_slot);
+            finish_note(&post, || waker.wake(), &noting, String::new(), String::new(), Typed::MapTag(idx), "", got);
         });
     }
 
@@ -2340,7 +2467,7 @@ impl Radar {
             remaining: self.feedback_remaining,
             status: &self.feedback_status,
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, found: &self.found, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
     }
 
     fn cycle_account(&mut self) {
@@ -2759,11 +2886,34 @@ impl App for Radar {
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;
-                    self.note(&account, &name, |n, now| match what {
-                        Typed::Tag => n.make(&account, &name, &typed, now),
-                        Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
-                        Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
-                    });
+                    if let Typed::MapTag(idx) = what {
+                        let tag: String = typed.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(notes::TAG_MAX).collect();
+                        if !tag.is_empty() && idx < self.found_targets.len() {
+                            self.found_targets[idx] = tag;
+                            if idx < 32 {
+                                self.view.pick |= 1 << idx;
+                            }
+                            self.view.map_open = None;
+                            self.reset_bar_hint();
+                            self.bump_scene();
+                        }
+                    } else {
+                        self.note(&account, &name, |n, now| match what {
+                            Typed::Tag => n.make(&account, &name, &typed, now),
+                            Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
+                            Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
+                            Typed::MapTag(_) => unreachable!(),
+                        });
+                    }
+                }
+                News::WatchList(Ok(groups)) => self.found_watchlist(groups),
+                News::WatchList(Err(why)) => {
+                    self.found.clear();
+                    self.found_targets.clear();
+                    self.view.pick = 0;
+                    self.view.map_open = None;
+                    self.watchlist = why;
+                    self.bump_scene();
                 }
                 News::Swings(Some(id), _, swings) => {
                     if let Some(m) = self.opened_as(&id) {

@@ -293,6 +293,68 @@ pub struct Group {
     pub people: Vec<(String, String)>,
 }
 
+/// Maximum size of an ApeRadar `WatchList.json` accepted for import (16 MiB).
+pub const WATCHLIST_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WatchEntry {
+    name: String,
+    status: String,
+}
+
+/// Parses an ApeRadar `WatchList.json` (`{ "<SERVER>": { "<account_id>": { "name": "...", "status": "..." } } }`)
+/// into [`Group`]s ready for [`Notes::import`], one non-empty group per status in Positive / Negative / Cheater order.
+/// Handles UTF-8 BOM, ApeRadar's `"Negtive"` spelling as well as `"Negative"`, and skips invalid / non-numeric IDs.
+pub fn parse_aperadar_watchlist(bytes: &[u8], positive: &str, negative: &str, cheater: &str) -> std::io::Result<Vec<Group>> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let raw: BTreeMap<String, Option<BTreeMap<String, WatchEntry>>> =
+        serde_json::from_slice(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    const SERVERS: [&str; 5] = ["RU", "EU", "NA", "ASIA", "CN"];
+    if !raw.keys().any(|k| SERVERS.iter().any(|s| k.eq_ignore_ascii_case(s))) {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "missing ApeRadar server sections (RU/EU/NA/ASIA/CN)"));
+    }
+    let mut buckets: [BTreeMap<String, String>; 3] = Default::default();
+    for entries in raw.values().flatten() {
+        for (id, entry) in entries {
+            let id = id.trim();
+            if !id.parse::<u64>().is_ok_and(|n| n > 0) {
+                continue;
+            }
+            let idx = match entry.status.trim().to_ascii_lowercase().as_str() {
+                "positive" => 0,
+                "negtive" | "negative" => 1,
+                "cheater" => 2,
+                _ => continue,
+            };
+            let name = entry.name.trim();
+            let slot = buckets[idx].entry(id.to_string()).or_default();
+            if slot.is_empty() && !name.is_empty() {
+                *slot = name.to_string();
+            }
+        }
+    }
+    let tags = [positive, negative, cheater];
+    Ok(tags
+        .into_iter()
+        .zip(buckets)
+        .filter(|(_, people)| !people.is_empty())
+        .map(|(tag, people)| Group { tag: tag.to_string(), people: people.into_iter().collect() })
+        .collect())
+}
+
+/// Reads an ApeRadar `WatchList.json` file read-only (capped at [`WATCHLIST_MAX_BYTES`]) and parses it into [`Group`]s.
+pub fn read_aperadar_watchlist(path: &Path, positive: &str, negative: &str, cheater: &str) -> std::io::Result<Vec<Group>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(WATCHLIST_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > WATCHLIST_MAX_BYTES {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "WatchList.json exceeds size limit"));
+    }
+    parse_aperadar_watchlist(&bytes, positive, negative, cheater)
+}
+
 /// One line, trimmed, at most `max` characters.
 fn clean(text: &str, max: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
@@ -482,5 +544,48 @@ mod tests {
         let ok_dir = dir.join("ok");
         assert!(Notes::lock(&ok_dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aperadar_watchlist_parses_statuses_bom_and_imports_into_notes() {
+        let json = "\u{feff}{\
+            \"RU\": {},\
+            \"EU\": {\"100\": {\"name\": \"GoodMate\", \"status\": \"Positive\"}},\
+            \"NA\": {\"200\": {\"name\": \"AltSpell\", \"status\": \"Negative\"}},\
+            \"ASIA\": {\
+                \"3006189049\": {\"name\": \"reggame_05\", \"status\": \"Cheater\"},\
+                \"2025245964\": {\"name\": \"Poseidon_153\", \"status\": \"Negtive\"},\
+                \"-1\": {\"name\": \":Bot:\", \"status\": \"Negtive\"},\
+                \"0\": {\"name\": \"Zero\", \"status\": \"Cheater\"},\
+                \"999\": {\"name\": \"Cleared\", \"status\": \"None\"}\
+            },\
+            \"CN\": null\
+        }";
+        let groups = parse_aperadar_watchlist(json.as_bytes(), "正面", "负面", "外挂/脚本").unwrap();
+        assert_eq!(
+            groups,
+            vec![
+                Group { tag: "正面".into(), people: vec![("100".into(), "GoodMate".into())] },
+                Group { tag: "负面".into(), people: vec![("200".into(), "AltSpell".into()), ("2025245964".into(), "Poseidon_153".into())] },
+                Group { tag: "外挂/脚本".into(), people: vec![("3006189049".into(), "reggame_05".into())] },
+            ]
+        );
+        let mut notes = Notes::default();
+        assert_eq!(notes.import(&groups, 42), 4);
+        assert_eq!(notes.get("3006189049").unwrap().tags, ["外挂/脚本"]);
+        assert_eq!(notes.get("2025245964").unwrap().tags, ["负面"]);
+        assert_eq!(notes.get("100").unwrap().tags, ["正面"]);
+        assert!(notes.get("-1").is_none() && notes.get("0").is_none() && notes.get("999").is_none());
+        // re-importing is idempotent
+        assert_eq!(notes.import(&groups, 43), 0);
+
+        // empty valid WatchList returns empty Vec
+        let empty = br#"{"RU":{},"EU":{},"NA":{},"ASIA":{},"CN":{}}"#;
+        assert!(parse_aperadar_watchlist(empty, "正面", "负面", "外挂/脚本").unwrap().is_empty());
+
+        // unrelated JSON or broken JSON returns InvalidData
+        assert_eq!(parse_aperadar_watchlist(br#"{"people":{},"custom":[]}"#, "正面", "负面", "外挂/脚本").unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(parse_aperadar_watchlist(br#"{"foo":{}}"#, "正面", "负面", "外挂/脚本").unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(parse_aperadar_watchlist(b"{broken", "正面", "负面", "外挂/脚本").unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

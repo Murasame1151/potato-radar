@@ -1526,7 +1526,8 @@ fn the_notebook_lists_everyone_noted_and_opens_one() {
     assert_eq!(folds, [Hit::BookFold(0), Hit::BookFold(1)]);
     assert!(texts(&p).contains(&"最近") && texts(&p).contains(&"未贴标签"));
     assert!(!p.hits.iter().any(|h| matches!(h.1, Hit::BookDropTag(_) | Hit::BookDropPerson | Hit::NoteAdd)));
-    assert!(p.hits.iter().any(|h| h.1 == Hit::Contacts) && p.hits.iter().any(|h| h.1 == Hit::Tab(Tab::Notebook)));
+    assert!(p.hits.iter().any(|h| h.1 == Hit::Contacts) && p.hits.iter().any(|h| h.1 == Hit::WatchList) && p.hits.iter().any(|h| h.1 == Hit::Tab(Tab::Notebook)));
+    assert!(p.tips.iter().any(|(_, k)| *k == "book_watchlist"));
     // opening the tag section shows its rows and 删掉这组; opening 未贴标签 has no 删掉这组
     let both_secs = [Some("大佬".to_string()), None];
     let open_sec = super::page(&Model::default(), &Lists { book_open: &both_secs, ..d }, &v, &Flat);
@@ -1549,6 +1550,17 @@ fn the_notebook_lists_everyone_noted_and_opens_one() {
     assert_eq!(hits, [Hit::Group(0), Hit::Group(1), Hit::Group(2), Hit::Take]);
     let at = |p: &Page, hit: Hit| p.hits.iter().find(|h| h.1 == hit).unwrap().0.y;
     assert!(at(&picking, Hit::Take) < at(&picking, Hit::Book(0, 22)));
+    // WatchList picker with target-tag selector expanded shows MapTag, PickTarget, and PickTargetCustom
+    let wl_found = [g("正面"), g("负面")];
+    let wl_targets = ["大佬".to_string(), "负面".to_string()];
+    let wl_page = super::page(
+        &Model::default(),
+        &Lists { found: &wl_found, found_targets: &wl_targets, ..d },
+        &View { map_open: Some(0), ..v },
+        &Flat,
+    );
+    assert!(wl_page.hits.iter().any(|h| h.1 == Hit::MapTag(0)) && wl_page.hits.iter().any(|h| h.1 == Hit::MapTag(1)));
+    assert!(wl_page.hits.iter().any(|h| matches!(h.1, Hit::PickTarget(0, _))) && wl_page.hits.iter().any(|h| h.1 == Hit::PickTargetCustom(0)));
     // the window that asks: only 装 and 不装 answer, the warnings in red
     let asking = super::page(&Model::default(), &Lists { mod_at: r"D:\g\PotatoRadarFriends", ..d }, &View { mod_ask: Some(Ask::Notes), ..v }, &Flat);
     let hits: Vec<Hit> = asking.hits.iter().map(|h| h.1).collect();
