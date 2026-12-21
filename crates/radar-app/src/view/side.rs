@@ -1,24 +1,50 @@
 //! The left column and the mini panel: their colour says how the battle stands.
 use super::*;
 
-/// The first two minutes of a running battle, when the lineups are all there is to judge: the big figure is the
-/// forecast until the live chance says something.
+/// The first two minutes of a running battle, for the mini panel's opening MM pill.
 fn opening(m: &Model) -> Option<&Own> {
-    m.frame.as_ref().filter(|_| m.past.is_none() && !m.ended && m.weighed().is_none())?.own.as_ref()
+    m.frame.as_ref().filter(|_| m.past.is_none() && !m.ended && !live_p(m))?.own.as_ref()
 }
 /// The pre-battle chance, in this column and on 数据 (user, 2026-12-15: "开局预判"; 2026-12-16: "开局预判胜率"). The
 /// history's column is headed 开局预判 still: its widths are set to that head.
 pub(super) const FORECAST: &str = "开局预判胜率";
 /// Said while a battle has a ship no table has (`radar_core::battle::stand_ins`).
 pub(super) const STAND_IN: &str = "当前为未识别舰船，已用相似船数据进行替换";
+/// What the big figure is called during the opening (< 2:00, non-clan, once `own` is known).
+const OPENING: &str = "分房优劣";
 /// What the big figure is called from 2:00 on (user, 2026-12-17: "2 加").
 const LIVE: &str = "实时胜率";
 /// WG偏心率 under the big figure, the whole battle long (user, 2026-12-17: "红绿灰中等的数字显示分房优劣", "分房+32
 /// 分房优势"): a score of ±100 without a % sign, so that it is not read as a win chance.
-fn lean_score(without: f64) -> (String, Side) {
+pub(super) fn lean_score(without: f64) -> (String, Side) {
     let v = ((without - 0.5) * 200.0).round();
     let text = if v == 0.0 { "0".into() } else { format!("{}{}", if v < 0.0 { "−" } else { "+" }, v.abs()) };
     (text, verdict(Some(without)).1)
+}
+/// The mini panel's short label for WG偏心率: the 11-tier verdict words with ±80+ mapped to 天胡 / 天崩 so it stays
+/// two chars and fits opening MM instead of 胜券在握 / 大势已去.
+pub(super) fn lean_word(without: f64) -> &'static str {
+    match verdict(Some(without)).0 {
+        "胜券在握" => "天胡",
+        "大势已去" => "天崩",
+        w => w,
+    }
+}
+/// The left column's 11-tier label for WG偏心率.
+fn lean_label(without: f64) -> &'static str {
+    match lean_word(without) {
+        "胶着" => "分房胶着",
+        "微优" => "微优分房",
+        "小优" => "小优分房",
+        "顺风" => "顺风分房",
+        "大优" => "大优分房",
+        "天胡" => "天胡分房",
+        "微劣" => "微劣分房",
+        "小劣" => "小劣分房",
+        "逆风" => "逆风分房",
+        "大劣" => "大劣分房",
+        _ => "天崩分房",
+    }
 }
 /// Below this chance or above one less, a run of sinkings changes nothing worth telling.
 const DECIDED: f64 = 0.05;
@@ -30,26 +56,40 @@ fn live_p(m: &Model) -> bool {
 fn unforecast(m: &Model) -> bool {
     m.battle.as_ref().is_some_and(|b| b.mode == "clan") && m.past.is_none() && !live_p(m)
 }
-/// The big figure: our win chance the whole battle long, the forecast until 2:00 (user, 2026-12-17: "全程用胜率"), in
-/// whole points as the user drew it ("62%").
-fn figure(m: &Model) -> String {
+/// Opening phase where 分房优劣 takes the big figure and 开局预判胜率 moves underneath:
+/// running non-clan battle before 2:00 once `own` is known.
+fn opening_lean(m: &Model) -> Option<&Own> {
+    opening(m).filter(|_| !unforecast(m))
+}
+/// The big figure: 分房优劣 during the opening (< 2:00, non-clan, once `own` is known), win chance otherwise.
+fn figure(m: &Model, use_j04: bool) -> String {
     if unforecast(m) {
         return "–".into();
     }
-    pct(chance_now(m).map(|p| p * 100.0), 0)
+    if let Some(o) = opening_lean(m) {
+        return lean_score(o.without).0;
+    }
+    pct(display_chance_now(m, use_j04).map(|p| p * 100.0), 0)
 }
 /// How the battle stands, in words: by the big figure.
-fn now(m: &Model) -> (&'static str, Side) {
+fn now(m: &Model, use_j04: bool) -> (&'static str, Side) {
     match &m.battle {
         None => ("等待对局", Side::Even),
         _ if m.ended => ("已结束", Side::Even),
         _ if unforecast(m) => ("不预判", Side::Even),
-        _ => verdict(chance_now(m)),
+        _ => match opening_lean(m) {
+            Some(o) => (lean_word(o.without), lean_score(o.without).1),
+            None => verdict(display_chance_now(m, use_j04)),
+        },
     }
 }
-/// The chance the damage goal goes by: the forecast while the battle opens, the live chance after.
+/// The chance the damage goal goes by: the forecast until 2:00, the live chance after.
 fn chance_now(m: &Model) -> Option<f64> {
-    if opening(m).is_some() { m.forecast() } else { m.p() }
+    if live_p(m) { m.p() } else { m.forecast().or_else(|| m.p()) }
+}
+/// Display-only chance for headline & verdict: uses J04 when active and enabled, leaving `chance_now()` intact for goals/risk.
+fn display_chance_now(m: &Model, use_j04: bool) -> Option<f64> {
+    if live_p(m) { m.display_p_for(use_j04) } else { m.display_forecast_for(use_j04).or_else(|| m.display_p_for(use_j04)) }
 }
 /// 我的纸面分量 / 车队纸面分量 (全队要我扛 and 我得C before, a share of `with`): how many points of the pre-battle chance
 /// the user or the division adds over average players in the same ships, by the general model; below 0 they pull the
@@ -105,6 +145,13 @@ fn mates<'a>(m: &Model, b: &'a Battle) -> Vec<&'a Player> {
     b.allies.players.iter().filter(|p| id(p).is_some_and(|a| a != me && d.accounts.contains(&a))).collect()
 }
 
+fn block_est(est: i32) -> String {
+    match crate::lang::now() {
+        Lang::En | Lang::Ja => format!("~{}k", (f64::from(est) / 1000.0).round() as i64),
+        Lang::Zh | Lang::Tw => format!("估{:.1}w", f64::from(est) / 1e4),
+    }
+}
+
 /// The crosshair before a target's name, 15 across about (`cx`, `cy`).
 fn aim(pen: &mut Pen, cx: f32, cy: f32) {
     pen.item(Kind::Border { rect: Rect::new(cx - 4.7, cy - 4.7, 9.4, 9.4), radius: 4.7, color: WHITE, width: 1.7 });
@@ -120,11 +167,12 @@ fn aim(pen: &mut Pen, cx: f32, cy: f32) {
 /// "主要进攻目标感觉还能更明显些", picked A3).
 pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     crate::battle::streamer(m, v.prefs.streamer);
+    let use_j04 = v.prefs.new_win_model;
     let mut pen = Pen::new(v, measure);
     let (text, side) = match m.past {
         Some((Some(o), _)) => outcome(o),
         Some((None, _)) => ("已结束", Side::Even),
-        None => now(m),
+        None => now(m, use_j04),
     };
     let (pad, gap) = (4.0, 2.0);
     let (x, right, band_w) = (pad + 10.0, v.size.0 - pad - 10.0, v.size.0 - 2.0 * pad);
@@ -137,11 +185,10 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let line = pad + base(head, 32.0);
     let mut at = x;
     if m.battle.is_some() {
-        let p = figure(m);
+        let p = figure(m, use_j04);
         pen.text(&p, x, line, Align::Left, white(32.0, 600));
         at += pen.width(&p, white(32.0, 600)) + 8.0;
     }
-    pen.text(text, at, line, Align::Left, white(16.0, 600));
     // the padlock beside 还原, alone in the corner once it is locked
     let (mut lock, top) = (right - 16.0, pad + (head - 16.0) / 2.0);
     if !v.locked {
@@ -155,6 +202,42 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let icon = if v.locked { Icon::Locked } else { Icon::Unlocked };
     pen.item(Kind::Icon { icon, rect: Rect::new(lock, top, 16.0, 16.0), color: WHITE, rotation: 0.0 });
     pen.hit(Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), Hit::Lock);
+    let room = (lock - 6.0 - at).max(0.0);
+    if let Some(o) = opening_lean(m) {
+        if let Some(fc) = m.display_forecast_for(use_j04) {
+            pen.ell(lean_label(o.without), at, pad + 3.0 + base(17.0, 14.0), room, Align::Left, white(14.0, 700));
+            let (fc_word, fc_side) = verdict(Some(fc));
+            let fc_text = pct(Some(fc * 100.0), 0);
+            let fc_pts = ((fc - 0.5) * 200.0).round().abs();
+            let (pill_top, pill_h) = (pad + 23.0, 17.0);
+            let key_ink = (11.0, 400, Color { a: 0.82, ..WHITE });
+            let word_ink = (11.5, 700, pill(fc_side));
+            let num_ink = (12.0, 700, pill(fc_side));
+            let (w_key, w_word, w_num) = (pen.width("胜率", key_ink), pen.width(fc_word, word_ink), pen.width(&fc_text, num_ink));
+            let w_full = 5.0 + w_key + 4.0 + w_word + 2.0 + w_num + 5.0;
+            let show_word = w_full <= room;
+            let pill_w = if show_word { w_full } else { 5.0 + w_key + 4.0 + w_num + 5.0 };
+            let emph = fc_side != Side::Even && (fc_side != side || fc_pts >= 40.0);
+            pen.fill(at, pill_top, pill_w, pill_h, 4.0, Color { a: if emph { 0.68 } else { 0.38 }, ..PANE });
+            if emph {
+                pen.item(Kind::Border { rect: Rect::new(at, pill_top, pill_w, pill_h), radius: 4.0, color: Color { a: 0.78, ..pill(fc_side) }, width: 1.0 });
+                pen.next();
+            }
+            let p_line = pill_top + base(pill_h, 12.0);
+            let mut px = at + 5.0;
+            pen.text("胜率", px, p_line, Align::Left, key_ink);
+            px += w_key + 4.0;
+            if show_word {
+                pen.text(fc_word, px, p_line, Align::Left, word_ink);
+                px += w_word + 2.0;
+            }
+            pen.text(&fc_text, px, p_line, Align::Left, num_ink);
+        } else {
+            pen.ell(lean_label(o.without), at, line, room, Align::Left, white(16.0, 600));
+        }
+    } else {
+        pen.text(text, at, line, Align::Left, white(16.0, 600));
+    }
     let bands: Vec<Band> = v.prefs.mini.iter().flatten().copied().collect();
     let mut tops = Vec::new();
     let mut y = pad + head + gap;
@@ -232,12 +315,14 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
                     let ink = (15.0, 600, ALERT);
                     ground(&mut pen, top, h, band_w, 0.5);
                     if v.fx.alert < ALERT_PULSE.0 {
-                        let fade = ease("power3.out", v.fx.alert % ALERT_PULSE.1, ALERT_PULSE.1);
+                        let fade = anim::ease_at(&anim::ALERT_PULSE, v.fx.alert % ALERT_PULSE.1, ALERT_PULSE.1);
                         pen.fill(pad, top, band_w, h, 4.0, Color { a: 0.55 * (1.0 - fade), ..ALERT });
                     }
-                    let room = right - x - pen.width(&figure, ink) - 8.0;
-                    pen.ell(&format!("{}{why} {}", if a.ally { "我方" } else { "敌方" }, p.ship_name(v.prefs.zh)), x, line, room, Align::Left, ink);
-                    pen.text(&figure, right, line, Align::Right, ink);
+                    let right_text = format!("{} {}", crate::lang::t(why), crate::lang::t(&figure));
+                    let left_text = crate::lang::fmt(if a.ally { "我方 {}" } else { "敌方 {}" }, &[p.ship_name(v.prefs.zh)]);
+                    let room = (right - x - pen.wide(&right_text, ink) - 8.0).max(0.0);
+                    pen.cut(&left_text, x, line, room, Align::Left, ink);
+                    pen.put(&right_text, right, line, Align::Right, ink);
                 }
                 // a player's damage on the colour of his showing, the roster's block; settled, the replay's (user,
                 // 2026-12-17: "加个组队队友实时打出的伤害"; "结算之后也有修正")
@@ -245,23 +330,34 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
                     let Some(p) = mates.get(usize::from(band == Band::Mate2)).copied() else { continue };
                     ground(&mut pen, top, h, band_w, 0.5);
                     let d = roster::did(m, p);
+                    let est = if d.is_some_and(|d| d.exact) {
+                        None
+                    } else {
+                        p.account_id.as_deref().and_then(|a| a.parse::<i64>().ok()).and_then(|a| m.damage_est(a))
+                    };
                     let block = Rect::new(right + 6.0 - 62.0, top + 3.0, 62.0, h - 6.0);
                     let at = block.y + base(block.h, 15.0);
-                    match d {
-                        Some(d) if d.sunk.is_some() => {
+                    match (d, est) {
+                        (Some(d), Some(est)) if d.sunk.is_some() => {
+                            pen.fill(block.x, block.y, block.w, block.h, 4.0, roster::SUNK);
+                            pen.put(&block_est(est), block.x + block.w / 2.0, at, Align::Center, (15.0, 600, WHITE));
+                        }
+                        (_, Some(est)) => pen.put(&block_est(est), right, line, Align::Right, small),
+                        (Some(d), None) if d.sunk.is_some() => {
                             pen.fill(block.x, block.y, block.w, block.h, 4.0, roster::SUNK);
                             pen.text(&roster::block_wan(d), block.x + block.w / 2.0, at, Align::Center, (15.0, 600, WHITE));
                         }
-                        Some(d) => match d.band {
+                        (Some(d), None) => match d.band {
                             Some(band) => roster::pill(&mut pen, &roster::block_wan(d), band, false, block, at),
                             None => pen.text(&roster::block_wan(d), right, line, Align::Right, small),
                         },
-                        None => pen.text("–", right, line, Align::Right, small),
+                        (None, None) => pen.text("–", right, line, Align::Right, small),
                     }
                     let room = block.x - 8.0 - x;
-                    let label = format!("{} {}", p.ship_name(v.prefs.zh), p.shown_name());
+                    let ship = crate::lang::t(p.ship_name(v.prefs.zh));
+                    let label = format!("{ship} {}", p.shown_name());
                     let dead = d.is_some_and(|d| d.sunk.is_some());
-                    pen.ell(&label, x, line, room, Align::Left, (15.0, 600, if dead { Color { a: 0.55, ..WHITE } } else { WHITE }));
+                    pen.cut(&label, x, line, room, Align::Left, (15.0, 600, if dead { Color { a: 0.55, ..WHITE } } else { WHITE }));
                 }
                 Band::Carry => {
                     let Some(o) = m.frame.as_ref().and_then(|f| f.own.as_ref()) else { continue };
@@ -289,14 +385,206 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         ground(&mut pen, top, h, band_w, 0.5);
         pen.text("有新版，还原后更新", x, top + base(h, 15.0), Align::Left, white(15.0, 500));
     }
-    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: mini_size(&v.prefs.mini).1, pane: None, list: None, rows: None, ships: None, log: None, heights: [0.0; 2] }
+    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: mini_size(&v.prefs.mini).1, pane: None, list: None, rows: None, ships: None, log: None, side: None, heights: [0.0; 2], has_bar: false, nav_bar: None }
+}
+
+fn compact_warns(m: &Model) -> (Vec<String>, bool) {
+    let Some(b) = m.battle.as_ref() else {
+        return (Vec::new(), false);
+    };
+    let stand_in = b.allies.players.iter().chain(&b.enemies.players).any(|p| p.ship.stand_in.is_some());
+    let mut warns = Vec::new();
+    if stand_in {
+        warns.push(crate::lang::t(STAND_IN).into_owned());
+    }
+    if b.mode == "ranked" {
+        warns.push(crate::lang::t("排位为未开发功能，可能不准").into_owned());
+    } else if b.mode == "clan" {
+        warns.push(crate::lang::t("军团战只看实况").into_owned());
+    }
+    (warns, stand_in)
+}
+
+/// Height of the compact top summary bar when `is_compact` holds.
+pub(super) fn compact_h(m: &Model) -> f32 {
+    if m.battle.is_none() {
+        48.0
+    } else if compact_warns(m).0.is_empty() {
+        74.0
+    } else {
+        94.0
+    }
+}
+
+/// Compact top summary bar for narrow-portrait / narrow-strip windows: winrate, lean, paper share, and damage goal.
+pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, fx: Fx, use_j04: bool) {
+    let bar_h = compact_h(m);
+    let all = m.battle.as_ref().map_or(0, |b| b.everyone().count());
+    let left = m.battle.as_ref().map_or(0, |b| b.everyone().filter(|p| p.waits("stats")).count());
+    let loading = left > 0 && m.p().is_none();
+    let (text, side) = match m.past {
+        Some((Some(o), _)) => outcome(o),
+        _ if loading => ("查水表中", Side::Even),
+        _ => now(m, use_j04),
+    };
+    pen.section("side-ground");
+    pen.fill(0.0, y, w, bar_h, 0.0, blend(fx.side_from, ground(side), anim::ease_at(&anim::SIDE_COLOR, fx.side, anim::SIDE_COLOR_D)));
+    pen.section("side");
+    let (pad_x, right) = (18.0, w - 18.0);
+    if m.battle.is_none() {
+        pen.text(text, pad_x, y + base(bar_h, 18.0), Align::Left, (18.0, 600, WHITE));
+        return;
+    }
+    // Row 1: winrate + verdict on the left, matchmaking lean pill on the right.
+    let big = if loading { format!("{}/{all}", all - left) } else { figure(m, use_j04) };
+    let big_ink = (24.0, 700, WHITE);
+    let word_ink = (15.0, 600, WHITE);
+    pen.text(&big, pad_x, y + 6.0 + base(30.0, 24.0), Align::Left, big_ink);
+    let wx = pad_x + pen.width(&big, big_ink) + 8.0;
+    pen.text(text, wx, y + 6.0 + base(30.0, 15.0), Align::Left, word_ink);
+    let left_end = wx + pen.width(text, word_ink);
+    let opening_mm = (!loading).then(|| opening_lean(m)).flatten();
+    if !loading && (opening_mm.is_some() || display_chance_now(m, use_j04).is_some() || unforecast(m)) {
+        let tip = if unforecast(m) {
+            "clan"
+        } else if m.past.is_some() {
+            "chance_past"
+        } else if live_p(m) {
+            "chance"
+        } else if opening_mm.is_some() {
+            "without"
+        } else {
+            "forecast"
+        };
+        pen.tip(Rect::new(pad_x, y + 4.0, (left_end - pad_x).max(40.0), 32.0), tip);
+    }
+    let right_pill: Option<(&str, String, Side, &str, bool, f64, &str)> = if opening_mm.is_some() {
+        m.display_forecast_for(use_j04).map(|fc| {
+            let (fc_word, fc_side) = verdict(Some(fc));
+            ("胜率", pct(Some(fc * 100.0), 0), fc_side, fc_word, true, ((fc - 0.5) * 200.0).round().abs(), "forecast")
+        })
+    } else if !loading && !unforecast(m) {
+        m.frame.as_ref().and_then(|f| f.own.as_ref()).map(|o| {
+            let (score, lside) = lean_score(o.without);
+            ("分房", score, lside, lean_label(o.without), !live_p(m), ((o.without - 0.5) * 200.0).round().abs(), "without")
+        })
+    } else {
+        None
+    };
+    if let Some((key_label, score, p_side, word, show_word, pts, tip)) = right_pill {
+        let (key, num) = ((12.0, 400, Color { a: 0.85, ..WHITE }), (14.5, 700, pill(p_side)));
+        let kw = pen.width(key_label, key);
+        let sw = pen.width(&score, num);
+        let avail = (right - left_end - 8.0).max(0.0);
+        let emph = show_word && p_side != Side::Even && (p_side != side || pts >= 40.0);
+        let w_ink = if emph { (12.5, 600, pill(p_side)) } else { (12.5, 400, WHITE) };
+        let ww = if show_word { pen.width(word, w_ink) } else { 0.0 };
+        let pad_l = if emph { 10.0 } else { 8.0 };
+        let full_w = pad_l + kw + 4.0 + sw + 8.0 + ww + 8.0;
+        let compact_w = 7.0 + kw + 4.0 + sw + 7.0;
+        let (with_word, pw) = if show_word && full_w <= avail {
+            (true, full_w)
+        } else {
+            (false, compact_w)
+        };
+        if pw <= avail {
+            let px = right - pw;
+            let py = y + 9.0;
+            pen.fill(px, py, pw, 24.0, 5.0, Color { a: if emph { 0.54 } else { 0.40 }, ..PANE });
+            if emph {
+                let bar_color = match p_side {
+                    Side::Enemy => Color::hex(0xff6b63, 1.0),
+                    Side::Ally => Color::hex(0x5be39b, 1.0),
+                    Side::Even => pill(Side::Even),
+                };
+                pen.fill(px, py, 3.0, 24.0, 2.0, bar_color);
+            }
+            let kx = px + if emph { 10.0 } else { 7.0 };
+            pen.text(key_label, kx, py + base(24.0, 12.0), Align::Left, key);
+            pen.text(&score, kx + kw + 4.0, py + base(24.0, 14.5), Align::Left, num);
+            if with_word {
+                pen.text(word, right - 8.0, py + base(24.0, 12.5), Align::Right, w_ink);
+            }
+            pen.tip(Rect::new(px, py, pw, 24.0), tip);
+        }
+    }
+    // Subtle divider between Row 1 and Row 2.
+    pen.fill(pad_x, y + 38.0, right - pad_x, 1.0, 0.0, Color { a: 0.14, ..WHITE });
+    // Row 2: paper share on the left, required damage / progress % + bar on the right.
+    let own = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading);
+    let goal_info = own.and_then(|o| o.goal(chance_now(m)).map(|g| (o, g))).map(|(o, goal)| {
+        let fought = m.frame.as_ref().is_some_and(|f| f.sec.unwrap_or(0.0) >= 120.0);
+        match goal {
+            Goal::Done => (crate::lang::t("已稳").into_owned(), GOLD, Some(1.0)),
+            Goal::Even(l) | Goal::Sure(l) => {
+                let done = fought.then(|| o.done() / l);
+                let made = done.is_some_and(|d| d >= 1.0);
+                let prefix = if matches!(goal, Goal::Sure(_)) {
+                    if made { "稳赢已达标" } else { "稳赢至少打" }
+                } else if made {
+                    "五五开已达标"
+                } else {
+                    "五五开至少打"
+                };
+                let prefix_t = crate::lang::t(prefix);
+                let label = match done {
+                    Some(d) if made => format!("{prefix_t} {:.0}%", d * 100.0),
+                    Some(d) => format!("{prefix_t} {} ({:.0}%)", wan(Some(l)), d * 100.0),
+                    None => format!("{prefix_t} {}", wan(Some(l))),
+                };
+                (label, if made { GOLD } else { WHITE }, done.map(|d| (d as f32).clamp(0.0, 1.0)))
+            }
+        }
+    });
+    let mut share_end = pad_x;
+    if let Some(o) = own {
+        let share_label = crate::lang::t(if o.division { "车队纸面分量" } else { "我的纸面分量" });
+        let share_val = paper(o);
+        let label_ink = (12.5, 400, Color { a: 0.85, ..WHITE });
+        let val_ink = (14.5, 700, WHITE);
+        let total_w = right - pad_x;
+        let max_share_w = if goal_info.is_some() { total_w * 0.52 } else { total_w };
+        let val_w = pen.width(&share_val, val_ink);
+        let label_room = (max_share_w - val_w - 6.0).max(0.0);
+        let line_y = y + 42.0 + base(24.0, 14.5);
+        let drawn_lw = pen.ell(&share_label, pad_x, line_y, label_room, Align::Left, label_ink);
+        let vx = pad_x + drawn_lw + if drawn_lw > 0.0 { 6.0 } else { 0.0 };
+        pen.text(&share_val, vx, line_y, Align::Left, val_ink);
+        share_end = vx + val_w;
+        pen.tip(Rect::new(pad_x, y + 40.0, (share_end - pad_x).max(40.0), 28.0), "carry");
+    }
+    if let Some((gtext, gcolor, frac)) = &goal_info {
+        let room = (right - share_end - 8.0).max(0.0);
+        if room > 40.0 {
+            let ink = (13.0, 600, *gcolor);
+            let gw = pen.ell(gtext, right, y + 41.0 + base(18.0, 13.0), room, Align::Right, ink);
+            let mut bar_left = right - gw;
+            if let Some(f) = *frac {
+                let bar_w = gw.max(64.0).min(room);
+                let bx = right - bar_w;
+                let by = y + 63.0;
+                pen.fill(bx, by, bar_w, 4.0, 2.0, Color { a: 0.28, ..WHITE });
+                if f > 0.0 {
+                    pen.fill(bx, by, (bar_w * f).max(4.0), 4.0, 2.0, *gcolor);
+                }
+                bar_left = bar_left.min(bx);
+            }
+            pen.tip(Rect::new(bar_left, y + 40.0, right - bar_left, 28.0), "goal");
+        }
+    }
+    let (warns, stand_in) = compact_warns(m);
+    if !warns.is_empty() {
+        let joined = warns.join(" · ");
+        let color = if stand_in { ALERT } else { WHITE };
+        pen.ell(&joined, pad_x, y + 72.0 + base(18.0, 12.5), right - pad_x, Align::Left, (12.5, 400, color));
+    }
 }
 
 /// The left column's colour for `m`, where its change of colour starts from.
-pub fn side_color(m: &Model) -> u32 {
+pub fn side_color(m: &Model, use_j04: bool) -> u32 {
     let side = match m.past {
         Some((Some(o), _)) => outcome(o).1,
-        _ => now(m).1,
+        _ => now(m, use_j04).1,
     };
     match side {
         Side::Ally => 0x11603f,
@@ -313,7 +601,7 @@ fn blend(from: u32, to: Color, t: f32) -> Color {
 }
 
 /// The left column: its colour alone says how the battle stands. `bottom` = the window's.
-pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
+pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, v: &View, fx: Fx) -> Option<Bar> {
     let (x, right) = (20.0, SIDE - 20.0);
     let white = |size| (size, 600, WHITE);
     let plain = |size| (size, 400, WHITE);
@@ -321,67 +609,39 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     let all = m.battle.as_ref().map_or(0, |b| b.everyone().count());
     let left = m.battle.as_ref().map_or(0, |b| b.everyone().filter(|p| p.waits("stats")).count());
     let loading = left > 0 && m.p().is_none();
+    let use_j04 = v.prefs.new_win_model;
     // a battle from the history is named by how it ended; the number stays the pre-battle forecast
     let (text, side) = match m.past {
         Some((Some(o), _)) => outcome(o),
         _ if loading => ("查水表中", Side::Even),
-        _ => now(m),
+        _ => now(m, use_j04),
     };
     pen.section("side-ground");
-    pen.fill(0.0, 0.0, SIDE, bottom, 0.0, blend(fx.side_from, ground(side), ease("power2.out", fx.side, 0.3)));
+    pen.fill(0.0, 0.0, SIDE, bottom, 0.0, blend(fx.side_from, ground(side), anim::ease_at(&anim::SIDE_COLOR, fx.side, anim::SIDE_COLOR_D)));
     pen.section("side");
     // a long judge ("Waiting for match") gets smaller to fit the column, down to 18
     let Some(b) = &m.battle else {
         let size = (27.0 * (right - x) / pen.width(text, white(27.0))).clamp(18.0, 27.0);
         pen.text(text, x, 24.0 + base(36.0, 30.0), Align::Left, white(size));
-        return;
+        return None;
     };
-    // the user's layout (2026-12-17): what the figure is, small, on top; the figure with its word beside it; WG偏心率
-    // under them. A battle from the history keeps the forecast and is named by how it ended.
-    let title = if loading {
-        None
-    } else if unforecast(m) {
-        Some("军团战")
-    } else if live_p(m) {
-        Some(LIVE)
+    let opening_mm = (!loading).then(|| opening_lean(m)).flatten();
+    // Dark strip underneath: forecast win chance during opening (< 2:00), WG偏心率 otherwise (e.g. past battle with `own`)
+    let strip: Option<(&str, String, Side, &str, f64, &str)> = if opening_mm.is_some() {
+        m.display_forecast_for(use_j04).map(|fc| {
+            let (fc_word, fc_side) = verdict(Some(fc));
+            let fc_text = pct(Some(fc * 100.0), 0);
+            let fc_pts = ((fc - 0.5) * 200.0).round().abs();
+            ("胜率", fc_text, fc_side, fc_word, fc_pts, "forecast")
+        })
+    } else if !loading && !unforecast(m) && !live_p(m) {
+        m.frame.as_ref().and_then(|f| f.own.as_ref()).map(|o| {
+            let (score, lean_side) = lean_score(o.without);
+            ("分房", score, lean_side, lean_label(o.without), ((o.without - 0.5) * 200.0).round().abs(), "without")
+        })
     } else {
-        m.p().map(|_| FORECAST)
+        None
     };
-    if let Some(title) = title {
-        pen.ell(title, x, 16.0 + base(24.0, 16.0), right - x, Align::Left, plain(16.0));
-    }
-    let big = if loading { format!("{}/{all}", all - left) } else { figure(m) };
-    // the word takes what the figure leaves, down to 18 (胜局已定), then the figure gets smaller
-    let (gap, line) = (14.0, 40.0 + base(74.0, 66.0));
-    let wide = pen.width(&big, white(66.0));
-    let word = (27.0 * (right - x - gap - wide) / pen.width(text, white(27.0))).clamp(18.0, 27.0);
-    let room = right - x - gap - pen.width(text, white(word));
-    let size = (66.0 * room / wide).min(66.0);
-    pen.styled(&big, x, line, Align::Left, white(size), TextStyle { spacing: -size / 100.0, ..Default::default() });
-    pen.text(text, right, line, Align::Right, white(word));
-    if !loading && (m.p().is_some() || unforecast(m)) {
-        let tip = if unforecast(m) { "clan" } else if m.past.is_some() { "chance_past" } else if live_p(m) { "chance" } else { "forecast" };
-        pen.tip(Rect::new(0.0, 16.0, SIDE, 98.0), tip);
-    }
-    // WG偏心率: a score in the colour of its side on a dark pill, so that it reads on any ground, and its word
-    // only while the forecast is the figure: not once the live chance is (user, 2026-12-17: "实时的时候分房不显示")
-    let lean = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading && !unforecast(m) && !live_p(m)).map(|o| lean_score(o.without));
-    if let Some((score, side)) = &lean {
-        let (top, h) = (118.0, 30.0);
-        let (key, num) = ((15.0, 400, Color { a: 0.85, ..WHITE }), (22.0, 700, pill(*side)));
-        let w = 8.0 + pen.width("分房", key) + 6.0 + pen.width(score, num) + 8.0;
-        pen.fill(x, top, w, h, 6.0, Color { a: 0.38, ..PANE });
-        pen.text("分房", x + 8.0, top + base(h, 22.0), Align::Left, key);
-        pen.text(score, x + w - 8.0, top + base(h, 22.0), Align::Right, num);
-        let said = match side {
-            Side::Ally => "分房优势",
-            Side::Enemy => "分房劣势",
-            Side::Even => "分房胶着",
-        };
-        pen.text(said, right, top + base(h, 22.0), Align::Right, white(16.0));
-        pen.tip(Rect::new(x, top, right - x, h), "without");
-    }
-
     // what stands under the curve comes first, so that the curve can take the room that is left
     let own = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading);
     // a small line under the curve, not a figure of its own, and none once the battle is as good as decided (user,
@@ -428,14 +688,32 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
                     let (label, small) = match (made, goal) {
                         (true, Goal::Sure(_)) => ("稳赢已达标", format!("目标{}", wan(Some(l)))),
                         (true, _) => ("五五开已达标", format!("目标{}", wan(Some(l)))),
-                        _ => (label, done.map_or(String::new(), |_| format!("已打够 {}", pct(done, 0)))),
+                        _ => (
+                            label,
+                            done.map_or(String::new(), |_| {
+                                let need = wan(Some((l - o.done()).max(0.0)));
+                                if o.division { format!("车队还要打 {need}") } else { format!("个人还要打 {need}") }
+                            }),
+                        ),
                     };
                     lines.push((label.into(), String::new(), figure, small, done.map(|d| (d / 100.0).min(1.0) as f32), "goal"));
                 }
             }
         }
     }
-    let line_height = |small: &str, bar: Option<f32>| if small.is_empty() && bar.is_none() { 46.6 } else { 69.1 };
+    let short = bottom <= 500.0;
+    let scroll_all = bottom <= 440.0;
+    let line_height = |small: &str, bar: Option<f32>| match (small.is_empty(), bar.is_some()) {
+        (true, false) => {
+            if short { 38.0 } else { 46.6 }
+        }
+        (false, false) | (true, true) => {
+            if short { 58.0 } else { 69.1 }
+        }
+        (false, true) => {
+            if short { 76.0 } else { 89.5 }
+        }
+    };
     let clock = match &m.frame {
         Some(Live { sec: Some(sec), my_team, score, .. }) if *sec > 0.0 => {
             let my = my_team.unwrap_or(0);
@@ -445,12 +723,135 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         // the title on top says what the figure is (a clan battle has none: no forecast)
         _ => String::new(),
     };
-    let short = bottom <= 460.0;
     // in a low window the clock stands beside the map, unless the map's name is too long for that (the English ones)
     let map = map_name(&b.map, pen.maps);
     let beside = short && pen.width(&map, plain(18.0)) + pen.width(&clock, plain(18.0)) + 12.0 <= right - x;
-    let foot = bottom - 20.0 - if beside { 27.0 } else { 54.0 };
-    let mut y = if lean.is_some() { 150.0 } else { 116.0 };
+    let foot = bottom - if short { 12.0 } else { 20.0 } - if beside { 27.0 } else { 54.0 };
+    let header_h = if strip.is_some() { 150.0 } else { 116.0 };
+    let scroll_top = if scroll_all { 0.0 } else { header_h };
+    let display_curve = m.display_curve_for(use_j04);
+    let j04_curve = use_j04 && m.past.is_none() && m.joint.as_ref().is_some_and(|j| j.active && !j.curve.is_empty());
+    let curve = thin(&display_curve);
+    let stop = curve.last().map_or(0.0, |c| c.0);
+    let end = m.past.and_then(|p| p.1).unwrap_or(0.0).max(stop).max(1.0);
+    let broke_off = curve.len() > 1 && end - stop > 15.0;
+    let notices_h = (usize::from(b.mode == "ranked")
+        + usize::from(b.allies.players.iter().chain(&b.enemies.players).any(|p| p.ship.stand_in.is_some()))
+        + usize::from(b.mode == "clan")) as f32
+        * 30.5;
+    let under = lines.iter().map(|l| line_height(&l.3, l.4)).sum::<f32>()
+        + if broke_off { 30.5 } else { 0.0 }
+        + if risk.is_some() { 30.5 } else { 0.0 };
+    let avail_h = (foot - if short { 6.0 } else { 12.0 } - scroll_top).max(0.0);
+    let curve_h = if curve.len() > 1 {
+        let gap = if short { 14.0 } else { 28.0 };
+        (avail_h - (if scroll_all { header_h } else { 0.0 }) - notices_h - gap - under - if short { 6.0 } else { 12.0 }).clamp(if short { 44.0 } else { 70.0 }, 130.0)
+    } else {
+        0.0
+    };
+    let body_h = notices_h
+        + if curve.len() > 1 {
+            (if short { 14.0 } else { 28.0 }) + curve_h
+        } else {
+            0.0
+        }
+        + under
+        + 8.0;
+    let content_h = if scroll_all { header_h + body_h } else { body_h };
+    let area = Rect::new(0.0, scroll_top, SIDE, avail_h);
+    let mut at = v.side;
+    let bar = Bar::new(area, content_h, &mut at);
+    let prev_clip = pen.clip;
+    if scroll_all {
+        pen.clip = area;
+        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+    }
+    let dy = if scroll_all { -at.offset() } else { 0.0 };
+    // the user's layout (2026-12-17): what the figure is, small, on top; the figure with its word beside it; WG偏心率
+    // under them. A battle from the history keeps the forecast and is named by how it ended.
+    let title = if loading {
+        None
+    } else if unforecast(m) {
+        Some("军团战")
+    } else if live_p(m) {
+        Some(LIVE)
+    } else if opening_mm.is_some() {
+        Some(OPENING)
+    } else {
+        display_chance_now(m, use_j04).map(|_| FORECAST)
+    };
+    let live_anchor = m.frame.as_ref().and_then(|f| f.own.as_ref()).filter(|_| !loading && !unforecast(m) && live_p(m) && !m.ended && m.past.is_none()).map(|o| lean_score(o.without));
+    let mut title_room = right - x;
+    let mut live_anchor_rect = None;
+    if let Some((score, lean_side)) = &live_anchor {
+        let anchor_text = crate::lang::fmt("开局分房 {}", &[score]);
+        let anchor_ink = (12.0, 600, pill(*lean_side));
+        let aw = pen.wide(&anchor_text, anchor_ink) + 12.0;
+        let pill_rect = Rect::new(right - aw, 18.0 + dy, aw, 20.0);
+        pen.fill(pill_rect.x, pill_rect.y, pill_rect.w, pill_rect.h, 4.0, Color { a: 0.36, ..PANE });
+        pen.put(&anchor_text, right - 6.0, pill_rect.y + base(pill_rect.h, 12.0), Align::Right, anchor_ink);
+        live_anchor_rect = Some(pill_rect);
+        title_room = (pill_rect.x - 6.0 - x).max(0.0);
+    }
+    if let Some(title) = title {
+        pen.ell(title, x, 16.0 + dy + base(24.0, 16.0), title_room, Align::Left, plain(16.0));
+    }
+    let big = if loading { format!("{}/{all}", all - left) } else { figure(m, use_j04) };
+    // the word takes what the figure leaves, down to 18 (胜券在握), then the figure gets smaller
+    let (gap, line) = (14.0, 40.0 + dy + base(74.0, 66.0));
+    let wide = pen.width(&big, white(66.0));
+    let word = (27.0 * (right - x - gap - wide) / pen.width(text, white(27.0))).clamp(18.0, 27.0);
+    let room = right - x - gap - pen.width(text, white(word));
+    let size = (66.0 * room / wide).min(66.0);
+    pen.styled(&big, x, line, Align::Left, white(size), TextStyle { spacing: -size / 100.0, ..Default::default() });
+    pen.text(text, right, line, Align::Right, white(word));
+    if !loading && (opening_mm.is_some() || display_chance_now(m, use_j04).is_some() || unforecast(m)) {
+        let tip = if unforecast(m) {
+            "clan"
+        } else if m.past.is_some() {
+            "chance_past"
+        } else if live_p(m) {
+            "chance"
+        } else if opening_mm.is_some() {
+            "without"
+        } else {
+            "forecast"
+        };
+        pen.tip(Rect::new(0.0, 16.0 + dy, SIDE, 98.0), tip);
+    }
+    if let Some(r) = live_anchor_rect {
+        pen.tip(r, "without");
+    }
+    // Dark strip underneath: forecast win chance during opening (< 2:00), WG偏心率 otherwise (e.g. past battle with `own`)
+    if let Some((key_label, score, strip_side, word, pts, tip)) = &strip {
+        let (top, h) = (118.0 + dy, 30.0);
+        let opposes = *strip_side != Side::Even && *strip_side != side;
+        let emph = *strip_side != Side::Even && (opposes || *pts >= 40.0);
+        pen.fill(x, top, right - x, h, 6.0, Color { a: if emph { 0.54 } else { 0.40 }, ..PANE });
+        if emph {
+            let bar_color = match strip_side {
+                Side::Enemy => Color::hex(0xff6b63, 1.0),
+                Side::Ally => Color::hex(0x5be39b, 1.0),
+                Side::Even => pill(Side::Even),
+            };
+            pen.fill(x, top, 3.5, h, 2.0, bar_color);
+        }
+        let (key, num) = ((14.0, 400, Color { a: 0.85, ..WHITE }), (20.0, 700, pill(*strip_side)));
+        let kx = x + 10.0;
+        let kw = pen.width(key_label, key);
+        let nw = pen.width(score, num);
+        pen.text(key_label, kx, top + base(h, 20.0), Align::Left, key);
+        pen.text(score, kx + kw + 5.0, top + base(h, 20.0), Align::Left, num);
+        let word_ink = if emph { (14.5, 600, pill(*strip_side)) } else { (15.0, 400, WHITE) };
+        let word_room = (right - 8.0 - (kx + kw + 5.0 + nw + 6.0)).max(0.0);
+        pen.ell(word, right - 8.0, top + base(h, 20.0), word_room, Align::Right, word_ink);
+        pen.tip(Rect::new(x, top, right - x, h), tip);
+    }
+    if !scroll_all {
+        pen.clip = area;
+        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+    }
+    let mut y = if scroll_all { header_h + dy } else { scroll_top - at.offset() };
     // the models know random battles only (user, 2026-12-14: "排位可以记录，但是提示排位为未开发功能，可能不准")
     if b.mode == "ranked" {
         pen.text("排位为未开发功能，可能不准", x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
@@ -467,21 +868,14 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         pen.tip(Rect::new(x, y + 4.0, right - x, 26.5), "clan");
         y += 30.5;
     }
-    let curve = thin(&m.curve);
     // a past battle is drawn over its whole length, so a recording that started late or broke off leaves that part empty
-    let stop = curve.last().map_or(0.0, |c| c.0);
-    let end = m.past.and_then(|p| p.1).unwrap_or(0.0).max(stop).max(1.0);
     if curve.len() > 1 {
-        y += if short { 22.0 } else { 28.0 };
-        let broke_off = end - stop > 15.0;
-        let under = lines.iter().map(|l| line_height(&l.3, l.4)).sum::<f32>() + if broke_off { 30.5 } else { 0.0 } + if risk.is_some() { 30.5 } else { 0.0 };
-        let room = foot - if short { 12.0 } else { 18.0 } - under - y;
-        let h = room.clamp(if short { 48.0 } else { 70.0 }, 130.0);
+        y += if short { 14.0 } else { 28.0 };
         pen.section("curve");
-        draw_curve(pen, &curve, end, Rect::new(x, y, right - x, h), &told(&m.swings, usize::MAX).0, ground(side));
-        pen.tip(Rect::new(x, y, right - x, h), "curve");
+        draw_curve(pen, &curve, end, Rect::new(x, y, right - x, curve_h), &told(&m.swings, usize::MAX).0, ground(side), j04_curve);
+        pen.tip(Rect::new(x, y, right - x, curve_h), "curve");
         pen.section("side-low");
-        y += h;
+        y += curve_h;
         if broke_off {
             pen.text(&format!("止于 {}", mmss(stop)), x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
             y += 30.5;
@@ -495,7 +889,8 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
         y += 30.5;
     }
     for (label, aside, (figure, color), small, full, tip) in &lines {
-        let line = y + 14.0 + base(31.2, 26.0);
+        let gap_top = if short { 8.0 } else { 14.0 };
+        let line = y + gap_top + base(31.2, 26.0);
         pen.text(label, x, line, Align::Left, plain(18.0));
         // the small print takes what the figure leaves: "Goal 120k" and "目安 12.0万" are longer than "要打 12.0万"
         let from = x + pen.width(label, plain(18.0)) + 10.0;
@@ -506,17 +901,33 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
             pen.text(aside, from, line, Align::Left, plain(size));
         }
         pen.text(figure, right, line, Align::Right, (24.0, 600, *color));
-        pen.text(small, right, y + 46.6 + base(22.5, 15.0), Align::Right, plain(15.0));
         if let Some(full) = full {
-            let room = right - x - if small.is_empty() { 0.0 } else { pen.width(small, plain(15.0)) + 10.0 };
-            pen.fill(x, y + 55.0, room, 6.0, 3.0, Color { a: 0.28, ..WHITE });
+            let room = right - x;
+            let bar_y = y + if short { 42.0 } else { 52.0 };
+            pen.fill(x, bar_y, room, 6.0, 3.0, Color { a: 0.28, ..WHITE });
             if *full > 0.0 {
-                pen.fill(x, y + 55.0, (room * full).max(6.0), 6.0, 3.0, *color);
+                pen.fill(x, bar_y, (room * full).max(6.0), 6.0, 3.0, *color);
             }
+            if !small.is_empty() {
+                let sub_y = y + if short { 53.0 } else { 64.0 };
+                pen.text(small, right, sub_y + base(22.5, 15.0), Align::Right, plain(15.0));
+            }
+        } else if !small.is_empty() {
+            let sub_y = y + if short { 36.0 } else { 46.6 };
+            pen.text(small, right, sub_y + base(22.5, 15.0), Align::Right, plain(15.0));
         }
         let next = y + line_height(small, *full);
-        pen.tip(Rect::new(x, y + 10.0, right - x, next - y - 8.0), tip);
+        let tip_top = (y + 6.0).max(area.y);
+        let tip_bot = next.min(area.bottom());
+        if tip_bot - tip_top >= 4.0 {
+            pen.tip(Rect::new(x, tip_top, right - x, tip_bot - tip_top), tip);
+        }
         y = next;
+    }
+    pen.item(Kind::PopClip);
+    pen.clip = prev_clip;
+    if let Some(sb) = &bar {
+        pen.bar(sb, &at, Hit::SideBar, Color { a: 0.45, ..WHITE });
     }
     let (cx, cy, align) = if beside { (right, foot, Align::Right) } else { (x, foot + 27.0, Align::Left) };
     pen.ell(&map, x, foot + base(27.0, 18.0), right - x, Align::Left, plain(18.0));
@@ -524,19 +935,242 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, bottom: f32, fx: Fx) {
     if m.p().is_some() {
         pen.tip(Rect::new(x, foot, right - x, cy + 27.0 - foot), "clock");
     }
+    bar
+}
+
+/// Linearly interpolates `curve`'s probability at `sec`, or `None` outside its drawn span.
+fn curve_at(curve: &[(f64, f64)], sec: f64) -> Option<f64> {
+    let w = curve.windows(2).find(|w| w[0].0 <= sec && sec <= w[1].0)?;
+    if w[1].0 <= w[0].0 {
+        return Some(w[1].1);
+    }
+    let t = (sec - w[0].0) / (w[1].0 - w[0].0);
+    Some(w[0].1 + (w[1].1 - w[0].1) * t)
 }
 
 /// `<svg viewBox="0 -2 300 104" preserveAspectRatio="none">` in `r`, `end` seconds wide: the dashed 50% line, then the curve.
 /// A dot where the chance swung: full when it rose, hollow when it fell.
-fn draw_curve(pen: &mut Pen, curve: &[(f64, f64)], end: f64, r: Rect, swings: &[&Swing], ground: Color) {
-    let at_y = |p: f64| r.y + ((1.0 - p) * 100.0 + 2.0) as f32 / 104.0 * r.h;
+fn draw_curve(pen: &mut Pen, curve: &[(f64, f64)], end: f64, r: Rect, swings: &[&Swing], ground: Color, snap_y: bool) {
+    let at_y = |p: f64| r.y + ((1.0 - p.clamp(0.0, 1.0)) * 100.0 + 2.0) as f32 / 104.0 * r.h;
     let even = vec![(r.x, at_y(0.5)), (r.right(), at_y(0.5))];
     pen.item(Kind::Line { points: even, width: 1.0, color: Color { a: 0.35, ..WHITE }, dash: Some((4.0, 4.0)) });
     let points = curve.iter().map(|(sec, p)| (r.x + (sec / end) as f32 * r.w, at_y(*p))).collect();
     pen.item(Kind::Line { points, width: 2.5, color: WHITE, dash: None });
     for s in swings {
-        let rect = Rect::new(r.x + (s.to / end) as f32 * r.w - 3.5, at_y(s.p1) - 3.5, 7.0, 7.0);
+        if !(0.0..=end).contains(&s.to) {
+            continue;
+        }
+        let p = if snap_y {
+            let Some(p) = curve_at(curve, s.to) else { continue };
+            p
+        } else {
+            s.p1
+        };
+        if !p.is_finite() {
+            continue;
+        }
+        let rect = Rect::new(r.x + (s.to / end) as f32 * r.w - 3.5, at_y(p) - 3.5, 7.0, 7.0);
         pen.item(Kind::Fill { rect, radius: 3.5, color: if s.p1 > s.p0 { WHITE } else { ground } });
         pen.item(Kind::Border { rect, radius: 3.5, color: WHITE, width: 1.8 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::tests::{Flat, fixture, play};
+
+    fn swing(to: f64, p0: f64, p1: f64) -> Swing {
+        Swing { to, p0, p1, causes: vec![Cause { kind: "zone".into(), account: None, ally: None, zone: Some(0), owner: None, hp: None, seen: None }], score: vec![] }
+    }
+
+    #[test]
+    fn wr_m1_curve_swing_dots_snap_to_j04_curve_and_stay_in_bounds() {
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        play(&mut m);
+        m.curve = vec![(0.0, 0.50), (180.0, 0.25), (240.0, 0.20), (360.0, 0.35)];
+        m.swings = vec![
+            swing(180.0, 0.50, 0.25), // exact J04 sample: base 0.25 vs J04 0.80
+            swing(240.0, 0.25, 0.20), // midpoint between 180s (0.80) and 300s (0.60) -> 0.70
+            swing(350.0, 0.20, 0.35), // beyond J04 curve end (300s) -> must be skipped
+            swing(-10.0, 0.50, 0.40), // negative sec -> must be skipped
+        ];
+        m.joint = Some(JointDisplay {
+            rev: 1,
+            active: true,
+            p: Some(0.60),
+            opening: Some(0.50),
+            curve: vec![(0, 0, 0.50), (180, 100, 0.80), (300, 200, 0.60)],
+            ..Default::default()
+        });
+        let v = View { tab: Tab::Focus, size: (1060.0, PAGE_H), ..Default::default() };
+        let p = super::super::page(&m, &Lists::default(), &v, &Flat);
+        let r = p.tips.iter().find_map(|(rect, key)| (*key == "curve").then_some(*rect)).expect("curve rect");
+        let at_y = |prob: f64| r.y + ((1.0 - prob) * 100.0 + 2.0) as f32 / 104.0 * r.h;
+        let dots: Vec<(f32, f32)> = p
+            .scene
+            .items
+            .iter()
+            .filter_map(|i| match i.kind {
+                Kind::Border { rect, .. } if i.id.0 == "curve" => Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 2, "out-of-bounds swings must be skipped: {dots:?}");
+        for &(cx, cy) in &dots {
+            assert!(cx >= r.x - 0.5 && cx <= r.right() + 0.5 && cy >= r.y - 0.5 && cy <= r.bottom() + 0.5, "dot ({cx}, {cy}) outside curve rect {r:?}");
+        }
+        assert!((dots[0].1 - at_y(0.80)).abs() < 0.5, "dot 0 must snap to J04 0.80 ({}), got {}", at_y(0.80), dots[0].1);
+        assert!((dots[1].1 - at_y(0.70)).abs() < 0.5, "dot 1 must interpolate J04 0.70 ({}), got {}", at_y(0.70), dots[1].1);
+
+        // J04 curve starting late at 120s must not plot an earlier swing at 60s
+        m.joint.as_mut().unwrap().curve = vec![(120, 0, 0.60), (240, 100, 0.80)];
+        m.swings = vec![swing(60.0, 0.50, 0.40), swing(180.0, 0.40, 0.55)];
+        let p_late = super::super::page(&m, &Lists::default(), &v, &Flat);
+        let late_dots: Vec<_> = p_late.scene.items.iter().filter(|i| i.id.0 == "curve" && matches!(i.kind, Kind::Border { .. })).collect();
+        assert_eq!(late_dots.len(), 1, "swing before J04 curve start must be skipped");
+
+        // Non-J04 mode must still clamp/skip swings outside [0, end] while keeping base p1 for in-bounds dots
+        m.joint = None;
+        m.curve = vec![(0.0, 0.50), (200.0, 0.60)];
+        m.swings = vec![swing(-5.0, 0.50, 0.45), swing(150.0, 0.50, 0.75), swing(260.0, 0.75, 0.85)];
+        let p_base = super::super::page(&m, &Lists::default(), &v, &Flat);
+        let r_base = p_base.tips.iter().find_map(|(rect, key)| (*key == "curve").then_some(*rect)).expect("base curve rect");
+        let base_at_y = |prob: f64| r_base.y + ((1.0 - prob) * 100.0 + 2.0) as f32 / 104.0 * r_base.h;
+        let base_dots: Vec<(f32, f32)> = p_base
+            .scene
+            .items
+            .iter()
+            .filter_map(|i| match i.kind {
+                Kind::Border { rect, .. } if i.id.0 == "curve" => Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(base_dots.len(), 1, "non-J04 out-of-bounds swings must be skipped: {base_dots:?}");
+        assert!((base_dots[0].1 - base_at_y(0.75)).abs() < 0.5, "non-J04 in-bounds dot must keep s.p1");
+    }
+
+    fn page_texts(p: &Page) -> Vec<&str> {
+        p.scene
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                Kind::Text { text, .. } | Kind::Styled { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wr_l1_ended_before_two_minutes_keeps_forecast_title_lean_and_figure_consistent() {
+        let texts = page_texts;
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        play(&mut m);
+        let f = m.frame.as_mut().unwrap();
+        (f.sec, f.p, f.own) = (
+            Some(60.0),
+            Some(0.42),
+            Some(Own { with: 0.58, without: 0.38, target: 1e5, dealt: 0.0, division: false, even: Some(1.5e5), sure: None, credit: 0.0 }),
+        );
+        m.pre = Some(0.58);
+        m.ended = true;
+        m.joint = Some(JointDisplay { rev: 1, active: true, opening: Some(0.64), p: Some(0.81), ..Default::default() });
+
+        let wide = View { tab: Tab::Focus, size: (1060.0, PAGE_H), ..Default::default() };
+        let narrow = View { tab: Tab::Focus, size: (840.0, PAGE_H), ..Default::default() };
+        let small_v = View { size: MINI, ..Default::default() };
+
+        // J04 active, ended before 2:00: headline, title, lean, tooltip all stay on opening forecast (64%)
+        let p = super::super::page(&m, &Lists::default(), &wide, &Flat);
+        let t = texts(&p);
+        assert!(["开局预判胜率", "64%", "已结束", "分房", "−24"].iter().all(|w| t.contains(w)), "{t:?}");
+        assert!(!t.contains(&"81%") && !t.contains(&"实时胜率"), "must not mix J04 live p into forecast header: {t:?}");
+        assert!(p.tips.iter().any(|(_, k)| *k == "forecast") && !p.tips.iter().any(|(_, k)| *k == "chance"), "{:?}", p.tips);
+        let pc = super::super::page(&m, &Lists::default(), &narrow, &Flat);
+        let tc = texts(&pc);
+        assert!(["64%", "已结束", "分房", "−24"].iter().all(|w| tc.contains(w)) && !tc.contains(&"81%"), "{tc:?}");
+        let pm = mini(&m, &small_v, &Flat);
+        let tm = texts(&pm);
+        assert!(tm.contains(&"64%") && tm.contains(&"已结束") && !tm.contains(&"81%"), "{tm:?}");
+
+        // J04 inactive, ended before 2:00: headline stays on base forecast (58%), not frame.p (42%)
+        m.joint = None;
+        let p_base = super::super::page(&m, &Lists::default(), &wide, &Flat);
+        let tb = texts(&p_base);
+        assert!(["开局预判胜率", "58%", "已结束", "分房", "−24"].iter().all(|w| tb.contains(w)) && !tb.contains(&"42%"), "{tb:?}");
+        assert!(p_base.tips.iter().any(|(_, k)| *k == "forecast"), "{:?}", p_base.tips);
+        let pbc = super::super::page(&m, &Lists::default(), &narrow, &Flat);
+        let tbc = texts(&pbc);
+        assert!(["58%", "已结束", "分房", "−24"].iter().all(|w| tbc.contains(w)) && !tbc.contains(&"42%"), "{tbc:?}");
+
+        // Ended at >= 2:00 with J04 active: headline, title, lean, tooltip switch together to live (81%)
+        m.frame.as_mut().unwrap().sec = Some(180.0);
+        m.joint = Some(JointDisplay { rev: 1, active: true, opening: Some(0.64), p: Some(0.81), ..Default::default() });
+        let p_live = super::super::page(&m, &Lists::default(), &wide, &Flat);
+        let tl = texts(&p_live);
+        assert!(["实时胜率", "81%", "已结束"].iter().all(|w| tl.contains(w)), "{tl:?}");
+        assert!(!tl.contains(&"开局预判胜率") && !tl.contains(&"64%") && !tl.contains(&"分房"), "{tl:?}");
+        assert!(p_live.tips.iter().any(|(_, k)| *k == "chance") && !p_live.tips.iter().any(|(_, k)| *k == "forecast"), "{:?}", p_live.tips);
+    }
+
+    #[test]
+    fn wr_l2_mini_mates_show_d19_estimate_when_not_exact() {
+        use radar_core::live::divisions as div;
+
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        play(&mut m);
+        let id = |p: &Player| -> i64 { p.account_id.as_ref().unwrap().parse().unwrap() };
+        let allies = &m.battle.as_ref().unwrap().allies.players;
+        let me_id = id(allies.iter().find(|p| p.is_self).unwrap());
+        let mut others = allies.iter().filter(|p| !p.is_self);
+        let (mate1_id, mate2_id) = (id(others.next().unwrap()), id(others.next().unwrap()));
+        m.frame.as_mut().unwrap().divisions =
+            vec![div::Division { ally: true, accounts: vec![me_id, mate1_id, mate2_id], points: 8.0, record: None, kind: div::Kind::Plain, core: None }];
+        m.did = vec![
+            PlayerNow { account: mate1_id, damage: 5_000.0, exact: false, band: Some(0), ..Default::default() },
+            PlayerNow { account: mate2_id, damage: 81_000.0, exact: true, band: Some(5), ..Default::default() },
+        ];
+        m.joint = Some(JointDisplay {
+            rev: 1,
+            active: true,
+            p: Some(0.60),
+            opening: Some(0.55),
+            damage_est: vec![(mate1_id, 42_000), (mate2_id, 99_000)],
+            ..Default::default()
+        });
+        let bands = [Some(Band::Mate1), Some(Band::Mate2), None, None, None, None];
+        let view_for = |lang| View { size: mini_size(&bands), prefs: Prefs { lang, mini: bands, ..Default::default() }, ..Default::default() };
+
+        // Zh: !exact mate uses D19 估4.2w without red observed-damage pill; exact mate keeps 8.1w
+        let p_zh = mini(&m, &view_for(Lang::Zh), &Flat);
+        let t_zh = page_texts(&p_zh);
+        assert!(t_zh.contains(&"估4.2w") && !t_zh.contains(&"0.5w+"), "non-exact mate must show D19 estimate: {t_zh:?}");
+        assert!(t_zh.contains(&"8.1w") && !t_zh.contains(&"估9.9w"), "exact mate must stay unchanged: {t_zh:?}");
+        let red_pill = p_zh.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == Color::hex(BANDS[0], 1.0) && rect.w == 62.0));
+        assert!(!red_pill, "D19 estimate must not wear observed-damage band pill");
+
+        // En and Ja: use ~42k (no Chinese 估 or w), exact mate keeps 81k
+        for lang in [Lang::En, Lang::Ja] {
+            let p_l = mini(&m, &view_for(lang), &Flat);
+            let t_l = page_texts(&p_l);
+            assert!(t_l.contains(&"~42k") && !t_l.contains(&"估4.2w") && !t_l.contains(&"5k+"), "{lang:?}: {t_l:?}");
+            assert!(t_l.contains(&"81k") && !t_l.contains(&"~99k"), "{lang:?}: {t_l:?}");
+        }
+
+        // Sunk !exact mate keeps SUNK pill with D19 estimate text
+        m.did[0].sunk = Some(240.0);
+        let p_sunk = mini(&m, &view_for(Lang::Zh), &Flat);
+        let t_sunk = page_texts(&p_sunk);
+        assert!(t_sunk.contains(&"估4.2w") && !t_sunk.contains(&"0.5w+"), "sunk !exact mate must show D19 estimate: {t_sunk:?}");
+        assert!(p_sunk.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == roster::SUNK && rect.w == 62.0)));
+
+        // Stopping D19 falls back immediately to observed damage
+        m.did[0].sunk = None;
+        m.joint.as_mut().unwrap().d19_stop = Some("boundary".into());
+        let p_stop = mini(&m, &view_for(Lang::Zh), &Flat);
+        let t_stop = page_texts(&p_stop);
+        assert!(t_stop.contains(&"0.5w+") && !t_stop.contains(&"估4.2w"), "stopped D19 must fall back to observed damage: {t_stop:?}");
+
+        crate::lang::set(Lang::Zh);
     }
 }

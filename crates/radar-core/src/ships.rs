@@ -7,6 +7,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogShip {
@@ -18,7 +20,7 @@ pub struct CatalogShip {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ship {
     pub id: String,
     pub name: String,
@@ -42,7 +44,7 @@ struct CatalogFile {
 
 #[derive(Clone)]
 pub struct Catalog {
-    ships: HashMap<String, CatalogShip>,
+    ships: Arc<HashMap<String, CatalogShip>>,
     cache_file: Option<PathBuf>,
     /// Lesta's table lies on top (`load_for`): no encyclopedia lookups, nothing saved.
     lesta: bool,
@@ -50,10 +52,10 @@ pub struct Catalog {
     learned: HashSet<String>,
     /// How strong each ship is among its tier and class (`shiptool`), by the ships known when the catalogue was read:
     /// a ship learned later has none until the next battle.
-    strength: std::sync::Arc<crate::shiptool::Strength>,
-    strength_table: std::sync::Arc<crate::shiptool::Table>,
+    strength: Arc<crate::shiptool::Strength>,
+    strength_table: Arc<crate::shiptool::Table>,
     /// The ships still in testing (`testing_of`): the last whole encyclopedia's, else the bundled list.
-    testing: HashSet<String>,
+    testing: Arc<HashSet<String>>,
 }
 
 /// experimental ships and Schlieffen (co-op only), by the game's own groups on 2026-12-17.
@@ -63,8 +65,9 @@ const NOT_IN_TESTING: [&str; 7] = ["3531519984", "3540989648", "3550394096", "35
 /// `ships-extra.json` and `ships-testing.json`.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn bundled_testing() -> HashSet<String> {
-    serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json")
+fn bundled_testing() -> Arc<HashSet<String>> {
+    static BUNDLED: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+    Arc::clone(BUNDLED.get_or_init(|| Arc::new(serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json"))))
 }
 
 /// Single-ship testing check (`fill_missing`): `has_demo_profile`, or `demoWithoutStatsPrem` (neither premium nor
@@ -121,12 +124,37 @@ fn testing_file(cache_file: Option<&PathBuf>) -> Option<PathBuf> {
     cache_file.map(|p| p.with_file_name("ships-testing.json"))
 }
 
-fn bundled_wg() -> HashMap<String, CatalogShip> {
-    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships.json")).expect("bundled ships.json").ships
+fn bundled_wg() -> &'static HashMap<String, CatalogShip> {
+    static BUNDLED: OnceLock<HashMap<String, CatalogShip>> = OnceLock::new();
+    BUNDLED.get_or_init(|| serde_json::from_str::<CatalogFile>(include_str!("../resources/ships.json")).expect("bundled ships.json").ships)
 }
 
-fn bundled_lesta() -> HashMap<String, CatalogShip> {
-    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-lesta.json")).expect("bundled ships-lesta.json").ships
+fn bundled_lesta() -> &'static HashMap<String, CatalogShip> {
+    static BUNDLED: OnceLock<HashMap<String, CatalogShip>> = OnceLock::new();
+    BUNDLED.get_or_init(|| serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-lesta.json")).expect("bundled ships-lesta.json").ships)
+}
+
+type FileStamp = Option<(u64, Option<SystemTime>)>;
+type BaseKey = (Option<PathBuf>, bool, bool);
+struct CachedBase {
+    stamps: (FileStamp, FileStamp, FileStamp),
+    ships: Arc<HashMap<String, CatalogShip>>,
+    strength: Arc<crate::shiptool::Strength>,
+    strength_table: Arc<crate::shiptool::Table>,
+    testing: Arc<HashSet<String>>,
+}
+
+static BASE_CACHE: OnceLock<Mutex<HashMap<BaseKey, CachedBase>>> = OnceLock::new();
+
+fn file_stamp(path: Option<&PathBuf>) -> FileStamp {
+    let m = std::fs::metadata(path?).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+fn invalidate_base_cache(cache_file: &PathBuf) {
+    if let Some(cache) = BASE_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _), _| p.as_ref() != Some(cache_file));
+    }
 }
 
 impl Catalog {
@@ -158,19 +186,42 @@ impl Catalog {
     /// `cache_file` keeps ships fetched from the encyclopedia between runs. Both realms' ships, WG's where an id is
     /// both's: for what has no battle to tell the realm by (the models' kept seats, tests).
     pub fn load(cache_file: Option<PathBuf>) -> Self {
-        let mut ships = bundled_lesta();
-        ships.extend(bundled_wg());
-        Self::finish_load(ships, cache_file, false)
+        Self::load_cached(cache_file, true, false)
     }
 
     /// The table of one realm: WG's (with what the encyclopedia added, `ships-extra.json`), and for a battle of Lesta's
     /// client (`Arena::lesta`) Lesta's on top of it, where the same id can be another ship (3340711376: WG's Rodina
     /// Golden, tier 10; Lesta's Nesokrushimy, tier 11).
     pub fn load_for(cache_file: Option<PathBuf>, lesta: bool) -> Self {
-        Self::finish_load(bundled_wg(), cache_file, lesta)
+        Self::load_cached(cache_file, false, lesta)
     }
 
-    fn finish_load(mut ships: HashMap<String, CatalogShip>, cache_file: Option<PathBuf>, lesta: bool) -> Self {
+    fn load_cached(cache_file: Option<PathBuf>, both_realms: bool, lesta: bool) -> Self {
+        let test_path = testing_file(cache_file.as_ref());
+        let st_path = cache_file.as_deref().and_then(|p| p.parent()).map(crate::shiptool::file);
+        let stamps = (file_stamp(cache_file.as_ref()), file_stamp(test_path.as_ref()), file_stamp(st_path.as_ref()));
+        let key = (cache_file.clone(), both_realms, lesta);
+        let cache = BASE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            if hit.stamps == stamps {
+                return Self {
+                    ships: Arc::clone(&hit.ships),
+                    cache_file,
+                    lesta,
+                    learned: HashSet::new(),
+                    strength: Arc::clone(&hit.strength),
+                    strength_table: Arc::clone(&hit.strength_table),
+                    testing: Arc::clone(&hit.testing),
+                };
+            }
+        }
+        let mut ships = if both_realms {
+            let mut m = bundled_lesta().clone();
+            m.extend(bundled_wg().iter().map(|(k, v)| (k.clone(), v.clone())));
+            m
+        } else {
+            bundled_wg().clone()
+        };
         if let Some(extra) = cache_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
             if let Ok(extra) = serde_json::from_str::<HashMap<String, CatalogShip>>(&extra) {
                 ships.extend(extra);
@@ -178,16 +229,23 @@ impl Catalog {
         }
         // over what the encyclopedia (WG's) gave: an id of both realms is Lesta's ship in Lesta's battles
         if lesta {
-            ships.extend(bundled_lesta());
+            ships.extend(bundled_lesta().iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         // ShipTool's table lies beside the catalogue file (`shiptool::refresh` puts it there); without one, the built-in
-        let table = crate::shiptool::load(cache_file.as_deref().and_then(|p| p.parent()).map(crate::shiptool::file).as_deref());
-        let strength = crate::shiptool::strength(&table, |id| ships.get(id).map(|s| (s.tier, s.kind.clone())));
-        let testing = testing_file(cache_file.as_ref())
+        let table = Arc::new(crate::shiptool::load(st_path.as_deref()));
+        let strength = Arc::new(crate::shiptool::strength(&table, |id| ships.get(id).map(|s| (s.tier, s.kind.clone()))));
+        let testing = test_path
+            .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
+            .map(Arc::new)
             .unwrap_or_else(bundled_testing);
-        Self { ships, cache_file, lesta, learned: HashSet::new(), strength: std::sync::Arc::new(strength), strength_table: std::sync::Arc::new(table), testing }
+        let ships = Arc::new(ships);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            CachedBase { stamps, ships: Arc::clone(&ships), strength: Arc::clone(&strength), strength_table: Arc::clone(&table), testing: Arc::clone(&testing) },
+        );
+        Self { ships, cache_file, lesta, learned: HashSet::new(), strength, strength_table: table, testing }
     }
 
     /// A ship no table has (a test ship from a test client, or one the encyclopedia has not got yet) or one in testing.
@@ -238,7 +296,7 @@ impl Catalog {
             return false;
         }
         let Some(ship) = parse_ship(s) else { return false };
-        self.ships.insert(id.into(), ship);
+        Arc::make_mut(&mut self.ships).insert(id.into(), ship);
         self.learned.insert(id.into());
         true
     }
@@ -268,11 +326,11 @@ impl Catalog {
         // NDA test ship known without its testing flag.
         if !flagged.is_empty() {
             self.merge_testing(&flagged)?;
-            self.testing.extend(flagged);
+            Arc::make_mut(&mut self.testing).extend(flagged);
         }
         if !fetched.is_empty() {
             self.learned.extend(fetched.iter().map(|(id, _)| id.clone()));
-            self.ships.extend(fetched);
+            Arc::make_mut(&mut self.ships).extend(fetched);
             self.save()?;
         }
         Ok(())
@@ -282,11 +340,14 @@ impl Catalog {
     fn merge_testing(&self, flagged: &[String]) -> Result<()> {
         if let Some(path) = testing_file(self.cache_file.as_ref()) {
             let _held = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-            let mut on_disk: HashSet<String> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(bundled_testing);
+            let mut on_disk: HashSet<String> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| (*bundled_testing()).clone());
             on_disk.extend(flagged.iter().cloned());
             let mut ids: Vec<&String> = on_disk.iter().collect();
             ids.sort();
             crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
+            if let Some(cf) = &self.cache_file {
+                invalidate_base_cache(cf);
+            }
         }
         Ok(())
     }
@@ -298,6 +359,9 @@ impl Catalog {
             let mut ids: Vec<&String> = testing.iter().collect();
             ids.sort();
             crate::cache::replace(&path, serde_json::to_vec(&ids)?)?;
+            if let Some(cf) = &self.cache_file {
+                invalidate_base_cache(cf);
+            }
         }
         Ok(())
     }
@@ -321,7 +385,7 @@ impl Catalog {
         // a season has some tens; hundreds mean the answer lost its flags, and would keep the player's own battles out
         anyhow::ensure!(testing.len() <= 200, "测试船名单算出 {} 条，不像真的，没换", testing.len());
         self.replace_testing(&testing)?;
-        self.testing = testing;
+        self.testing = Arc::new(testing);
         for (id, ship) in &all {
             added += self.take(id, ship) as usize;
         }
@@ -337,7 +401,11 @@ impl Catalog {
         let _held = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut extra: HashMap<String, CatalogShip> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         extra.extend(self.learned.iter().filter_map(|id| self.ships.get(id).map(|ship| (id.clone(), ship.clone()))));
-        Ok(crate::cache::replace(path, serde_json::to_vec_pretty(&extra)?)?)
+        let res = crate::cache::replace(path, serde_json::to_vec_pretty(&extra)?);
+        if res.is_ok() {
+            invalidate_base_cache(path);
+        }
+        Ok(res?)
     }
 }
 
@@ -435,8 +503,8 @@ mod tests {
             (Duration::ZERO, Some(serde_json::json!({"status": "ok", "meta": {"page_total": 1}, "data": { (NOT_IN_TESTING[0]): ship }})))
         }));
         let mut catalog = Catalog::load(Some(file.clone()));
-        catalog.ships.remove(NOT_IN_TESTING[0]);
-        catalog.testing.remove(NOT_IN_TESTING[0]);
+        Arc::make_mut(&mut catalog.ships).remove(NOT_IN_TESTING[0]);
+        Arc::make_mut(&mut catalog.testing).remove(NOT_IN_TESTING[0]);
         tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(catalog.fill_missing(&http, Region::Asia, &[NOT_IN_TESTING[0].to_string()])).unwrap();
         let got = [catalog.is_test(NOT_IN_TESTING[0]), Catalog::load(Some(file)).is_test(NOT_IN_TESTING[0])];
         let _ = std::fs::remove_dir_all(&dir);

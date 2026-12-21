@@ -8,8 +8,8 @@ use crate::expected::Expected;
 const LOW_DR: f64 = 0.5;
 /// Rank 1..=TOP_RANK by base experience: among the best of the team.
 const TOP_RANK: u32 = 2;
-/// Rank at or past `team_n - BOTTOM_FROM_LAST`: among the worst of the team.
-const BOTTOM_FROM_LAST: i64 = 3;
+/// Bottom four by default. Ranked uses the bottom third, capped at four.
+const BOTTOM_COUNT: i64 = 4;
 /// Sunk within this many seconds.
 const INSTANT_S: f64 = 240.0;
 /// Sunk within this many seconds having done less than `SUDDEN_DR` (or with no expected values).
@@ -72,13 +72,23 @@ pub fn damage_ratio(row: &Row, e: Option<&Expected>) -> Option<f64> {
     e.filter(|e| e.damage > 0.0).map(|e| row.damage / e.damage)
 }
 
+/// How many ranks at the bottom of a team count as "bottom" (`ranked` uses the bottom third, capped at `BOTTOM_COUNT`).
+pub fn bottom_count(mode: &str, team_n: usize) -> i64 {
+    if mode == "ranked" { (team_n as i64 / 3).clamp(1, BOTTOM_COUNT) } else { BOTTOM_COUNT }
+}
+
+/// Whether 1-based `rank` is in the bottom `bottom_count(mode, team_n)` of a `team_n`-player team.
+pub fn is_bottom(mode: &str, rank: usize, team_n: usize) -> bool {
+    team_n > 0 && rank as i64 > team_n as i64 - bottom_count(mode, team_n)
+}
+
 /// The key of one battle: `draw miracle turned hard_carry carry sudden_win steamroll feast carried easy win`
 /// or `thrown tried instant sudden blame steamrolled collapse fed rigged dmg_loss helpless close loss`.
 pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
     let dr = damage_ratio(b, e);
     let low = dr.is_some_and(|d| d < LOW_DR);
     let top = b.rank <= TOP_RANK;
-    let bottom = b.rank as i64 >= b.team_n as i64 - BOTTOM_FROM_LAST;
+    let bottom = is_bottom(&b.mode, b.rank as usize, b.team_n as usize);
     let (pmin, pmax, wo) = (b.log.pmin, b.log.pmax, b.log.without);
     let below = |p: Option<f64>, x: f64| p.is_some_and(|p| p <= x);
     let above = |p: Option<f64>, x: f64| p.is_some_and(|p| p >= x);
@@ -228,6 +238,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release gate p20-7"]
+    fn audit_p20_ranked_bottom_scales_with_team_size() {
+        let mut b = row(false);
+        for (mode, size, first) in [("ranked", 6, 5), ("ranked", 7, 6), ("ranked", 12, 9), ("pvp", 6, 3), ("clan", 7, 4)] {
+            b.mode = mode.into();
+            b.team_n = size;
+            for rank in 3..=size {
+                b.rank = rank;
+                b.win = false;
+                assert_eq!(battle(&b, Some(&E)) == "fed", rank >= first, "{mode} {rank}/{size}");
+                b.win = true;
+                assert_eq!(battle(&b, Some(&E)) == "carried", rank >= first && rank > FEAST_RANK, "{mode} {rank}/{size}");
+            }
+        }
+    }
+
+    #[test]
     fn battle_rules_at_their_thresholds() {
         type Case = (&'static str, bool, fn(&mut Row));
         let cases: &[Case] = &[
@@ -342,5 +369,22 @@ mod tests {
         assert_eq!(key([0.60, 0.38, 0.38]), "rigged");
         // as wide but both ways: not rigged, whatever the mean
         assert_eq!(key([0.95, 0.05, 0.40]), "bad");
+    }
+
+    #[test]
+    fn ranked_bottom_count_uses_bottom_third() {
+        assert_eq!(bottom_count("ranked", 6), 2);
+        assert_eq!(bottom_count("ranked", 7), 2);
+        assert_eq!(bottom_count("pvp", 12), 4);
+        assert!(!is_bottom("ranked", 3, 6));
+        assert!(!is_bottom("ranked", 4, 6));
+        assert!(is_bottom("ranked", 5, 6));
+        assert!(is_bottom("ranked", 6, 6));
+        assert!(!is_bottom("ranked", 5, 7));
+        assert!(is_bottom("ranked", 6, 7));
+        assert!(is_bottom("ranked", 7, 7));
+        assert!(!is_bottom("pvp", 8, 12));
+        assert!(is_bottom("pvp", 9, 12));
+        assert!(!is_bottom("ranked", 1, 0));
     }
 }

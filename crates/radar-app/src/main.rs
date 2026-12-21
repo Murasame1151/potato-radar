@@ -1,7 +1,7 @@
 //! Desktop app, one file: a window drawn with Win32 and Direct2D (the user's own toolkit, `kit`) with
 //! `radar-cli serve` running beside it for as long as the window is open. The server is this same exe started
 //! again with `serve`; the replay definitions are built in too (build.rs), the win models are in the linked win module. The window reads the battle, the live estimate
-//! and the history from that server on 127.0.0.1:5174, so nothing else has to be started by hand.
+//! and the history on the loopback port Windows assigns to that server.
 //! `radar-app PORT` opens only the window, for the server on that port; with `RADAR_PORT` set, the window starts its
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
@@ -17,20 +17,28 @@ mod view;
 use kit::window::{self, Config};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 include!(concat!(env!("OUT_DIR"), "/defs.rs"));
 
 /// The server beside the window, while there is one, with what it was started with: `watch` starts it again so.
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
+static PORT_REPORTED: std::sync::Condvar = std::sync::Condvar::new();
+const PORT_WAIT: Duration = Duration::from_secs(15);
 /// How many times `serve` has started a server: the window's follower takes the battle afresh when it moves.
 pub static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+struct Backend {
+    process: Child,
+    // A separate slot per launch: a late reply from a stopped child cannot redirect the next one.
+    bound: Arc<OnceLock<u16>>,
+}
+
 struct Server {
     /// None when it would not start.
-    child: Option<Child>,
+    child: Option<Backend>,
     port: u16,
     game: Option<PathBuf>,
     prefs: view::Prefs,
@@ -45,14 +53,47 @@ struct Server {
 pub fn serve(port: u16, game: Option<&Path>, prefs: view::Prefs) {
     // waited for: the port has to be free for the new one
     stop();
+    let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    // Bump generation after the old child has exited and before exposing the new one so every
+    // reply that could come from the old child carries an older generation.
+    STARTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let child = start_server(port, game, prefs);
-    *SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Server { child, port, game: game.map(Path::to_path_buf), prefs, since: Instant::now(), fails: 0, due: None });
-    STARTS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    *slot = Some(Server { child, port, game: game.map(Path::to_path_buf), prefs, since: Instant::now(), fails: 0, due: None });
 }
 
 /// Whether the server the window started is running (not exited, not waiting to be started again).
 pub fn running() -> bool {
-    SERVER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.child.as_mut()).is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    SERVER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.child.as_mut()).is_some_and(|c| matches!(c.process.try_wait(), Ok(None)))
+}
+
+/// A positive positional port is for a window following an external server.
+fn server_port(port: u16) -> Option<u16> {
+    port_with_wait(port, Duration::ZERO)
+}
+
+/// Only request workers wait. The window checks readiness without waiting for the pipe or the watchdog.
+fn port_with_wait(port: u16, wait: Duration) -> Option<u16> {
+    if port != 0 {
+        return Some(port);
+    }
+    let mut server = if wait.is_zero() {
+        SERVER.try_lock().ok()?
+    } else {
+        let slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        PORT_REPORTED.wait_timeout_while(slot, wait, |s| {
+            s.as_ref().and_then(|s| s.child.as_ref()).is_some_and(|c| c.bound.get().is_none())
+        }).unwrap_or_else(|e| e.into_inner()).0
+    };
+    let child = server.as_mut()?.child.as_mut()?;
+    let port = *child.bound.get()?;
+    (port != 0 && matches!(child.process.try_wait(), Ok(None))).then_some(port)
+}
+
+fn report_port(bound: &OnceLock<u16>, port: u16) {
+    // Hold the same lock as the predicate above so a report cannot race the start of the wait.
+    let _slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = bound.set(port);
+    PORT_REPORTED.notify_all();
 }
 
 /// After a server that ran for `ran` exited, with `fails` such exits before it: the count now, and how long till it
@@ -72,12 +113,12 @@ fn watch() {
         let Some(s) = slot.as_mut() else { continue };
         if let Some(due) = s.due {
             if Instant::now() >= due {
+                STARTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 (s.child, s.since, s.due) = (start_server(s.port, s.game.as_deref(), s.prefs), Instant::now(), None);
-                STARTS.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             continue;
         }
-        let code = match s.child.as_mut().map(Child::try_wait) {
+        let code = match s.child.as_mut().map(|c| c.process.try_wait()) {
             Some(Ok(None) | Err(_)) => continue,
             Some(Ok(Some(status))) => status.code().map_or("无".into(), |c| c.to_string()),
             None => "没起来".into(),
@@ -98,14 +139,16 @@ pub fn friends_mod(game: &Path, on: bool) -> std::io::Result<()> {
 /// Stops the server and waits until it is gone.
 pub fn stop() {
     if let Some(mut old) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take().and_then(|s| s.child) {
-        let _ = old.kill();
-        let _ = old.wait();
+        PORT_REPORTED.notify_all();
+        let _ = old.process.kill();
+        let _ = old.process.wait();
     }
 }
 
 /// This exe as `radar-cli serve`; None when it will not start (the window then keeps waiting for a battle).
-fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Child> {
+fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Backend> {
     let mut cmd = Command::new(std::env::current_exe().ok()?);
+    let port = std::env::var("RADAR_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(port);
     cmd.args(["serve", "--karma", "--yuyuko", "--port", &port.to_string(), "--model", prefs.model.arg()]);
     if prefs.personal {
         cmd.arg("--personal");
@@ -128,7 +171,21 @@ fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Ch
     if let Some(log) = server_log(&radar_core::data::dir()) {
         cmd.stderr(log);
     }
-    cmd.spawn().ok()
+    launch(&mut cmd).ok()
+}
+
+fn launch(cmd: &mut Command) -> std::io::Result<Backend> {
+    use std::io::{BufRead, BufReader};
+    let mut process = cmd.env("RADAR_REPORT_PORT", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let pipe = process.stdout.take().expect("piped stdout");
+    let bound = Arc::new(OnceLock::new());
+    let ready = bound.clone();
+    // Game discovery may take a while. Never wait for the child on the window thread.
+    std::thread::spawn(move || {
+        let port = BufReader::new(pipe).lines().next().and_then(Result::ok).and_then(|s| s.parse().ok());
+        report_port(&ready, port.unwrap_or(0));
+    });
+    Ok(Backend { process, bound })
 }
 
 /// `dir`\serve.log, to take what the server reports (each battle's timings, lookups that failed): without a console
@@ -178,7 +235,7 @@ fn main() {
         return;
     }
     let given: Option<u16> = arg.and_then(|a| a.parse().ok());
-    let port = given.or_else(|| std::env::var("RADAR_PORT").ok()?.parse().ok()).unwrap_or(5174);
+    let port = given.unwrap_or(radar_cli::DEFAULT_PORT);
     let config = Config { title: "海猴通鉴", class: "PotatoRadar", size: app::SIZE, min: app::MIN, icon: Some(1) };
     // the window starts its own server (Radar::new) unless it was given one
     // what an update left behind: the program this one replaced
@@ -189,9 +246,7 @@ fn main() {
         std::thread::spawn(watch);
     }
     let closed = window::run(config, |start| app::Radar::new(port, given.is_none(), start));
-    if let Some(mut child) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take().and_then(|s| s.child) {
-        let _ = child.kill();
-    }
+    stop();
     closed.expect("窗口打不开");
 }
 

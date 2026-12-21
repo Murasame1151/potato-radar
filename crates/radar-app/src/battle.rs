@@ -4,7 +4,7 @@ use crate::lang::Lang;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 thread_local! {
     /// 主播模式 while a page is drawn (`streamer`): None off, else account -> the name the streamer mod gives him.
@@ -37,11 +37,88 @@ pub struct Ship {
     pub lesta: bool,
 }
 
-#[derive(Deserialize, Clone)]
-pub struct Recent {
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct RecentMode {
+    pub battles: f64,
+    pub win_rate: f64,
+    pub avg_damage: Option<f64>,
+    pub avg_xp: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct RecentWindow {
+    pub days: u32,
+    pub pvp: RecentMode,
+    pub pr: Option<f64>,
+    pub solo: Option<RecentMode>,
+    pub rank: Option<RecentMode>,
+    pub club: Option<RecentMode>,
+    pub div2: Option<RecentMode>,
+    pub div3: Option<RecentMode>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct RecentShip {
     pub battles: f64,
     pub win_rate: f64,
     pub avg_damage: f64,
+    pub pr: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(default)]
+pub struct ShipModeCombat {
+    pub battles: f64,
+    pub wins: f64,
+    pub damage: f64,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct ShipModes {
+    pub solo: ShipModeCombat,
+    pub div2: ShipModeCombat,
+    pub div3: ShipModeCombat,
+    pub rank: Option<ShipModeCombat>,
+}
+
+fn default_seven() -> u32 {
+    7
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(default)]
+pub struct Recent {
+    #[serde(default = "default_seven")]
+    pub days: u32,
+    pub battles: f64,
+    pub win_rate: f64,
+    pub avg_damage: f64,
+    pub pr: Option<f64>,
+    pub solo: Option<RecentMode>,
+    pub rank: Option<RecentMode>,
+    pub week: Option<RecentWindow>,
+    pub month: Option<RecentWindow>,
+    pub ships: HashMap<String, RecentShip>,
+}
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            days: 7,
+            battles: 0.0,
+            win_rate: 0.0,
+            avg_damage: 0.0,
+            pr: None,
+            solo: None,
+            rank: None,
+            week: None,
+            month: None,
+            ships: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -49,10 +126,20 @@ pub struct Overall {
     pub battles: f64,
     pub win_rate: f64,
     pub pr: Option<f64>,
+    #[serde(default)]
+    pub solo_battles: f64,
     pub solo_win_rate: Option<f64>,
     /// Base experience a battle; None from the public API and in battles logged before 2026-12-16.
     #[serde(default)]
     pub avg_xp: Option<f64>,
+    #[serde(default)]
+    pub div2_battles: Option<f64>,
+    #[serde(default)]
+    pub div2_win_rate: Option<f64>,
+    #[serde(default)]
+    pub div3_battles: Option<f64>,
+    #[serde(default)]
+    pub div3_win_rate: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -126,6 +213,9 @@ pub struct Player {
     /// Ranked battles only: solo and ranked numbers (`radar_core::fetch::ranked`).
     #[serde(default)]
     pub ranked: Option<Ranked>,
+    /// On-demand per-ship division modes (fetched on row click via POST /recent7).
+    #[serde(default)]
+    pub ship_modes: Option<ShipModes>,
 }
 
 /// Battles, wins, damage and base experience of one mode.
@@ -409,8 +499,8 @@ impl Alert {
     pub fn says(&self) -> Option<(&'static str, String)> {
         Some(match self.kind.as_str() {
             "kill" => ("连杀", format!("{:.0} 艘", self.value)),
-            "burst" => ("猛打", wan(Some(self.value))),
-            "hot" => ("手热", format!("×{:.1}", self.value)),
+            "burst" => ("爆发", wan(Some(self.value))),
+            "hot" => ("超常发挥", format!("{:.1}倍", self.value)),
             "fire" => ("点火", format!("{:.0} 把", self.value)),
             "tank" => ("抗线", wan(Some(self.value))),
             "torpedoed" => ("吃雷", format!("{:.0} 条", self.value)),
@@ -436,7 +526,7 @@ impl Live {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 pub struct Live {
     pub sec: Option<f64>,
     pub my_team: Option<usize>,
@@ -528,6 +618,11 @@ impl Player {
     pub fn shown_name(&self) -> String {
         STREAMER.with_borrow(|s| {
             let Some(names) = s.as_ref().filter(|_| self.status != "bot") else { return self.name.clone() };
+            // Already renamed in tempArenaInfo.json by the in-game StreamerMode mod (`Player_000`): keep the exact
+            // in-game label directly so it never flashes `Player_???` or drifts from the client's numbering.
+            if self.name.strip_prefix("Player_").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+                return self.name.clone();
+            }
             let hidden = || if self.is_self { self.name.clone() } else { "Player_???".into() };
             if names.is_empty() {
                 return hidden();
@@ -603,21 +698,50 @@ impl Battle {
     }
 }
 
+/// Ship name table parsed on first access so unused languages stay unparsed.
+struct ShipTable {
+    json: &'static str,
+    map: OnceLock<HashMap<String, String>>,
+}
+impl ShipTable {
+    const fn new(json: &'static str) -> Self {
+        Self { json, map: OnceLock::new() }
+    }
+    fn get(&self) -> &HashMap<String, String> {
+        self.map.get_or_init(|| serde_json::from_str(self.json).unwrap_or_default())
+    }
+}
+
 /// The Chinese name of a ship id, from the game's zh_sg language pack.
-static ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-zh.json")).unwrap_or_default());
-static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
-static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
-static HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-hant.json")).unwrap_or_default());
-static LESTA_ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-zh.json")).unwrap_or_default());
-static LESTA_TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-tw.json")).unwrap_or_default());
-static LESTA_JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-ja.json")).unwrap_or_default());
-static LESTA_HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-hant.json")).unwrap_or_default());
+static ZH: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-zh.json"));
+static JA: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-ja.json"));
+static TW: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-tw.json"));
+static HANT: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-hant.json"));
+static LESTA_ZH: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-lesta-zh.json"));
+static LESTA_TW: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-lesta-tw.json"));
+static LESTA_JA: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-lesta-ja.json"));
+static LESTA_HANT: ShipTable = ShipTable::new(include_str!("../../../ui/fixtures/ship-names-lesta-hant.json"));
 
 /// A Japanese or Traditional Chinese ship's name: said as it is in a sentence of either language.
+/// Only loads the tables for the current thread's language (`Ja` or `Tw`); falls back to all six for `Zh`/`En`.
 pub fn is_ship_name(s: &str) -> bool {
-    static NAMES: LazyLock<std::collections::HashSet<&'static str>> =
-        LazyLock::new(|| [&JA, &TW, &HANT, &LESTA_JA, &LESTA_TW, &LESTA_HANT].into_iter().flat_map(|t| t.values()).map(String::as_str).collect());
-    NAMES.contains(s)
+    match crate::lang::now() {
+        Lang::Ja => {
+            static JA_NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+            let names = JA_NAMES.get_or_init(|| [&JA, &LESTA_JA].into_iter().flat_map(|t| t.get().values()).map(String::as_str).collect());
+            names.contains(s)
+        }
+        Lang::Tw => {
+            static TW_NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+            let names = TW_NAMES.get_or_init(|| [&TW, &HANT, &LESTA_TW, &LESTA_HANT].into_iter().flat_map(|t| t.get().values()).map(String::as_str).collect());
+            names.contains(s)
+        }
+        Lang::Zh | Lang::En => {
+            static ALL_NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+            let names = ALL_NAMES.get_or_init(|| [&JA, &TW, &HANT, &LESTA_JA, &LESTA_TW, &LESTA_HANT].into_iter().flat_map(|t| t.get().values()).map(String::as_str).collect());
+            names.contains(s)
+        }
+    }
 }
 
 /// A ship's name in the window's language (the game's zh_sg, zh_sg converted to Traditional, ja, or zh_tw pack);
@@ -626,7 +750,7 @@ pub fn is_ship_name(s: &str) -> bool {
 /// For a ship of Lesta's battles (`lesta`): Lesta's name tables first (they hold its own
 /// ships and the ones it names otherwise), WG's for the rest.
 pub fn local_ship_name_for(id: &str, local: bool, lesta: bool) -> Option<&'static str> {
-    let pick = |wg: &'static HashMap<String, String>, ru: &'static HashMap<String, String>| lesta.then(|| ru.get(id)).flatten().or_else(|| wg.get(id)).map(String::as_str);
+    let pick = |wg: &'static ShipTable, ru: &'static ShipTable| lesta.then(|| ru.get().get(id)).flatten().or_else(|| wg.get().get(id)).map(String::as_str);
     match crate::lang::now() {
         Lang::Tw if local => pick(&HANT, &LESTA_HANT),
         Lang::Tw => pick(&TW, &LESTA_TW),
@@ -690,12 +814,12 @@ pub fn int(v: Option<f64>) -> String {
 pub fn pct(v: Option<f64>, digits: usize) -> String {
     or_dash(v, |v| format!("{v:.digits$}%"))
 }
-/// Damage: 12.3万, 12.3萬 in Traditional Chinese, and 123k in English.
+/// Damage: 12.3万 in Simplified Chinese, 12.3萬 in Traditional Chinese, and 123k in non-Chinese languages (En/Ja).
 pub fn wan(v: Option<f64>) -> String {
     or_dash(v, |v| match crate::lang::now() {
-        Lang::En => format!("{:.0}k", v / 1e3),
+        Lang::En | Lang::Ja => format!("{:.0}k", v / 1e3),
         Lang::Tw => format!("{:.1}萬", v / 1e4),
-        _ => format!("{:.1}万", v / 1e4),
+        Lang::Zh => format!("{:.1}万", v / 1e4),
     })
 }
 /// A win-chance change (0..1) in percentage points, signed.
@@ -735,7 +859,7 @@ pub fn verdict(p: Option<f64>) -> (&'static str, Side) {
         s if s < 0.7 => word("小优", "小劣"),
         s if s < 0.8 => word("顺风", "逆风"),
         s if s < 0.9 => word("大优", "大劣"),
-        _ => word("胜局已定", "败局已定"),
+        _ => word("胜券在握", "大势已去"),
     }
 }
 
@@ -768,6 +892,21 @@ pub fn top2(weights: &[ShipWeight], ally: bool) -> Vec<&ShipWeight> {
     v
 }
 
+#[derive(Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct JointDisplay {
+    pub rev: u64,
+    pub active: bool,
+    pub lib_id: String,
+    pub p: Option<f64>,
+    pub opening: Option<f64>,
+    pub five: Option<f64>,
+    pub has_credit: bool,
+    pub curve: Vec<(i32, u32, f64)>,
+    pub damage_est: Vec<(i64, i32)>,
+    pub d19_stop: Option<String>,
+}
+
 /// One battle as it stands: the newest `/battle`, and what is kept of the live frames.
 #[derive(Default)]
 pub struct Model {
@@ -792,6 +931,8 @@ pub struct Model {
     pub brief: Option<crate::recent::Brief>,
     /// Of a battle that is over: what it is told by, once the server has worked it out.
     pub review: Option<crate::review::Review>,
+    /// Display-only J04 + D19 overlay; never modifies `p()`, `forecast()`, `pre`, `curve`, or `PlayerNow::dealt()`.
+    pub joint: Option<JointDisplay>,
 }
 
 impl Model {
@@ -818,7 +959,7 @@ impl Model {
     }
 
     pub fn p(&self) -> Option<f64> {
-        self.frame.as_ref().map_or_else(|| self.forecast(), |f| f.p)
+        self.frame.as_ref().and_then(|f| f.p).or_else(|| self.forecast())
     }
 
     /// 开局预判 (user, 2026-12-15: one number wherever it is shown): the chance before 2:00 once the roster is read;
@@ -831,6 +972,67 @@ impl Model {
     /// The live frame once its weights say something: for the first two minutes they are all 0.
     pub fn weighed(&self) -> Option<&Live> {
         self.frame.as_ref().filter(|f| !self.ended && f.sec.unwrap_or(0.0) >= 120.0)
+    }
+
+    /// Display-only headline win probability: uses J04 when active and enabled, keeping `p()` intact for goal/risk thresholds.
+    #[cfg(test)]
+    pub fn display_p(&self) -> Option<f64> {
+        self.display_p_for(true)
+    }
+
+    /// Display-only headline win probability parameterized by `use_j04` so users can toggle back to legacy win-rate.
+    pub fn display_p_for(&self, use_j04: bool) -> Option<f64> {
+        if use_j04
+            && self.past.is_none()
+            && let Some(j) = self.joint.as_ref().filter(|j| j.active)
+        {
+            return j.p.or(j.opening).or_else(|| self.p());
+        }
+        self.p()
+    }
+
+    /// Display-only opening forecast: uses J04 opening expert when active and enabled, keeping `forecast()` intact.
+    #[cfg(test)]
+    pub fn display_forecast(&self) -> Option<f64> {
+        self.display_forecast_for(true)
+    }
+
+    /// Display-only opening forecast parameterized by `use_j04`.
+    pub fn display_forecast_for(&self, use_j04: bool) -> Option<f64> {
+        if use_j04
+            && self.past.is_none()
+            && let Some(op) = self.joint.as_ref().filter(|j| j.active).and_then(|j| j.opening)
+        {
+            return Some(op);
+        }
+        self.forecast()
+    }
+
+    /// Display-only curve for live battles parameterized by `use_j04`.
+    pub fn display_curve_for(&self, use_j04: bool) -> Vec<(f64, f64)> {
+        if use_j04
+            && self.past.is_none()
+            && let Some(j) = self.joint.as_ref().filter(|j| j.active && !j.curve.is_empty())
+        {
+            return j.curve.iter().map(|&(s, _, p)| (f64::from(s), p)).collect();
+        }
+        self.curve.clone()
+    }
+
+    /// Display-only D19 positive damage estimate for a unique non-zero `account`.
+    pub fn damage_est(&self, account: i64) -> Option<i32> {
+        if self.past.is_some() || self.ended || account <= 0 {
+            return None;
+        }
+        let j = self.joint.as_ref()?;
+        if !j.active || j.d19_stop.is_some() {
+            return None;
+        }
+        j.damage_est
+            .iter()
+            .find(|&&(acc, _)| acc == account)
+            .map(|&(_, pts)| pts)
+            .filter(|&pts| pts > 0)
     }
 }
 
@@ -926,5 +1128,33 @@ mod tests {
             "ship_weights":[{"account":2009716432,"ally":true,"dp":null,"hp":0.53,"per_bar":null,"seen":true,"ship":3434526416}]}}"#;
         let f: Frame = serde_json::from_str(line).unwrap();
         assert_eq!((f.live.ship_weights[0].dp, f.live.players[0].account), (0.0, -3155687842));
+    }
+
+    #[test]
+    fn lazy_single_language_ship_tables_and_missing_ids() {
+        let tbl = ShipTable::new(r#"{"123":"TestShip"}"#);
+        assert!(tbl.map.get().is_none());
+        assert_eq!(tbl.get().get("123").map(String::as_str), Some("TestShip"));
+        assert!(tbl.map.get().is_some());
+        assert_eq!(tbl.get().get("999"), None);
+
+        for (lang, local, expected) in [
+            (Lang::Zh, true, Some("丰后")),
+            (Lang::Ja, true, Some("豊後")),
+            (Lang::Tw, true, Some("豐後")),
+            (Lang::Tw, false, Some("Bungo")),
+            (Lang::En, true, None),
+            (Lang::Zh, false, None),
+            (Lang::Ja, false, None),
+        ] {
+            crate::lang::set(lang);
+            assert_eq!(local_ship_name_for("4074714832", local, false), expected);
+            assert_eq!(local_ship_name_for("0", local, false), None);
+            assert_eq!(local_ship_name_for("0", local, true), None);
+            assert!(!is_ship_name("不存在的船"));
+        }
+        crate::lang::set(Lang::Ja);
+        assert!(is_ship_name("五ヶ瀬"));
+        crate::lang::set(Lang::Zh);
     }
 }

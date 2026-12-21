@@ -2,14 +2,18 @@
 //! the JSONL back: the numbers of `SCALES` rounded to their step, everything else as it was, whatever fields the frames
 //! have.
 
+mod obs_cols;
+
 use anyhow::{bail, ensure, Context, Result};
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 
 const MAGIC: &[u8] = b"PRLOG1\n";
+const MAGIC_V2: &[u8] = b"PRLOG2\n";
+const ZSTD_LEVEL: i32 = 9;
 /// Upper bounds on untrusted packed logs so crafted inputs cannot trigger GiB allocations or deep recursion.
 const MAX_HEAD: usize = 16 << 20;
 const MAX_RAW: u64 = 64 << 20;
@@ -201,41 +205,123 @@ fn read_varint(rest: &mut &[u8]) -> Result<u64> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackStep {
+    Key(u32),
+    At(usize),
+    Account(i64),
+    Order,
+}
+
 #[derive(Default)]
+struct PackNode {
+    column: Option<usize>,
+    kids: Vec<(PackStep, usize)>,
+}
+
 struct Packer {
-    columns: HashMap<Vec<Step>, usize>,
+    nodes: Vec<PackNode>,
+    keys: Vec<String>,
+    key_ids: HashMap<String, u32>,
     paths: Vec<Vec<Step>>,
     scales: Vec<i64>,
     /// Per column: (frame, kind, value), the frames rising.
     cells: Vec<Vec<(usize, u8, i64)>>,
     words: Vec<Value>,
-    word_ids: HashMap<String, i64>,
+    word_ids: HashMap<Vec<u8>, i64>,
+    word_buf: Vec<u8>,
     /// The frame being taken in is the settled one: nothing in it is rounded.
     exact: bool,
 }
 
-impl Packer {
-    fn column(&mut self, path: &[Step], rule: &str) -> usize {
-        if let Some(c) = self.columns.get(path) {
-            return *c;
+impl Default for Packer {
+    fn default() -> Self {
+        Self {
+            nodes: vec![PackNode::default()],
+            keys: Vec::new(),
+            key_ids: HashMap::new(),
+            paths: Vec::new(),
+            scales: Vec::new(),
+            cells: Vec::new(),
+            words: Vec::new(),
+            word_ids: HashMap::new(),
+            word_buf: Vec::new(),
+            exact: false,
         }
-        self.columns.insert(path.to_vec(), self.paths.len());
-        self.paths.push(path.to_vec());
+    }
+}
+
+impl Packer {
+    fn intern_key(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.key_ids.get(key) {
+            return id;
+        }
+        let id = self.keys.len() as u32;
+        let owned = key.to_owned();
+        self.keys.push(owned.clone());
+        self.key_ids.insert(owned, id);
+        id
+    }
+
+    fn child(&mut self, node: usize, step: PackStep) -> usize {
+        if let Some(&(_, kid)) = self.nodes[node].kids.iter().find(|(s, _)| *s == step) {
+            return kid;
+        }
+        let kid = self.nodes.len();
+        self.nodes.push(PackNode::default());
+        self.nodes[node].kids.push((step, kid));
+        kid
+    }
+
+    fn column(&mut self, node: usize, path: &[PackStep], rule: &str) -> usize {
+        if let Some(c) = self.nodes[node].column {
+            return c;
+        }
+        let materialized = path
+            .iter()
+            .map(|s| match *s {
+                PackStep::Key(k) => Step::Key(self.keys[k as usize].clone()),
+                PackStep::At(i) => Step::At(i),
+                PackStep::Account(a) => Step::Account(a),
+                PackStep::Order => Step::Order,
+            })
+            .collect();
+        let c = self.paths.len();
+        self.paths.push(materialized);
         self.scales.push(scale(rule));
         self.cells.push(Vec::new());
-        self.paths.len() - 1
+        self.nodes[node].column = Some(c);
+        c
     }
 
     fn word(&mut self, v: &Value) -> i64 {
+        self.word_buf.clear();
+        if serde_json::to_writer(&mut self.word_buf, v).is_err() {
+            self.word_buf.clear();
+        }
+        if let Some(&id) = self.word_ids.get(&self.word_buf) {
+            return id;
+        }
         let next = self.words.len() as i64;
-        *self.word_ids.entry(v.to_string()).or_insert_with(|| {
-            self.words.push(v.clone());
-            next
-        })
+        self.words.push(v.clone());
+        self.word_ids.insert(self.word_buf.clone(), next);
+        next
     }
 
-    /// Every value of `v`, which `path` leads to in frame `frame`, into its column.
-    fn walk(&mut self, v: &Value, path: &mut Vec<Step>, rule: &mut String, frame: usize) {
+    fn word_ids_list(&mut self, ids: &[i64]) -> i64 {
+        self.word_buf.clear();
+        let _ = serde_json::to_writer(&mut self.word_buf, ids);
+        if let Some(&id) = self.word_ids.get(&self.word_buf) {
+            return id;
+        }
+        let next = self.words.len() as i64;
+        self.words.push(json!(ids));
+        self.word_ids.insert(self.word_buf.clone(), next);
+        next
+    }
+
+    /// Every value of `v`, which `node`/`path` lead to in frame `frame`, into its column.
+    fn walk(&mut self, v: &Value, node: usize, path: &mut Vec<PackStep>, rule: &mut String, frame: usize) {
         match v {
             Value::Object(map) if !map.is_empty() => {
                 let made = !self.exact && rule == SHIP && derived(map).is_some();
@@ -245,12 +331,14 @@ impl Packer {
                         rule.push('.');
                     }
                     rule.push_str(key);
-                    path.push(Step::Key(key.clone()));
+                    let step = PackStep::Key(self.intern_key(key));
+                    let kid = self.child(node, step);
+                    path.push(step);
                     if made && key == "per_bar" {
-                        let c = self.column(path, rule);
+                        let c = self.column(kid, path, rule);
                         self.cells[c].push((frame, DERIVED, 0));
                     } else {
-                        self.walk(x, path, rule, frame);
+                        self.walk(x, kid, path, rule, frame);
                     }
                     path.pop();
                     rule.truncate(len);
@@ -260,21 +348,24 @@ impl Packer {
             Value::Array(list) if !list.is_empty() => {
                 let accounts = accounts(list);
                 if let Some(ids) = &accounts {
-                    path.push(Step::Order);
-                    let (c, word) = (self.column(path, rule), self.word(&json!(ids)));
+                    let kid = self.child(node, PackStep::Order);
+                    path.push(PackStep::Order);
+                    let (c, word) = (self.column(kid, path, rule), self.word_ids_list(ids));
                     self.cells[c].push((frame, WORD, word));
                     path.pop();
                 }
                 for (i, x) in list.iter().enumerate() {
-                    path.push(accounts.as_ref().map_or(Step::At(i), |ids| Step::Account(ids[i])));
-                    self.walk(x, path, rule, frame);
+                    let step = accounts.as_ref().map_or(PackStep::At(i), |ids| PackStep::Account(ids[i]));
+                    let kid = self.child(node, step);
+                    path.push(step);
+                    self.walk(x, kid, path, rule, frame);
                     path.pop();
                 }
                 return;
             }
             _ => {}
         }
-        let c = self.column(path, rule);
+        let c = self.column(node, path, rule);
         let scale = self.scales[c];
         let (kind, value) = match v {
             Value::Number(n) if n.is_i64() => {
@@ -294,9 +385,14 @@ impl Packer {
 /// The accounts of an array whose elements are all objects with one, no two the same.
 fn accounts(list: &[Value]) -> Option<Vec<i64>> {
     let ids: Vec<i64> = list.iter().map(|x| x.as_object()?.get("account")?.as_i64()).collect::<Option<_>>()?;
-    let mut sorted = ids.clone();
-    sorted.sort_unstable();
-    sorted.windows(2).all(|w| w[0] != w[1]).then_some(ids)
+    let unique = if ids.len() <= 32 {
+        (0..ids.len()).all(|i| !ids[i + 1..].contains(&ids[i]))
+    } else {
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.windows(2).all(|w| w[0] != w[1])
+    };
+    unique.then_some(ids)
 }
 
 /// Whether `frame` is the one `history::Settler` closes a log with.
@@ -310,10 +406,10 @@ pub fn pack(jsonl: &[u8]) -> Result<Vec<u8>> {
     let mut lines = jsonl.split(|b| *b == b'\n');
     let head = lines.next().unwrap_or_default();
     ensure!(head.len() <= MAX_HEAD && jsonl.len() <= MAX_OUT, "日志太大");
-    let (mut packer, mut frames) = (Packer::default(), 0);
+    let (mut packer, mut frames, mut path, mut rule) = (Packer::default(), 0, Vec::new(), String::new());
     for frame in lines.filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
         packer.exact = settled(&frame);
-        packer.walk(&frame, &mut Vec::new(), &mut String::new(), frames);
+        packer.walk(&frame, 0, &mut path, &mut rule, frames);
         frames += 1;
     }
     let step = |s: &Step| match s {
@@ -346,41 +442,100 @@ pub fn pack(jsonl: &[u8]) -> Result<Vec<u8>> {
             varint(run.len() as u64 - 1, &mut values);
         }
     }
-    let mut out = GzEncoder::new(Vec::new(), Compression::best());
-    out.write_all(MAGIC)?;
-    for chunk in [head, &meta, &runs] {
-        out.write_all(&u32::try_from(chunk.len())?.to_le_bytes())?;
-        out.write_all(chunk)?;
+    let mut raw = Vec::new();
+    if let Some((head_stripped, obs_cols)) = obs_cols::encode(head) {
+        raw.extend_from_slice(MAGIC_V2);
+        for chunk in [&head_stripped, &obs_cols, &meta, &runs] {
+            raw.extend_from_slice(&u32::try_from(chunk.len())?.to_le_bytes());
+            raw.extend_from_slice(chunk);
+        }
+    } else {
+        raw.extend_from_slice(MAGIC);
+        for chunk in [head, &meta, &runs] {
+            raw.extend_from_slice(&u32::try_from(chunk.len())?.to_le_bytes());
+            raw.extend_from_slice(chunk);
+        }
     }
-    out.write_all(&values)?;
-    Ok(out.finish()?)
+    raw.extend_from_slice(&values);
+    compress(&raw)
+}
+
+fn compress(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+    enc.include_checksum(true)?;
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
+enum Decompress<R: Read> {
+    Gz(GzDecoder<std::io::Chain<Cursor<[u8; 4]>, R>>),
+    Zstd(zstd::stream::read::Decoder<'static, BufReader<std::io::Chain<Cursor<[u8; 4]>, R>>>),
+}
+
+impl<R: Read> Read for Decompress<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Gz(d) => d.read(buf),
+            Self::Zstd(d) => d.read(buf),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    V1,
+    V2,
 }
 
 /// The first line of a packed log, without reading the rest.
 pub fn head(packed: impl Read) -> Result<Vec<u8>> {
-    let mut reader = head_reader(packed)?;
+    let (mut reader, format, head_len) = head_reader(packed)?;
     let mut head = Vec::new();
-    reader.read_to_end(&mut head)?;
-    ensure!(reader.limit() == 0, "压缩的日志不完整");
-    Ok(head)
+    (&mut reader).take(head_len as u64).read_to_end(&mut head)?;
+    ensure!(head.len() == head_len, "压缩的日志不完整");
+    if format == Format::V1 {
+        return Ok(head);
+    }
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).context("压缩的日志不完整")?;
+    let obs_len = u32::from_le_bytes(len_buf) as usize;
+    ensure!(obs_len <= MAX_HEAD, "压缩的日志太大");
+    let mut obs_cols = Vec::new();
+    (&mut reader).take(obs_len as u64).read_to_end(&mut obs_cols)?;
+    ensure!(obs_cols.len() == obs_len, "压缩的日志不完整");
+    obs_cols::reconstruct(&head, &obs_cols)
 }
 
-fn head_reader<R: Read>(packed: R) -> Result<std::io::Take<GzDecoder<R>>> {
-    let mut gz = GzDecoder::new(packed);
+fn head_reader<R: Read>(mut packed: R) -> Result<(Decompress<R>, Format, usize)> {
+    let mut prefix = [0u8; 4];
+    packed.read_exact(&mut prefix).context("压缩的日志不完整")?;
+    let chained = Cursor::new(prefix).chain(packed);
+    let mut dec = match prefix {
+        [0x1f, 0x8b, ..] => Decompress::Gz(GzDecoder::new(chained)),
+        [0x28, 0xb5, 0x2f, 0xfd] => Decompress::Zstd(zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(256, chained))?),
+        _ => bail!("不是压缩的日志"),
+    };
     let mut start = [0; MAGIC.len() + 4];
-    gz.read_exact(&mut start).context("压缩的日志不完整")?;
+    dec.read_exact(&mut start).context("压缩的日志不完整")?;
     let (magic, len) = start.split_at(MAGIC.len());
-    ensure!(magic == MAGIC, "不是压缩的日志");
+    let format = if magic == MAGIC {
+        Format::V1
+    } else if magic == MAGIC_V2 {
+        Format::V2
+    } else {
+        bail!("不是压缩的日志");
+    };
     let len = u32::from_le_bytes(len.try_into()?) as usize;
     ensure!(len <= MAX_HEAD, "压缩的日志太大");
-    Ok(gz.take(len as u64))
+    Ok((dec, format, len))
 }
 
 /// Listing only. Like head(), this is a preview, never a validation for uploads or file changes.
 pub(crate) fn listing_head(packed: impl Read) -> Result<Value> {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufRead;
     const EXTRA: &[u8] = b",\"research\":{";
-    let mut reader = BufReader::new(head_reader(packed)?);
+    let (dec, _, head_len) = head_reader(packed)?;
+    let mut reader = BufReader::with_capacity(256, dec.take(head_len as u64));
     let mut line = Vec::new();
     let mut nested = false;
     while reader.read_until(b'{', &mut line)? > 0 {
@@ -531,32 +686,76 @@ impl Unpacker {
 
 fn inflate(packed: &[u8]) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    GzDecoder::new(packed).take(MAX_RAW + 1).read_to_end(&mut raw).context("压缩的日志不完整或者坏了")?;
+    match packed.get(..4) {
+        Some([0x28, 0xb5, 0x2f, 0xfd]) => {
+            zstd::stream::read::Decoder::with_buffer(packed)?
+                .take(MAX_RAW + 1)
+                .read_to_end(&mut raw)
+                .context("压缩的日志不完整或者坏了")?;
+        }
+        Some([0x1f, 0x8b, ..]) => {
+            GzDecoder::new(packed).take(MAX_RAW + 1).read_to_end(&mut raw).context("压缩的日志不完整或者坏了")?;
+        }
+        _ => bail!("压缩的日志不完整或者坏了"),
+    }
     ensure!(raw.len() as u64 <= MAX_RAW, "压缩的日志太大");
     Ok(raw)
+}
+
+fn split_head_and_frames(raw: &[u8]) -> Result<(Vec<u8>, &[u8])> {
+    let (format, mut rest) = if let Some(after) = raw.strip_prefix(MAGIC) {
+        (Format::V1, after)
+    } else if let Some(after) = raw.strip_prefix(MAGIC_V2) {
+        (Format::V2, after)
+    } else {
+        bail!("不是压缩的日志");
+    };
+    let mut take_chunk = || -> Result<&[u8]> {
+        let (len, after) = rest.split_first_chunk::<4>().context("压缩的日志不完整")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        ensure!(after.len() >= len, "压缩的日志不完整");
+        let (chunk, after) = after.split_at(len);
+        rest = after;
+        Ok(chunk)
+    };
+    let head_part = take_chunk()?;
+    ensure!(head_part.len() <= MAX_HEAD, "压缩的日志太大");
+    let head = if format == Format::V2 {
+        let obs_cols = take_chunk()?;
+        obs_cols::reconstruct(head_part, obs_cols)?
+    } else {
+        head_part.to_vec()
+    };
+    Ok((head, rest))
 }
 
 /// Recompress only for an oversize upload. Copy the original frame streams verbatim:
 /// a second quantization pass would risk changing what the stakes cover.
 pub(crate) fn with_head(packed: &[u8], original: &[u8], replacement: &[u8]) -> Result<Vec<u8>> {
-    let raw=inflate(packed)?;
-    let data=raw.strip_prefix(MAGIC).context("日志格式")?;
-    let (size,rest)=data.split_first_chunk::<4>().context("日志首行")?;
-    ensure!(u32::from_le_bytes(*size) as usize == original.len() && original.len()<=MAX_HEAD && replacement.len()<original.len(), "日志首行长度异常");
-    let frames=rest.strip_prefix(original).context("日志首行不匹配")?;
-    let mut out=GzEncoder::new(Vec::new(),Compression::best());
-    out.write_all(MAGIC)?;
-    out.write_all(&u32::try_from(replacement.len())?.to_le_bytes())?;
-    out.write_all(replacement)?;
-    out.write_all(frames)?;
-    Ok(out.finish()?)
+    let raw = inflate(packed)?;
+    let (old_head, frames) = split_head_and_frames(&raw)?;
+    ensure!(old_head == original && original.len() <= MAX_HEAD && replacement.len() < original.len(), "日志首行不匹配");
+    let mut out = Vec::with_capacity(raw.len());
+    if let Some((head_stripped, obs_cols)) = obs_cols::encode(replacement) {
+        out.extend_from_slice(MAGIC_V2);
+        for chunk in [&head_stripped, &obs_cols] {
+            out.extend_from_slice(&u32::try_from(chunk.len())?.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    } else {
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&u32::try_from(replacement.len())?.to_le_bytes());
+        out.extend_from_slice(replacement);
+    }
+    out.extend_from_slice(frames);
+    compress(&out)
 }
 
-/// The JSONL a packed log was made from (see `pack`). An error for one that is cut off or damaged: the gzip around it
+/// The JSONL a packed log was made from (see `pack`). An error for one that is cut off or damaged: the outer frame
 /// carries a checksum.
 pub fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
-    let raw=inflate(packed)?;
-    let mut rest = raw.strip_prefix(MAGIC).context("不是压缩的日志")?;
+    let raw = inflate(packed)?;
+    let (head, mut rest) = split_head_and_frames(&raw)?;
     let mut chunk = || {
         let (len, after) = rest.split_first_chunk::<4>().context("压缩的日志不完整")?;
         let len = u32::from_le_bytes(*len) as usize;
@@ -565,8 +764,7 @@ pub fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
         rest = after;
         Ok(chunk)
     };
-    let (head, meta, mut runs) = (chunk()?, chunk()?, chunk()?);
-    ensure!(head.len() <= MAX_HEAD, "压缩的日志太大");
+    let (meta, mut runs) = (chunk()?, chunk()?);
     let meta: Meta = serde_json::from_slice(meta)?;
     let (columns, frames) = (meta.paths.len(), meta.frames);
     // no real log comes near this: 600 columns by 2,000 frames

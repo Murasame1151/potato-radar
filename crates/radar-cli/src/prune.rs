@@ -58,11 +58,28 @@ fn mark_dirty_recent(bytes: &[u8], replay_by_id: &HashMap<String, PathBuf>, dirt
     }
 }
 
-fn default_port() -> u16 {
+/// One writer per data folder: a second serve would replace the first one's local API key.
+/// The handle, not the presence of the empty file, keeps the lock until this process exits.
+pub(crate) fn lock_data(data: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::create_dir_all(data)?;
+    let path = data.join("serve.lock");
+    anyhow::ensure!(own::absent(&path) || own::file(&path), "{} 不是普通文件", path.display());
+    // Share read/write but not delete: the file cannot be replaced underneath a running server.
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(1 | 2).open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("海猴通鉴后台服务仍在运行或正在清理数据，请先关闭同一数据目录的雷达或等待清理结束"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("锁定雷达数据目录失败"),
+    }
+}
+
+fn legacy_port() -> u16 {
     std::env::var("RADAR_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(5174)
 }
 
-// shortcut: only checks default port 5174 / RADAR_PORT, upgrade if serve writes a port or lockfile
+// Pre-lock versions only: the old fixed port or explicit RADAR_PORT. Never probe a discovered port with the key.
 fn serve_running(data: &Path, port: u16) -> bool {
     let key_path = data.join(crate::http::KEY_FILE);
     if !own::file(&key_path) {
@@ -91,10 +108,11 @@ fn serve_running(data: &Path, port: u16) -> bool {
 }
 
 pub(crate) fn run(data: &Path, game_dir: Option<&Path>, dry_run: bool) -> Result<()> {
-    run_inner(data, game_dir, dry_run, Some(default_port()), || {})
+    run_inner(data, game_dir, dry_run, Some(legacy_port()), || {})
 }
 
 fn run_inner(data: &Path, game_dir: Option<&Path>, dry_run: bool, serve_port: Option<u16>, before_delete: impl FnOnce()) -> Result<()> {
+    let _lock = (!dry_run).then(|| lock_data(data)).transpose()?;
     if !dry_run {
         if let Some(port) = serve_port.filter(|&p| serve_running(data, p)) {
             anyhow::bail!("检测到海猴通鉴后台服务仍在运行（127.0.0.1:{port}），请先关闭程序后再执行 prune-bots");
@@ -749,6 +767,31 @@ mod tests {
         .unwrap();
         assert!(!pack.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_checks_the_data_lock_without_a_port_and_holds_it_until_done() {
+        let data = std::env::temp_dir().join(format!("potato-radar-prune-lock-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let path = data.join("serve.lock");
+        run_inner(&data, None, true, None, || {}).unwrap();
+        assert!(!path.exists(), "dry-run must not create the lock");
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(run_inner(&data, None, false, None, || {}).is_err(), "a running server must block prune on any port");
+        run_inner(&data, None, true, None, || {}).unwrap();
+        drop(file);
+
+        let mut reached = false;
+        run_inner(&data, None, false, None, || {
+            reached = true;
+            let file = std::fs::File::open(&path).unwrap();
+            assert!(matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        })
+        .unwrap();
+        assert!(reached);
+        std::fs::File::open(&path).unwrap().try_lock().unwrap();
+        own::remove_dir_all(&data).unwrap();
     }
 
     #[test]

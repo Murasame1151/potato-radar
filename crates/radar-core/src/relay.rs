@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Relea
 use std::sync::Mutex;
 use std::time::Duration;
 
-pub use relay_proto::{Answer, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW};
+pub use relay_proto::{urgent_window, Answer, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW, URGENT_WINDOW_RU};
 
 /// What the cache said of one account's week (`Relay::recent`).
 #[derive(Debug, Clone, Default)]
@@ -50,6 +50,8 @@ const MOST_SEED: usize = 128;
 /// The longest key taken from the server (it sends `<id>.<48 hex digits>`).
 const MOST_KEY: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const PACK_LOGICAL_DEADLINE: Duration = Duration::from_secs(55);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -204,14 +206,20 @@ pub struct Relay {
     connected: std::sync::atomic::AtomicBool,
     key_file: PathBuf,
     key: tokio::sync::Mutex<Option<String>>,
+    pack_gate: tokio::sync::Semaphore,
     tasks: Mutex<VecDeque<Task>>,
     /// A batch of `check` is running: the next one is dropped meanwhile.
     checking: std::sync::atomic::AtomicBool,
     fails: AtomicU32,
+    pack_fails: AtomicU32,
     slow: AtomicU32,
     rest_until: AtomicU64,
+    pack_rest_until: AtomicU64,
+    pack_rest_step: AtomicU32,
+    pack_probing: std::sync::atomic::AtomicBool,
     hedge_rest_until: AtomicU64,
-    urgent_until: AtomicU64,
+    /// Urgent cooldown deadlines: `[0]` non-RU (`URGENT_WINDOW`), `[1]` RU (`URGENT_WINDOW_RU`), matching the server.
+    urgent_until: [AtomicU64; 2],
     /// When this install last registered (proof of work): at most once per `REST_SECS`, whatever answers 401.
     registered: Mutex<Option<std::time::Instant>>,
     #[cfg(test)]
@@ -276,13 +284,18 @@ impl Relay {
             connected: std::sync::atomic::AtomicBool::new(false),
             key_file: data.join(KEY_FILE),
             key: tokio::sync::Mutex::new(None),
+            pack_gate: tokio::sync::Semaphore::new(1),
             tasks: Mutex::default(),
             checking: Default::default(),
             fails: AtomicU32::new(0),
+            pack_fails: AtomicU32::new(0),
             slow: AtomicU32::new(0),
             rest_until: AtomicU64::new(0),
+            pack_rest_until: AtomicU64::new(0),
+            pack_rest_step: AtomicU32::new(0),
+            pack_probing: std::sync::atomic::AtomicBool::new(false),
             hedge_rest_until: AtomicU64::new(0),
-            urgent_until: AtomicU64::new(0),
+            urgent_until: [AtomicU64::new(0), AtomicU64::new(0)],
             registered: Mutex::new(None),
             #[cfg(test)]
             dns: None,
@@ -313,19 +326,39 @@ impl Relay {
         now() < self.rest_until.load(Acquire)
     }
 
+    /// Pack uploads off for a while after ordinary pack failures in a row, or a global refusal (HTTP 403).
+    pub fn pack_resting(&self) -> bool {
+        now() < self.pack_rest_until.load(Acquire)
+    }
+
     /// Skipping the pre-fetch hedge wait for a while after repeated hedge timeouts; lookups, uploads and other calls still run.
     pub fn hedge_resting(&self) -> bool {
         now() < self.hedge_rest_until.load(Acquire)
     }
 
-    /// Seconds left in the client-side 15-minute urgent request window (0 = allowed to send).
+    fn urgent_slot(&self, region: Region) -> &AtomicU64 {
+        &self.urgent_until[usize::from(region == Region::Ru)]
+    }
+
+    /// Seconds left in the client-side urgent request window for `region` (0 = allowed to send).
+    pub fn urgent_wait_for(&self, region: Region) -> u64 {
+        self.urgent_slot(region).load(Relaxed).saturating_sub(now())
+    }
+
+    /// Seconds left in any active client-side urgent request window (0 = allowed to send).
     pub fn urgent_wait(&self) -> u64 {
-        self.urgent_until.load(Relaxed).saturating_sub(now())
+        let n = now();
+        self.urgent_until[0].load(Relaxed).max(self.urgent_until[1].load(Relaxed)).saturating_sub(n)
     }
 
     pub(crate) fn rest(&self) {
-        self.rest_until.store(now() + REST_SECS, Release);
+        let until = now() + REST_SECS;
+        self.rest_until.store(until, Release);
+        self.pack_rest_until.store(until, Release);
         self.fails.store(0, Release);
+        self.pack_fails.store(0, Release);
+        self.pack_rest_step.store(0, Release);
+        self.pack_probing.store(false, Release);
     }
 
     /// Records whether a battle's lookup answered within `HEDGE_MS`: `FAILS` timeouts in a row stop waiting for a while,
@@ -343,7 +376,8 @@ impl Relay {
         if r.is_ok() {
             self.fails.store(0, Relaxed);
         } else if !self.resting() && self.fails.fetch_add(1, Relaxed) + 1 >= FAILS {
-            self.rest();
+            self.rest_until.store(now() + REST_SECS, Release);
+            self.fails.store(0, Release);
         }
     }
 
@@ -362,7 +396,7 @@ impl Relay {
         body: Option<Vec<u8>>,
         key: Option<&str>,
         deadline: Option<tokio::time::Instant>,
-        urgent_before: Option<u64>,
+        urgent_window: Option<(Region, u64, u64)>,
     ) -> Result<reqwest::Response> {
         let gz = body.as_deref().map(gzip).transpose()?;
         let mut last = None;
@@ -431,8 +465,8 @@ impl Relay {
             if let Some((t, _)) = timeouts {
                 req = req.timeout(t);
             }
-            if urgent_before.is_some() {
-                self.urgent_until.store(now() + URGENT_WINDOW, Relaxed);
+            if let Some((region, _, window_secs)) = urgent_window {
+                self.urgent_slot(region).store(now() + window_secs, Relaxed);
             }
             match req.send().await {
                 Ok(r) => {
@@ -442,15 +476,15 @@ impl Relay {
                 }
                 // the request may have reached the server: never sent twice (the addresses are one server's)
                 Err(e) if !e.is_connect() => {
-                    if let Some(before) = urgent_before.filter(|_| e.is_builder()) {
-                        self.urgent_until.store(before, Relaxed);
+                    if let Some((region, before, _)) = urgent_window.filter(|_| e.is_builder()) {
+                        self.urgent_slot(region).store(before, Relaxed);
                     }
                     return Err(e.into());
                 }
                 Err(e) => {
                     self.connected.store(false, Relaxed);
-                    if let Some(before) = urgent_before {
-                        self.urgent_until.store(before, Relaxed);
+                    if let Some((region, before, _)) = urgent_window {
+                        self.urgent_slot(region).store(before, Relaxed);
                     }
                     last = Some(e);
                 }
@@ -688,19 +722,20 @@ impl Relay {
         self.urgent_within(region, players, Duration::from_secs(URGENT_WAIT_SECS + 10)).await
     }
 
-    async fn urgent_tries(&self, body: &[u8], deadline: tokio::time::Instant) -> Result<UrgentReply> {
+    async fn urgent_tries(&self, region: Region, body: &[u8], window: u64, deadline: tokio::time::Instant) -> Result<UrgentReply> {
+        let slot = self.urgent_slot(region);
         let mut key = self.key_within(Some(deadline)).await?;
         for again in [false, true] {
             if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
                 bail!("deadline elapsed");
             }
-            let before = self.urgent_until.load(Relaxed);
-            let r = self.send_inner("/v1/urgent", Some(body.to_vec()), Some(&key), Some(deadline), Some(before)).await;
+            let before = slot.load(Relaxed);
+            let r = self.send_inner("/v1/urgent", Some(body.to_vec()), Some(&key), Some(deadline), Some((region, before, window))).await;
             match r {
                 Err(e) => return Err(e),
                 // the server forgot the key (a new database): refused unseen, a new one, once
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED && !again => {
-                    self.urgent_until.store(before, Relaxed);
+                    slot.store(before, Relaxed);
                     self.forget(&key).await;
                     key = self.key_within(Some(deadline)).await?;
                 }
@@ -708,7 +743,7 @@ impl Relay {
                     let status = r.status();
                     let pre_window = status.is_redirection() || matches!(status.as_u16(), 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 503);
                     if pre_window {
-                        self.urgent_until.store(before, Relaxed);
+                        slot.store(before, Relaxed);
                     }
                     let header_wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
                     let body = if pre_window { Ok(Vec::new()) } else { body_capped(r).await };
@@ -719,14 +754,14 @@ impl Relay {
         unreachable!("the second try returns")
     }
 
-    /// `urgent`, all of it inside `total`: the key (a new one after 401 too), the tries and the answer. The 15-minute
+    /// `urgent`, all of it inside `total`: the key (a new one after 401 too), the tries and the answer. The urgent
     /// window counts from each try, as the server's does from receipt (the battle may end before the answer comes); it
     /// is put back only when the try surely did not reach the server.
     async fn urgent_within(&self, region: Region, mut players: Vec<UrgentPlayer>, total: Duration) -> UrgentOutcome {
         if region == Region::Cn {
             players.retain(|p| p.id.is_some_and(|id| id > 0));
         }
-        if self.resting() || self.urgent_wait() > 0 || players.is_empty() {
+        if self.resting() || self.urgent_wait_for(region) > 0 || players.is_empty() {
             return UrgentOutcome::Failed;
         }
         players.truncate(MOST_IDS);
@@ -734,9 +769,11 @@ impl Relay {
             Ok(b) => b,
             Err(_) => return UrgentOutcome::Failed,
         };
+        let slot = self.urgent_slot(region);
+        let window = urgent_window(region.code());
         let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + total;
-        let resp = tokio::time::timeout_at(deadline, self.urgent_tries(&body, deadline)).await.unwrap_or_else(|e| Err(anyhow::Error::new(e).context(format!("no answer in {total:?}"))));
+        let resp = tokio::time::timeout_at(deadline, self.urgent_tries(region, &body, window, deadline)).await.unwrap_or_else(|e| Err(anyhow::Error::new(e).context(format!("no answer in {total:?}"))));
         let outcome = match &resp {
             Ok(UrgentReply { status: reqwest::StatusCode::OK, body: Ok(_), .. }) => relay_calls::Outcome::Answered,
             Ok(UrgentReply { status: reqwest::StatusCode::OK, body: Err(e), .. }) => relay_calls::outcome_of(e),
@@ -748,7 +785,7 @@ impl Relay {
             Ok(UrgentReply { status: reqwest::StatusCode::OK, body, .. }) => match body.and_then(|b| Ok(serde_json::from_slice::<UrgentAnswer>(&b)?)) {
                 Ok(ans) => {
                     self.outcome(&Ok(()));
-                    self.urgent_until.store(now() + URGENT_WINDOW, Relaxed);
+                    slot.store(now() + window, Relaxed);
                     UrgentOutcome::Answer(ans)
                 }
                 Err(e) => {
@@ -761,13 +798,13 @@ impl Relay {
                 let body_wait = body.ok().and_then(|b| serde_json::from_slice::<UrgentLimit>(&b).ok()).map(|l| l.retry_after);
                 match body_wait.or(header_wait) {
                     Some(raw) => {
-                        let wait = raw.clamp(1, URGENT_WINDOW);
-                        self.urgent_until.store(now() + wait, Relaxed);
+                        let wait = raw.clamp(1, window);
+                        slot.store(now() + wait, Relaxed);
                         UrgentOutcome::Limited(wait)
                     }
                     None => {
                         // bare 429 (pre-handler concurrency/burst limit): server did not consume the 15-minute window
-                        self.urgent_until.store(before, Relaxed);
+                        slot.store(before, Relaxed);
                         UrgentOutcome::Failed
                     }
                 }
@@ -900,29 +937,58 @@ impl Relay {
 
     /// battle made again from the replay (`put_again`).
     pub async fn put_pack(&self, fingerprint: &str, start: u64, sealed: radar_seal_sys::SealedPack) -> Result<(u16, bool)> {
-        self.put_bytes("/v1/pack", fingerprint, start, sealed.into_bytes(), Duration::from_secs(10)).await
+        self.put_bytes("/v1/pack", fingerprint, start, sealed.into_bytes(), PACK_REQUEST_TIMEOUT).await
     }
 
     /// The battle made again from the client's own replay and sealed, as the server asked after its pack; the HTTP status.
     pub async fn put_again(&self, fingerprint: &str, start: u64, sealed: radar_seal_sys::SealedPack) -> Result<u16> {
-        Ok(self.put_bytes("/v1/again", fingerprint, start, sealed.into_bytes(), Duration::from_secs(10)).await?.0)
+        Ok(self.put_bytes("/v1/again", fingerprint, start, sealed.into_bytes(), PACK_REQUEST_TIMEOUT).await?.0)
     }
 
     /// A refreshed schema-1 battle log (`POST /v1/pack/research1`), reusing the battle's fingerprint, start time and
     /// client key; returns the HTTP status (201 accepted, 200 duplicate/declined, 404 old server).
     pub async fn put_research1(&self, fingerprint: &str, start: u64, sealed: radar_seal_sys::SealedPack) -> Result<u16> {
-        Ok(self.put_bytes("/v1/pack/research1", fingerprint, start, sealed.into_bytes(), Duration::from_secs(10)).await?.0)
+        Ok(self.put_bytes("/v1/pack/research1", fingerprint, start, sealed.into_bytes(), PACK_REQUEST_TIMEOUT).await?.0)
     }
 
     async fn put_bytes(&self, path: &str, fingerprint: &str, start: u64, bytes: Vec<u8>, timeout: Duration) -> Result<(u16, bool)> {
+        let _gate = self.pack_gate.acquire().await.ok();
+        if self.pack_resting() {
+            bail!("pack uploads are resting");
+        }
+        let logical_deadline = if timeout >= Duration::from_secs(10) {
+            tokio::time::Instant::now() + PACK_LOGICAL_DEADLINE.max(timeout)
+        } else {
+            tokio::time::Instant::now() + timeout + Duration::from_secs(2)
+        };
         let post = |key: String| {
             let bytes = bytes.clone();
             async move {
                 let mut last = None;
                 for base in &self.urls {
-                    let req = self.http.post(format!("{base}{path}")).bearer_auth(&key).timeout(timeout).header("content-type", "application/octet-stream").header("x-battle", fingerprint).header("x-start", start.to_string());
+                    let rem = logical_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        anyhow::bail!("pack upload deadline elapsed");
+                    }
+                    let req = self
+                        .http
+                        .post(format!("{base}{path}"))
+                        .bearer_auth(&key)
+                        .timeout(timeout.min(rem))
+                        .header("content-type", "application/octet-stream")
+                        .header("x-battle", fingerprint)
+                        .header("x-start", start.to_string());
                     match req.body(bytes.clone()).send().await {
-                        Ok(r) => return Ok((r.status().as_u16(), r.headers().get("x-again").is_some_and(|v| v == "1"))),
+                        Ok(r) => {
+                            let status = r.status().as_u16();
+                            let again = r.headers().get("x-again").is_some_and(|v| v == "1");
+                            let retry_after = r
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok());
+                            return Ok((status, again, retry_after));
+                        }
                         Err(e) if !e.is_connect() => return Err(e.into()),
                         Err(e) => last = Some(e),
                     }
@@ -931,15 +997,27 @@ impl Relay {
             }
         };
         let started = std::time::Instant::now();
+        let was_probing = self.pack_rest_step.load(Acquire) > 0 && now() >= self.pack_rest_until.load(Acquire);
+        if was_probing {
+            self.pack_probing.store(true, Release);
+        }
         // a key that cannot be had counts as a failed call too: the client rests instead of sealing a pack every 15 s
-        let r = match self.key().await {
+        let key_within = || async {
+            tokio::time::timeout_at(logical_deadline, self.key())
+                .await
+                .map_err(|_| anyhow::anyhow!("pack upload deadline elapsed"))?
+        };
+        let r = match key_within().await {
             Ok(key) => match post(key.clone()).await {
-                Ok((401, _)) => {
+                Ok((401, _, _)) => {
                     // the server forgot the key (a new database): a new one, once
-                    self.forget(&key).await;
-                    match self.key().await {
-                        Ok(key) => post(key).await,
-                        Err(e) => Err(e),
+                    if tokio::time::timeout_at(logical_deadline, self.forget(&key)).await.is_err() {
+                        Err(anyhow::anyhow!("pack upload deadline elapsed"))
+                    } else {
+                        match key_within().await {
+                            Ok(key) => post(key).await,
+                            Err(e) => Err(e),
+                        }
                     }
                 }
                 r => r,
@@ -947,20 +1025,53 @@ impl Relay {
             Err(e) => Err(e),
         };
         let outcome = match &r {
-            Ok((s, _)) if (200..300).contains(s) => relay_calls::Outcome::Answered,
+            Ok((s, _, _)) if (200..300).contains(s) => relay_calls::Outcome::Answered,
             Ok(_) => relay_calls::Outcome::Refused,
             Err(e) => relay_calls::outcome_of(e),
         };
         relay_calls::record("pack", started.elapsed(), outcome);
-        // a 403 means this key is temporarily refused (penalty tier 2/3 ban): rest immediately; other transient/server
-        // failures count toward resting like failed lookups do
-        if matches!(r, Ok((403, _))) {
-            self.rest();
-        } else {
-            let answered: Result<()> = if matches!(r, Ok((s, _)) if s < 500 && !matches!(s, 401 | 408 | 429)) { Ok(()) } else { Err(anyhow::anyhow!("no")) };
-            self.outcome(&answered);
+        // a 403 means this key is temporarily refused (penalty tier 2/3 ban): rest globally; other transient/server
+        // failures rest only pack uploads, leaving normal lookups alone
+        match &r {
+            Ok((200..=299, _, _)) => {
+                self.pack_fails.store(0, Release);
+                self.pack_rest_step.store(0, Release);
+                self.pack_rest_until.store(0, Release);
+                self.pack_probing.store(false, Release);
+            }
+            Ok((403, _, _)) => {
+                self.pack_probing.store(false, Release);
+                self.rest();
+            }
+            Ok((429, _, retry_after)) => {
+                self.pack_probing.store(false, Release);
+                let wait = retry_after.unwrap_or(60).clamp(1, 3600);
+                self.pack_rest_until.fetch_max(now() + wait, std::sync::atomic::Ordering::AcqRel);
+            }
+            Ok((503, _, Some(retry_after))) => {
+                self.pack_probing.store(false, Release);
+                let wait = (*retry_after).clamp(1, 3600);
+                self.pack_rest_until.fetch_max(now() + wait, std::sync::atomic::Ordering::AcqRel);
+            }
+            Ok((s, _, _)) if *s < 500 && !matches!(s, 401 | 408) => {
+                self.pack_fails.store(0, Release);
+                self.pack_probing.store(false, Release);
+            }
+            _ => {
+                let probing = self.pack_probing.swap(false, std::sync::atomic::Ordering::AcqRel) || was_probing;
+                if probing {
+                    let step = self.pack_rest_step.fetch_add(1, std::sync::atomic::Ordering::AcqRel).min(3);
+                    let secs = (REST_SECS << step).min(3600);
+                    self.pack_rest_until.store(now() + secs, Release);
+                    self.pack_fails.store(0, Release);
+                } else if !self.pack_resting() && self.pack_fails.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 >= FAILS {
+                    self.pack_rest_until.store(now() + REST_SECS, Release);
+                    self.pack_rest_step.store(1, Release);
+                    self.pack_fails.store(0, Release);
+                }
+            }
         }
-        r
+        r.map(|(status, again, _)| (status, again))
     }
 
     pub async fn post_feedback(&self, text_seal: radar_seal_sys::SealedPack, logs_seal: radar_seal_sys::SealedPack) -> FeedbackSend {
@@ -1203,28 +1314,119 @@ fn hit_row(p: &RawPlayer, hit: &Hit<Stats>, opts: Options, source: &'static str)
     r
 }
 
-/// Days a week from the cache may span and still stand for 近7天: a snapshot is not taken every day.
-const WEEK_DAYS: std::ops::RangeInclusive<u64> = 7..=10;
+/// Days a week or month from the cache may span (partial spans `>= 2` days keep their actual `days` count).
+const WEEK_DAYS: std::ops::RangeInclusive<u64> = 2..=10;
+const MONTH_DAYS: std::ops::RangeInclusive<u64> = 2..=35;
 
-/// The cache's last week as the seven-day row (`Some(None)`: no battles in it); none when its span is not about a week,
-/// and Yuyuko is asked instead. PR without padding, where the expected table is at hand.
-pub fn week(r: &Recents, expected: Option<&crate::expected::ExpectedMap>) -> Option<Option<crate::fetch::Recent>> {
-    let w = r.week.as_ref()?;
-    let days = w.to.saturating_sub(w.from).saturating_add(43_200) / 86_400;
-    if !WEEK_DAYS.contains(&days)
-        || !plausible_combat(&w.pvp)
-        || (w.pvp.battles == 0 && !w.ships.is_empty())
-        || !w.ships.values().all(|c| c.battles > 0 && plausible_combat(c))
+fn mode_from_combat(c: &Combat) -> crate::fetch::RecentMode {
+    let b = c.battles as f64;
+    crate::fetch::RecentMode {
+        battles: c.battles,
+        win_rate: if c.battles > 0 { 100.0 * c.wins as f64 / b } else { 0.0 },
+        avg_damage: (c.battles > 0).then(|| c.damage as f64 / b),
+        avg_xp: None,
+    }
+}
+
+fn window(
+    src: &relay_proto::Recent,
+    span: std::ops::RangeInclusive<u64>,
+    expected: Option<&crate::expected::ExpectedMap>,
+) -> Option<crate::fetch::RecentWindow> {
+    let days = src.to.saturating_sub(src.from).saturating_add(43_200) / 86_400;
+    if !span.contains(&days)
+        || !plausible_combat(&src.pvp)
+        || (src.pvp.battles == 0 && !src.ships.is_empty())
+        || !src.ships.values().all(|c| c.battles > 0 && plausible_combat(c))
     {
         return None;
     }
-    let b = w.pvp.battles as f64;
-    Some((w.pvp.battles > 0).then(|| crate::fetch::Recent {
+    let deep = src.deep.as_ref().filter(|d| d.has_pvp);
+    let rate_mode = |battles: u64, wins: u64, dmg: Option<u64>, xp: Option<u64>| {
+        (battles > 0 && wins <= battles).then(|| {
+            let b = battles as f64;
+            crate::fetch::RecentMode {
+                battles,
+                win_rate: 100.0 * wins as f64 / b,
+                avg_damage: dmg.map(|x| x as f64 / b),
+                avg_xp: xp.map(|x| x as f64 / b),
+            }
+        })
+    };
+    Some(crate::fetch::RecentWindow {
         days: days as u32,
-        battles: w.pvp.battles,
-        win_rate: 100.0 * w.pvp.wins as f64 / b,
-        avg_damage: w.pvp.damage as f64 / b,
-        pr: expected.and_then(|e| crate::rating::overall_ratios(&w.ships, e)).map(crate::rating::pr),
+        pvp: mode_from_combat(&src.pvp),
+        pr: expected.and_then(|e| crate::rating::overall_ratios(&src.ships, e)).map(crate::rating::pr),
+        solo: (src.solo.battles > 0 && plausible_combat(&src.solo)).then(|| mode_from_combat(&src.solo)),
+        rank: deep.and_then(|d| rate_mode(d.rank_battles, d.rank_wins, d.rank_damage, (d.rank_xp > 0).then_some(d.rank_xp))),
+        club: deep.and_then(|d| rate_mode(d.club_battles, d.club_wins, None, None)),
+        div2: deep.and_then(|d| rate_mode(d.div2_battles, d.div2_wins, None, None)),
+        div3: deep.and_then(|d| rate_mode(d.div3_battles, d.div3_wins, None, None)),
+    })
+}
+
+/// The cache's last week and month as the recent stats (`Some(None)`: no battles in either); none when neither span
+/// is valid, and Yuyuko is asked instead. PR without padding, where the expected table is at hand.
+pub fn week(r: &Recents, expected: Option<&crate::expected::ExpectedMap>) -> Option<Option<crate::fetch::Recent>> {
+    let week_win = r.week.as_ref().and_then(|w| window(w, WEEK_DAYS, expected));
+    let same_span = week_win.is_some() && matches!((&r.week, &r.month), (Some(w), Some(m)) if (w.from, w.to) == (m.from, m.to));
+    let month_win = if same_span { None } else { r.month.as_ref().and_then(|m| window(m, MONTH_DAYS, expected)) };
+    if week_win.is_none() && month_win.is_none() {
+        return None;
+    }
+    let has_activity = |w: &crate::fetch::RecentWindow| w.pvp.battles > 0 || w.rank.is_some() || w.club.is_some();
+    if !week_win.as_ref().is_some_and(has_activity) && !month_win.as_ref().is_some_and(has_activity) {
+        return Some(None);
+    }
+    let ships = r
+        .week
+        .as_ref()
+        .filter(|_| week_win.is_some())
+        .map(|w| {
+            w.ships
+                .iter()
+                .map(|(id, c)| {
+                    let b = c.battles as f64;
+                    let pr = expected.and_then(|e| {
+                        let one = std::collections::HashMap::from([(id.clone(), *c)]);
+                        crate::rating::overall_ratios(&one, e).map(crate::rating::pr)
+                    });
+                    (
+                        id.clone(),
+                        crate::fetch::RecentShip {
+                            battles: c.battles,
+                            win_rate: 100.0 * c.wins as f64 / b,
+                            avg_damage: c.damage as f64 / b,
+                            pr,
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (days, battles, win_rate, avg_damage, pr, solo, rank) = match &week_win {
+        Some(w) => (
+            w.days,
+            w.pvp.battles,
+            w.pvp.win_rate,
+            w.pvp.avg_damage.unwrap_or(0.0),
+            w.pr,
+            w.solo.clone(),
+            w.rank.clone(),
+        ),
+        None => (0, 0, 0.0, 0.0, None, None, None),
+    };
+    Some(Some(crate::fetch::Recent {
+        days,
+        battles,
+        win_rate,
+        avg_damage,
+        pr,
+        solo,
+        rank,
+        week: week_win,
+        month: month_win,
+        ships,
     }))
 }
 
@@ -1288,6 +1490,7 @@ pub fn plausible_stats(stats: &Stats) -> bool {
             && d.div2_wins <= d.div2_battles
             && d.div3_wins <= d.div3_battles
             && d.rank_wins <= d.rank_battles
+            && d.rank_damage.is_none_or(|dmg| dmg <= d.rank_battles.saturating_mul(MOST_DAMAGE))
             && d.club_wins <= d.club_battles
     });
     let valid_ship_key = |k: &str| {
@@ -1374,14 +1577,51 @@ pub fn urgent_players(region: Region, players: &[RawPlayer]) -> Vec<(usize, Urge
                 Some(s) => Some(s.parse::<u64>().ok().filter(|id| *id > 0)?),
                 None => None,
             };
+            if region.is_wg()
+                && id.is_some_and(|i| match i64::try_from(i).ok().and_then(Region::from_account) {
+                    None => true,
+                    Some(Region::Ru) => i >= 1_000_000,
+                    Some(r) => r != region,
+                })
+            {
+                return None;
+            }
             // the raw name, not the trimmed one: a padded name was never looked up locally either (`vortex_search_url`)
-            if id.is_none() && (region == Region::Cn || !searchable(&p.name)) {
+            if id.is_none() && (region == Region::Cn || crate::arena::is_streamer_alias(&p.name) || !searchable(&p.name)) {
                 return None;
             }
             let name = id.is_none().then(|| trimmed.to_string());
             // a row still being looked up is late, not failed
             let reason = if p.waits("stats") { "timeout".into() } else { p.failure_reason() };
             Some((i, UrgentPlayer { id, name, reason }))
+        })
+        .take(MOST_IDS)
+        .collect()
+}
+
+/// Selects non-bot roster rows that still need stats (`need_stats[i] == true`) for proactive server assist (Lesta),
+/// tagged with reason `"ru_assist"`.
+pub fn urgent_assist_players(region: Region, players: &[RawPlayer], need_stats: &[bool]) -> Vec<(usize, UrgentPlayer)> {
+    players
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if !need_stats.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            let trimmed = p.name.trim();
+            if crate::arena::is_bot_name(trimmed) {
+                return None;
+            }
+            let id = match p.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => Some(s.parse::<u64>().ok().filter(|id| *id > 0)?),
+                None => None,
+            };
+            if id.is_none() && (region == Region::Cn || !searchable(&p.name)) {
+                return None;
+            }
+            let name = id.is_none().then(|| trimmed.to_string());
+            Some((i, UrgentPlayer { id, name, reason: "ru_assist".into() }))
         })
         .take(MOST_IDS)
         .collect()
@@ -1401,7 +1641,7 @@ pub fn apply_urgent(answer: &UrgentAnswer, asked: &[(usize, UrgentPlayer)], play
     let mut filled = Vec::new();
     for (idx, up) in asked {
         let Some(p) = players.get_mut(*idx) else { continue };
-        if !matches!(p.status, Status::Unavailable | Status::NotFound) {
+        if !matches!(p.status, Status::Unavailable | Status::NotFound) && !p.waits("stats") {
             continue;
         }
         let local_id = p.account_id.as_deref().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&id| id > 0);
@@ -1438,9 +1678,93 @@ mod tests {
         assert_eq!((w.days, w.battles, w.win_rate, w.avg_damage, w.pr), (7, 40, 60.0, 60_000.0, None));
         // nothing played in it: said so, Yuyuko not asked
         assert!(matches!(week(&played(0, 8 * d, 0), None), Some(None)));
-        // two days of history, or three weeks between snapshots: Yuyuko's turn
-        assert!(week(&played(0, 2 * d, 40), None).is_none() && week(&played(0, 21 * d, 40), None).is_none());
+        // partial span >= 2 days is kept with its actual days count; < 2 days or > 10 days is rejected
+        let p2 = week(&played(0, 2 * d, 40), None).unwrap().unwrap();
+        assert_eq!((p2.days, p2.battles), (2, 40));
+        assert!(week(&played(0, d, 40), None).is_none() && week(&played(0, 21 * d, 40), None).is_none());
         assert!(week(&Recents { id: 1, week: None, month: None }, None).is_none());
+    }
+
+    #[test]
+    fn recent_retains_month_deep_and_per_ship_pr() {
+        let d = 86_400;
+        let expected: crate::expected::ExpectedMap = [
+            ("1".to_string(), crate::expected::Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 }),
+        ]
+        .into();
+        let rec = Recents {
+            id: 1,
+            week: Some(relay_proto::Recent {
+                from: 0,
+                to: 4 * d,
+                pvp: Combat { battles: 10, wins: 6, damage: 600_000, frags: 12, survived: 5 },
+                solo: Combat { battles: 6, wins: 4, damage: 360_000, frags: 7, survived: 3 },
+                deep: Some(DeepStats {
+                    has_pvp: true,
+                    rank_battles: 8,
+                    rank_wins: 5,
+                    rank_xp: 12_000,
+                    rank_damage: Some(480_000),
+                    club_battles: 4,
+                    club_wins: 3,
+                    div2_battles: 4,
+                    div2_wins: 2,
+                    ..Default::default()
+                }),
+                ships: [("1".to_string(), Combat { battles: 10, wins: 6, damage: 600_000, frags: 12, survived: 5 })].into(),
+                ..Default::default()
+            }),
+            month: Some(relay_proto::Recent {
+                from: 0,
+                to: 19 * d,
+                pvp: Combat { battles: 50, wins: 28, damage: 2_800_000, frags: 55, survived: 20 },
+                solo: Combat { battles: 30, wins: 16, damage: 1_650_000, frags: 30, survived: 12 },
+                deep: Some(DeepStats {
+                    has_pvp: true,
+                    rank_battles: 20,
+                    rank_wins: 12,
+                    rank_xp: 28_000,
+                    rank_damage: Some(1_100_000),
+                    club_battles: 10,
+                    club_wins: 7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let got = week(&rec, Some(&expected)).unwrap().unwrap();
+        assert_eq!(got.days, 4);
+        assert_eq!(got.week.as_ref().unwrap().days, 4);
+        assert_eq!(got.month.as_ref().unwrap().days, 19);
+        assert_eq!(got.solo.as_ref().unwrap().battles, 6);
+        assert_eq!(got.rank.as_ref().unwrap().avg_damage, Some(60_000.0));
+        assert_eq!(got.rank.as_ref().unwrap().avg_xp, Some(1500.0));
+        assert_eq!(got.month.as_ref().unwrap().club.as_ref().map(|c| (c.battles, c.win_rate)), Some((10, 70.0)));
+        assert!(got.ships.get("1").and_then(|s| s.pr).is_some());
+
+        // Same (from, to) span deduplicates month; month-only does not synthesize fake week
+        let same = Recents {
+            id: 2,
+            week: rec.week.clone(),
+            month: rec.week.clone(),
+        };
+        let s_got = week(&same, Some(&expected)).unwrap().unwrap();
+        assert!(s_got.week.is_some() && s_got.month.is_none());
+
+        let month_only = Recents {
+            id: 3,
+            week: None,
+            month: rec.month.clone(),
+        };
+        let m_got = week(&month_only, Some(&expected)).unwrap().unwrap();
+        assert!(m_got.week.is_none() && m_got.month.is_some() && m_got.battles == 0 && m_got.days == 0);
+
+        // M2: When week is rejected (>10 days), same (from, to) in month must NOT be dropped
+        let mut long_span = rec.month.clone().unwrap();
+        long_span.to = 21 * d;
+        let long_both = Recents { id: 4, week: Some(long_span.clone()), month: Some(long_span) };
+        let l_got = week(&long_both, Some(&expected)).unwrap().unwrap();
+        assert!(l_got.week.is_none() && l_got.month.as_ref().is_some_and(|m| m.days == 21));
     }
 
     #[test]
@@ -1704,6 +2028,51 @@ mod tests {
         assert_eq!((asked[3].0, asked[3].1.id, asked[3].1.name.as_deref()), (19, None, Some("IDS_SNIPER")));
     }
 
+    #[test]
+    fn urgent_players_excludes_unresolved_streamer_aliases_while_allowing_id_rows() {
+        let mut alias_no_id = RawPlayer::new("Player_001");
+        alias_no_id.status = Status::Unavailable;
+
+        let mut alias_with_id = RawPlayer::new("Player_002");
+        alias_with_id.account_id = Some("2000000002".into());
+        alias_with_id.status = Status::Unavailable;
+
+        let mut two_digit = RawPlayer::new("Player_01");
+        two_digit.status = Status::Unavailable;
+
+        let asked = urgent_players(Region::Asia, &[alias_no_id, alias_with_id, two_digit]);
+        assert_eq!(asked.len(), 2);
+        assert_eq!((asked[0].0, asked[0].1.id, asked[0].1.name.as_deref()), (1, Some(2_000_000_002), None));
+        assert_eq!((asked[1].0, asked[1].1.id, asked[1].1.name.as_deref()), (2, None, Some("Player_01")));
+    }
+
+    #[test]
+    fn urgent_players_skips_foreign_wg_accounts() {
+        let mut asia = RawPlayer::new("AsiaMate");
+        asia.account_id = Some("2007854337".into());
+        asia.status = Status::Unavailable;
+
+        let mut eu = RawPlayer::new("Player_001");
+        eu.account_id = Some("749059438".into());
+        eu.status = Status::Unavailable;
+
+        let mut cn = RawPlayer::new("CnMate");
+        cn.account_id = Some("7000000001".into());
+        cn.status = Status::Unavailable;
+
+        let mut ru = RawPlayer::new("RuMate");
+        ru.account_id = Some("100000001".into());
+        ru.status = Status::Unavailable;
+
+        let mut overflow = RawPlayer::new("OverflowMate");
+        overflow.account_id = Some(u64::MAX.to_string());
+        overflow.status = Status::Unavailable;
+
+        let asked = urgent_players(Region::Asia, &[asia, eu, cn, ru, overflow]);
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].0, asked[0].1.id), (0, Some(2_007_854_337)));
+    }
+
     #[tokio::test]
     async fn china_skips_name_only_players_and_keeps_urgent_window() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1809,7 +2178,7 @@ mod tests {
         assert!(matches!(relay.urgent(Region::Asia, req.clone()).await, UrgentOutcome::Failed));
 
         // 3. Clear client window and send for EU: server returns unsupported=true, window now set to 15 min
-        relay.urgent_until.store(0, Relaxed);
+        relay.urgent_slot(Region::Asia).store(0, Relaxed);
         match relay.urgent(Region::Eu, req).await {
             UrgentOutcome::Answer(a) => assert!(a.unsupported),
             other => panic!("expected Answer(unsupported), got {other:?}"),
@@ -3821,6 +4190,40 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "release gate p20-3"]
+    async fn audit_p20_three_pack_errors_leave_lookup_available() {
+        let (addr, srv) = stand_in(vec![("503 Busy", String::new(), Duration::ZERO); 4]).await;
+        let (relay, dir) = relay_at(addr, "pack-only-rest");
+        for _ in 0..3 {
+            assert_eq!(relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_secs(5)).await.unwrap().0, 503);
+        }
+        assert!(!relay.resting() && relay.pack_resting());
+        assert!(relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_secs(5)).await.is_err());
+        relay.lookup(Region::Asia, vec![42], vec![], vec![], 0).await;
+        assert_eq!(srv.await.unwrap()[3].0, "/v1/lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "release gate p20-11"]
+    async fn audit_p20_lookup_rest_does_not_block_packs_but_refusal_blocks_both() {
+        let (addr, srv) = stand_in(vec![("503 Busy", String::new(), Duration::ZERO), ("403 Forbidden", String::new(), Duration::ZERO)]).await;
+        let (relay, dir) = relay_at(addr, "lookup-only-rest");
+        let put = || relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_secs(5));
+        assert_eq!(put().await.unwrap().0, 503);
+        relay.outcome(&Ok(()));
+        assert_eq!(relay.pack_fails.load(Relaxed), 1);
+        for _ in 0..3 {
+            relay.outcome::<()>(&Err(anyhow::anyhow!("offline")));
+        }
+        assert!(relay.resting() && !relay.pack_resting());
+        assert_eq!(put().await.unwrap().0, 403);
+        assert!(relay.resting() && relay.pack_resting());
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn put_bytes_401_reregisters_and_403_rests_immediately() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4301,7 +4704,7 @@ mod tests {
         assert!(!relay.resting());
 
         // 3. Body retry_after=0 is clamped to 1
-        relay.urgent_until.store(0, Relaxed);
+        relay.urgent_slot(Region::Asia).store(0, Relaxed);
         match relay.urgent_within(Region::Asia, req(), Duration::from_secs(5)).await {
             UrgentOutcome::Limited(w) => assert_eq!(w, 1),
             other => panic!("expected Limited(1) for body 0, got {other:?}"),
@@ -4309,7 +4712,7 @@ mod tests {
         assert!(relay.urgent_wait() <= 1);
 
         // 4. Body retry_after=999999 is clamped to URGENT_WINDOW
-        relay.urgent_until.store(0, Relaxed);
+        relay.urgent_slot(Region::Asia).store(0, Relaxed);
         match relay.urgent_within(Region::Asia, req(), Duration::from_secs(5)).await {
             UrgentOutcome::Limited(w) => assert_eq!(w, URGENT_WINDOW),
             other => panic!("expected Limited(URGENT_WINDOW) for body huge, got {other:?}"),
@@ -4317,7 +4720,7 @@ mod tests {
         assert!(relay.urgent_wait() > URGENT_WINDOW - 5 && relay.urgent_wait() <= URGENT_WINDOW);
 
         // 5. Header Retry-After=0 is clamped to 1
-        relay.urgent_until.store(0, Relaxed);
+        relay.urgent_slot(Region::Asia).store(0, Relaxed);
         match relay.urgent_within(Region::Asia, req(), Duration::from_secs(5)).await {
             UrgentOutcome::Limited(w) => assert_eq!(w, 1),
             other => panic!("expected Limited(1) for header 0, got {other:?}"),
@@ -4325,7 +4728,7 @@ mod tests {
         assert!(relay.urgent_wait() <= 1);
 
         // 6. Header Retry-After=999999 is clamped to URGENT_WINDOW
-        relay.urgent_until.store(0, Relaxed);
+        relay.urgent_slot(Region::Asia).store(0, Relaxed);
         match relay.urgent_within(Region::Asia, req(), Duration::from_secs(5)).await {
             UrgentOutcome::Limited(w) => assert_eq!(w, URGENT_WINDOW),
             other => panic!("expected Limited(URGENT_WINDOW) for header huge, got {other:?}"),
@@ -5247,5 +5650,207 @@ mod tests {
         assert!(relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.is_some());
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pack_timeouts_open_pack_breaker_without_resting_general_relay_or_resetting_on_lookup() {
+        let lookup_ok = r#"{"accounts":[],"clans_of":[],"ladders":[],"ticket":null,"task":null}"#.to_string();
+        let (addr, srv) = stand_in(vec![
+            ("408 Request Timeout", String::new(), Duration::ZERO),
+            ("200 OK", lookup_ok.clone(), Duration::ZERO),
+            ("408 Request Timeout", String::new(), Duration::ZERO),
+            ("408 Request Timeout", String::new(), Duration::ZERO),
+            ("200 OK", lookup_ok, Duration::ZERO),
+        ])
+        .await;
+        let (relay, dir) = relay_at(addr, "pack-breaker");
+        assert_eq!(relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_millis(200)).await.unwrap().0, 408);
+        assert_eq!(relay.pack_fails.load(Relaxed), 1);
+        assert!(!relay.pack_resting());
+        assert!(!relay.resting());
+
+        // Interleaved successful lookup must not reset pack_fails.
+        assert!(relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.is_some());
+        assert_eq!(relay.pack_fails.load(Relaxed), 1);
+
+        assert_eq!(relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_millis(200)).await.unwrap().0, 408);
+        assert!(!relay.pack_resting());
+        assert_eq!(relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_millis(200)).await.unwrap().0, 408);
+        assert!(relay.pack_resting(), "3 pack timeouts must open pack breaker");
+        assert!(!relay.resting(), "pack timeouts must not trip general relay resting");
+        assert!(relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.is_some());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn put_bytes_serializes_concurrent_pack_uploads() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let inf = inflight.clone();
+        let max_inf = max_inflight.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let inf = inf.clone();
+                let max_inf = max_inf.clone();
+                tokio::spawn(async move {
+                    let cur = inf.fetch_add(1, Relaxed) + 1;
+                    max_inf.fetch_max(cur, Relaxed);
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    inf.fetch_sub(1, Relaxed);
+                    let _ = s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        let (relay, dir) = relay_at(addr, "pack-serial");
+        let r1 = relay.put_bytes("/v1/pack", "fp1", 1, vec![1], Duration::from_secs(5));
+        let r2 = relay.put_bytes("/v1/again", "fp2", 2, vec![2], Duration::from_secs(5));
+        let (a, b) = tokio::join!(r1, r2);
+        assert_eq!(a.unwrap().0, 201);
+        assert_eq!(b.unwrap().0, 201);
+        assert_eq!(max_inflight.load(Relaxed), 1, "concurrent pack uploads must serialize");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn put_bytes_aborts_queued_upload_when_preceding_upload_opens_breaker() {
+        let (addr, srv) = stand_in(vec![
+            ("429 Too Many Requests\r\nRetry-After: 120", String::new(), Duration::from_millis(40)),
+            ("201 Created", String::new(), Duration::ZERO),
+        ])
+        .await;
+        let (relay, dir) = relay_at(addr, "pack-queued-rest");
+        let r1 = relay.put_bytes("/v1/pack", "fp1", 1, vec![], Duration::from_secs(5));
+        let r2 = relay.put_bytes("/v1/again", "fp2", 2, vec![], Duration::from_secs(5));
+        let (a, b) = tokio::join!(r1, r2);
+        assert_eq!(a.unwrap().0, 429);
+        assert!(b.is_err(), "queued upload must bail once preceding upload opened pack_resting()");
+        assert!(relay.pack_resting(), "pack_resting() must stay active");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn put_bytes_bounds_key_acquisition_with_logical_deadline() {
+        let (addr, srv) = stand_in(vec![("201 Created", String::new(), Duration::ZERO)]).await;
+        let (relay, dir) = relay_at(addr, "pack-key-deadline");
+        let _ = std::fs::remove_file(dir.join(KEY_FILE));
+        let _held = relay.key.lock().await;
+        let started = std::time::Instant::now();
+        let res = relay.put_bytes("/v1/pack", "fp", 1, vec![], Duration::from_millis(100)).await;
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(4), "key lock must not hang past logical deadline");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn urgent_uses_two_minute_window_for_ru_and_fifteen_minutes_for_asia() {
+        let empty = serde_json::to_string(&UrgentAnswer { accounts: vec![], names: std::collections::HashMap::new(), unsupported: false }).unwrap();
+        let (addr_ru, srv_ru) = stand_in(vec![("200 OK", empty.clone(), Duration::ZERO)]).await;
+        let (relay_ru, dir_ru) = relay_at(addr_ru, "urgent-win-ru");
+        let _ = relay_ru.urgent(Region::Ru, vec![UrgentPlayer { id: Some(101), name: None, reason: "ru_assist".into() }]).await;
+        let wait_ru = relay_ru.urgent_wait();
+        assert!(wait_ru > 60 && wait_ru <= URGENT_WINDOW_RU, "RU urgent window must be ~120s, got {wait_ru}");
+        srv_ru.abort();
+        let _ = std::fs::remove_dir_all(&dir_ru);
+
+        let (addr_asia, srv_asia) = stand_in(vec![("200 OK", empty, Duration::ZERO)]).await;
+        let (relay_asia, dir_asia) = relay_at(addr_asia, "urgent-win-asia");
+        let _ = relay_asia.urgent(Region::Asia, vec![UrgentPlayer { id: Some(102), name: None, reason: "timeout".into() }]).await;
+        let wait_asia = relay_asia.urgent_wait();
+        assert!(wait_asia > 600 && wait_asia <= URGENT_WINDOW, "Asia urgent window must be ~900s, got {wait_asia}");
+        srv_asia.abort();
+        let _ = std::fs::remove_dir_all(&dir_asia);
+
+        let mut stale = RawPlayer { account_id: Some("201".into()), status: Status::Ready, pending: vec!["stats".into()], ..RawPlayer::new("StaleRu") };
+        stale.overall.battles = 10;
+        let mut landed = RawPlayer { account_id: Some("202".into()), status: Status::Ready, ..RawPlayer::new("FreshRu") };
+        landed.overall.battles = 20;
+        let mut players = vec![stale, landed];
+        let asked = urgent_assist_players(Region::Ru, &players, &[true, false]);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, 0);
+        assert_eq!(asked[0].1.reason, "ru_assist");
+
+        let mut fresh_stats = Stats::default();
+        fresh_stats.account.pvp = Combat { battles: 99, wins: 50, damage: 5_000_000, frags: 99, survived: 40 };
+        fresh_stats.account.solo = fresh_stats.account.pvp;
+        fresh_stats.ships.insert("3248404240".into(), fresh_stats.account.pvp);
+        let ans = UrgentAnswer {
+            accounts: vec![
+                Hit { id: 201, age: 5, trusted: true, data: fresh_stats.clone() },
+                Hit { id: 202, age: 5, trusted: true, data: fresh_stats },
+            ],
+            names: std::collections::HashMap::new(),
+            unsupported: false,
+        };
+        let filled = apply_urgent(&ans, &asked, &mut players, Options::default());
+        assert_eq!(filled, vec![(0, 5)]);
+        assert_eq!(players[0].overall.battles, 99, "stale-cached row awaiting stats must be upgraded");
+        assert_eq!(players[1].overall.battles, 20, "already-landed row must not be overwritten");
+    }
+
+    #[tokio::test]
+    async fn urgent_ru_and_non_ru_windows_are_isolated() {
+        let empty = serde_json::to_string(&UrgentAnswer { accounts: vec![], names: std::collections::HashMap::new(), unsupported: false }).unwrap();
+        let req = |id| vec![UrgentPlayer { id: Some(id), name: None, reason: "timeout".into() }];
+
+        // 1. RU urgent sets only the RU slot: non-RU urgent_wait_for stays 0 and an Asia request succeeds immediately
+        // without overwriting RU's 2-minute window; EU shares the non-RU slot with Asia.
+        let (addr1, srv1) = stand_in(vec![("200 OK", empty.clone(), Duration::ZERO), ("200 OK", empty.clone(), Duration::ZERO)]).await;
+        let (relay1, dir1) = relay_at(addr1, "urgent-iso-ru-asia");
+        assert!(matches!(relay1.urgent(Region::Ru, req(1)).await, UrgentOutcome::Answer(_)));
+        let ru_wait = relay1.urgent_wait_for(Region::Ru);
+        assert!(ru_wait > 60 && ru_wait <= URGENT_WINDOW_RU, "RU wait must be ~120s, got {ru_wait}");
+        assert_eq!(relay1.urgent_wait_for(Region::Asia), 0, "RU cooldown must not block Asia");
+        assert_eq!(relay1.urgent_wait_for(Region::Eu), 0, "RU cooldown must not block EU");
+        assert!(matches!(relay1.urgent(Region::Ru, req(2)).await, UrgentOutcome::Failed), "second RU inside window must be blocked");
+        assert!(matches!(relay1.urgent(Region::Asia, req(3)).await, UrgentOutcome::Answer(_)), "Asia must proceed while RU is cooling down");
+        let asia_wait = relay1.urgent_wait_for(Region::Asia);
+        assert!(asia_wait > 600 && asia_wait <= URGENT_WINDOW, "Asia wait must be ~900s, got {asia_wait}");
+        assert!(relay1.urgent_wait_for(Region::Eu) > 600, "EU shares the non-RU slot with Asia");
+        let ru_wait_after = relay1.urgent_wait_for(Region::Ru);
+        assert!(ru_wait_after > 60 && ru_wait_after <= URGENT_WINDOW_RU, "Asia call must not overwrite RU slot, got {ru_wait_after}");
+        let got1 = srv1.await.unwrap();
+        assert_eq!(got1.len(), 2);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&got1[0].1).unwrap()["region"], "ru");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&got1[1].1).unwrap()["region"], "asia");
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Vice versa: Asia urgent leaves RU unblocked; a pre-window rollback (503) on RU restores only the RU slot
+        // and leaves Asia's 15-minute window intact, then the next RU request succeeds immediately.
+        let (addr2, srv2) = stand_in(vec![
+            ("200 OK", empty.clone(), Duration::ZERO),
+            ("503 Service Unavailable", String::new(), Duration::ZERO),
+            ("200 OK", empty, Duration::ZERO),
+        ])
+        .await;
+        let (relay2, dir2) = relay_at(addr2, "urgent-iso-asia-ru");
+        assert!(matches!(relay2.urgent(Region::Asia, req(4)).await, UrgentOutcome::Answer(_)));
+        assert!(relay2.urgent_wait_for(Region::Asia) > 600 && relay2.urgent_wait_for(Region::Asia) <= URGENT_WINDOW);
+        assert_eq!(relay2.urgent_wait_for(Region::Ru), 0, "Asia cooldown must not block RU");
+        assert!(matches!(relay2.urgent(Region::Asia, req(5)).await, UrgentOutcome::Failed), "second Asia inside window must be blocked");
+        assert!(matches!(relay2.urgent(Region::Ru, req(6)).await, UrgentOutcome::Failed), "503 fails without consuming RU window");
+        assert_eq!(relay2.urgent_wait_for(Region::Ru), 0, "503 rollback must keep RU slot at 0");
+        assert!(relay2.urgent_wait_for(Region::Asia) > 600, "RU rollback must not clear Asia slot");
+        assert!(matches!(relay2.urgent(Region::Ru, req(7)).await, UrgentOutcome::Answer(_)), "RU must proceed while Asia is cooling down");
+        let ru_wait2 = relay2.urgent_wait_for(Region::Ru);
+        assert!(ru_wait2 > 60 && ru_wait2 <= URGENT_WINDOW_RU, "RU wait must be ~120s, got {ru_wait2}");
+        assert!(relay2.urgent_wait_for(Region::Asia) > 600 && relay2.urgent_wait_for(Region::Asia) <= URGENT_WINDOW, "Asia slot must remain ~900s");
+        let got2 = srv2.await.unwrap();
+        assert_eq!(got2.len(), 3);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&got2[0].1).unwrap()["region"], "asia");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&got2[1].1).unwrap()["region"], "ru");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&got2[2].1).unwrap()["region"], "ru");
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

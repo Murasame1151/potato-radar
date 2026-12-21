@@ -20,6 +20,14 @@ pub struct Overall {
     pub avg_tier: Option<f64>,
     /// Base experience a random battle; None when vortex did not answer (the public API has none).
     pub avg_xp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div2_battles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div2_win_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div3_battles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div3_win_rate: Option<f64>,
     pub battles_band: u8,
     pub win_rate_band: u8,
     pub damage_band: Option<u8>,
@@ -255,6 +263,7 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
     let overall_wr = pct(o.wins, o.battles);
     let avg_tier = rating::average_tier(&raw.ships, |id| catalog.tier(id));
     let pr = rating::account_ratios(&raw.ships, expected).map(rating::pr);
+    let deep_pvp = view.inputs.deep.as_ref().filter(|d| d.has_pvp);
     view.overall = Some(Overall {
         battles: o.battles,
         win_rate: overall_wr,
@@ -265,6 +274,10 @@ pub fn player_view(raw: RawPlayer, ship: Ship, is_self: bool, catalog: &Catalog,
         solo_win_rate: solo_wr,
         avg_tier,
         avg_xp: raw.base_xp.filter(|_| o.battles > 0).map(|xp| xp as f64 / o.battles as f64),
+        div2_battles: deep_pvp.map(|d| d.div2_battles),
+        div2_win_rate: deep_pvp.and_then(|d| (d.div2_battles > 0).then(|| pct(d.div2_wins, d.div2_battles))),
+        div3_battles: deep_pvp.map(|d| d.div3_battles),
+        div3_win_rate: deep_pvp.and_then(|d| (d.div3_battles > 0).then(|| pct(d.div3_wins, d.div3_battles))),
         battles_band: band(o.battles as f64, &BATTLE_CUTS),
         win_rate_band: band(overall_wr, &WR_CUTS),
         damage_band: ratios.map(|r| rating::damage_band(r.damage)),

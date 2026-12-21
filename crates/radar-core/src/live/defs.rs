@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// The definitions built into the program (radar-app's build.rs), by file name ("15_11_0.json").
 static BUILTIN: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
@@ -81,17 +82,54 @@ impl Defs {
     /// a build-specific file (15_11_0_13699633.json) wins over the release's (15_11_0.json); the program's own
     /// (`register`) over the folder's.
     pub fn load(dir: &Path, client_version: &str) -> Result<Self> {
+        let (file, builtin) = Self::resolve(dir, client_version)?;
+        if let Some((name, bytes)) = builtin {
+            return serde_json::from_slice(bytes).with_context(|| format!("内置实体定义 {name} 读不懂"));
+        }
+        serde_json::from_str(&std::fs::read_to_string(&file)?).with_context(|| format!("实体定义 {} 读不懂", file.display()))
+    }
+
+    /// Cached `Arc<Defs>` keyed by source path and `(len, mtime)` so repeated lookups across imports or
+    /// `roster_ids_wait` polling never re-parse the multi-MB definitions JSON.
+    pub fn load_cached(dir: &Path, client_version: &str) -> Result<Arc<Self>> {
+        type Stamp = (u64, Option<SystemTime>);
+        static BUILTIN_CACHE: OnceLock<Mutex<HashMap<&'static str, Arc<Defs>>>> = OnceLock::new();
+        static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, Arc<Defs>)>>> = OnceLock::new();
+        let (file, builtin) = Self::resolve(dir, client_version)?;
+        if let Some((name, bytes)) = builtin {
+            let cache = BUILTIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned() {
+                return Ok(hit);
+            }
+            let parsed: Arc<Defs> = Arc::new(serde_json::from_slice(bytes).with_context(|| format!("内置实体定义 {name} 读不懂"))?);
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(name, Arc::clone(&parsed));
+            return Ok(parsed);
+        }
+        let meta = std::fs::metadata(&file)?;
+        let stamp = (meta.len(), meta.modified().ok());
+        let cache = FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((old, hit)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&file).cloned() {
+            if old == stamp {
+                return Ok(hit);
+            }
+        }
+        let parsed: Arc<Defs> = Arc::new(serde_json::from_str(&std::fs::read_to_string(&file)?).with_context(|| format!("实体定义 {} 读不懂", file.display()))?);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(file, (stamp, Arc::clone(&parsed)));
+        Ok(parsed)
+    }
+
+    fn resolve(dir: &Path, client_version: &str) -> Result<(PathBuf, Option<(&'static str, &'static [u8])>)> {
         let parts: Vec<&str> = client_version.split(',').map(str::trim).collect();
         if parts.len() < 3 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
             bail!("客户端版本 {client_version:?} 格式不对");
         }
         for name in [4, 3].iter().filter(|n| parts.len() >= **n).map(|n| format!("{}.json", parts[..*n].join("_"))) {
-            if let Some((_, bytes)) = BUILTIN.get().and_then(|b| b.iter().find(|(n, _)| *n == name)) {
-                return serde_json::from_slice(bytes).with_context(|| format!("内置实体定义 {name} 读不懂"));
+            if let Some(hit) = BUILTIN.get().and_then(|b| b.iter().find(|(n, _)| *n == name)) {
+                return Ok((PathBuf::new(), Some(*hit)));
             }
             let file = dir.join(&name);
             if file.exists() {
-                return serde_json::from_str(&std::fs::read_to_string(&file)?).with_context(|| format!("实体定义 {} 读不懂", file.display()));
+                return Ok((file, None));
             }
         }
         bail!("{} 里没有客户端版本 {client_version} 的实体定义（tools/model/defs.py 生成）", dir.display())
@@ -112,6 +150,9 @@ mod tests {
         std::fs::write(dir.join("15_11_0.json"), defs).unwrap();
         assert_eq!(Defs::load(&dir, "15,11,0,12345").unwrap().version, "15_11_0");
         assert_eq!(Defs::load(&dir, "15, 11, 0, 12345").unwrap().version, "15_11_0");
+        let a = Defs::load_cached(&dir, "15,11,0,12345").unwrap();
+        let b = Defs::load_cached(&dir, "15,11,0,12345").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

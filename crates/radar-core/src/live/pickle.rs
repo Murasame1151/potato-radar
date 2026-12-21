@@ -190,10 +190,13 @@ impl<'a> Vm<'a> {
                     let v = std::str::from_utf8(self.line()?)?.parse()?;
                     self.push(Obj::Float(v));
                 }
-                b'S' | b'V' => {
-                    // text forms with escapes: no roster field read here is written this way
-                    self.line()?;
-                    self.push(Obj::Other);
+                b'S' => {
+                    let line = self.line()?;
+                    self.push(Obj::Bytes(decode_pickle_string(line)));
+                }
+                b'V' => {
+                    let line = self.line()?;
+                    self.push(Obj::Bytes(decode_pickle_unicode(line)));
                 }
                 b'T' | b'U' | b'X' | b'B' | b'C' => {
                     let n = self.uint(if matches!(op, b'U' | b'C') { 1 } else { 4 })? as usize;
@@ -264,6 +267,93 @@ impl<'a> Vm<'a> {
             }
         }
     }
+}
+
+fn decode_pickle_string(line: &[u8]) -> Vec<u8> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let body = match (line.first(), line.last()) {
+        (Some(&q @ (b'\'' | b'"')), Some(&q2)) if q == q2 && line.len() >= 2 => &line[1..line.len() - 1],
+        _ => line,
+    };
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] != b'\\' || i + 1 >= body.len() {
+            out.push(body[i]);
+            i += 1;
+            continue;
+        }
+        match body[i + 1] {
+            b'\\' => { out.push(b'\\'); i += 2; }
+            b'\'' => { out.push(b'\''); i += 2; }
+            b'"' => { out.push(b'"'); i += 2; }
+            b'n' => { out.push(b'\n'); i += 2; }
+            b'r' => { out.push(b'\r'); i += 2; }
+            b't' => { out.push(b'\t'); i += 2; }
+            b'x' if i + 3 < body.len() => {
+                if let Some(b) = std::str::from_utf8(&body[i + 2..i + 4]).ok().and_then(|s| u8::from_str_radix(s, 16).ok()) {
+                    out.push(b);
+                    i += 4;
+                    continue;
+                }
+                out.push(body[i]);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let mut val = 0u16;
+                let mut k = 0;
+                while k < 3 && i + 1 + k < body.len() && (b'0'..=b'7').contains(&body[i + 1 + k]) {
+                    val = val * 8 + (body[i + 1 + k] - b'0') as u16;
+                    k += 1;
+                }
+                out.push((val & 0xff) as u8);
+                i += 1 + k;
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+fn decode_pickle_unicode(line: &[u8]) -> Vec<u8> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == b'\\' {
+            let start = i;
+            while i < line.len() && line[i] == b'\\' {
+                i += 1;
+            }
+            let slashes = i - start;
+            let digits = match line.get(i) {
+                Some(b'u') => 4,
+                Some(b'U') => 8,
+                _ => 0,
+            };
+            if digits > 0 && slashes % 2 == 1 && i + 1 + digits <= line.len() {
+                if let Some(ch) = std::str::from_utf8(&line[i + 1..i + 1 + digits]).ok().and_then(|s| u32::from_str_radix(s, 16).ok()).and_then(char::from_u32) {
+                    for _ in 0..(slashes - 1) / 2 {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                    i += 1 + digits;
+                    continue;
+                }
+            }
+            for _ in 0..slashes {
+                out.push('\\');
+            }
+            continue;
+        }
+        out.push(char::from(line[i]));
+        i += 1;
+    }
+    out.into_bytes()
 }
 
 pub fn loads(data: &[u8]) -> Result<Obj> {
@@ -446,5 +536,14 @@ mod tests {
         }
         dag.push(b'.');
         assert!(loads(&dag).is_err());
+    }
+
+    #[test]
+    fn protocol_zero_string_and_unicode_opcodes_decode() {
+        // Protocol 0 STRING (`S`) with basic + hex escapes (e.g. UTF-8 bytes) and UNICODE (`V`) with \uXXXX escapes
+        assert_eq!(loads(b"S'Player_000'\n.").unwrap(), Obj::Bytes(b"Player_000".to_vec()));
+        assert_eq!(loads(b"S'a\\'b\\\\c\\x64\\xe5\\xbc\\xa0'\n.").unwrap(), Obj::Bytes("a'b\\cd张".as_bytes().to_vec()));
+        assert_eq!(loads(b"V\\u5f20\\u4e09\\\\u0041\n.").unwrap(), Obj::Bytes("张三\\\\u0041".as_bytes().to_vec()));
+        assert_eq!(loads(b"VPlayer_002\n.").unwrap(), Obj::Bytes(b"Player_002".to_vec()));
     }
 }

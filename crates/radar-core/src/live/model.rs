@@ -178,14 +178,9 @@ impl LiveModel {
     /// Everything to show for the battle `dec` is following, from its current state (`snaps` its snapshots so far),
     /// and what to write in the log about it.
     pub fn estimate(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<(Estimate, Vec<Event>)> {
-        let snap = dec.snapshot();
         let my_team = dec.me().and_then(|p| p.team);
-        let stage = snap.as_ref().and_then(|s| s.stage);
-        let picks = snap.as_ref().and_then(|s| s.picks);
-        let record = match (snap, my_team) {
-            (Some(snap), Some(_)) => Some(dec.record("", &[snap])?),
-            _ => None,
-        };
+        let teams_map = super::decoder::vehicle_teams(dec.players());
+        let (stage, picks, record) = dec.snapshot_for_frame(my_team.is_some(), &teams_map)?.unwrap_or((None, None, None));
         let sec = record.as_ref().and_then(|r| r.snaps.first()).map(|s| s.0);
         let mut teams: Vec<i64> = dec.players().iter().filter_map(|p| p.team).collect();
         teams.sort_unstable();
@@ -213,9 +208,7 @@ impl LiveModel {
 
     pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight], stage: Option<i64>) -> Result<Vec<Alert>> {
         let (Some(a), Some(0)) = (&self.alerts, stage) else { return Ok(Vec::new()) };
-        let samples = dec.samples(snaps)?;
-        let Some(now) = samples.last() else { return Ok(Vec::new()) };
-        let old = samples.iter().rev().find(|s| s.0 as f64 <= now.0 as f64 - a.span);
+        let Some((now, old)) = dec.alert_samples(snaps, a.span)? else { return Ok(Vec::new()) };
         // 「实时预警」)
         if let Some((classes, usual)) = &self.clan {
             // the closing packet of a replay carries time 0: never before the last sample
@@ -226,9 +219,9 @@ impl LiveModel {
                 Some((*shells, *hits, pace, damage, hit_rate))
             };
             let fired: Vec<Option<(f64, f64, f64, f64, f64)>> = dec.players().iter().zip(&shells).map(fired).collect();
-            return Ok(self.feed.call(feed_op::CLAN_ALERTS, &(dec.roster(), now.clone(), old.cloned(), health, torps, fired, taken)).unwrap_or_default());
+            return Ok(self.feed.call(feed_op::CLAN_ALERTS, &(dec.roster(), now, old, health, torps, fired, taken)).unwrap_or_default());
         }
-        Ok(self.feed.call(feed_op::ALERTS, &(dec.roster(), now.clone(), old.cloned())).unwrap_or_default())
+        Ok(self.feed.call(feed_op::ALERTS, &(dec.roster(), now, old)).unwrap_or_default())
     }
 }
 
@@ -306,7 +299,8 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
             }
         })
         .collect();
-    e.named = [dec.named(my_team), dec.players().iter().find_map(|p| p.team.filter(|t| *t != my_team)).and_then(|t| dec.named(t))];
+    let named_of = |team: i64| fi.named.iter().find(|(t, _)| *t == team).and_then(|(_, v)| *v);
+    e.named = [named_of(my_team), dec.players().iter().find_map(|p| p.team.filter(|t| *t != my_team)).and_then(named_of)];
     e
 }
 

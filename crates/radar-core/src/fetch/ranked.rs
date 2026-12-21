@@ -105,6 +105,20 @@ pub struct Ranked {
     pub rank_pr_battles: f64,
     /// The ranked numbers on the random battles' scale, mixed with the random ones (`attach`).
     pub eq: Option<Equiv>,
+    /// Raw per-ship ranked combat stats kept in memory so a late `ExpectedMap` update can rescore without re-fetching.
+    #[serde(skip)]
+    pub rank_ships: std::sync::Arc<HashMap<String, super::Combat>>,
+}
+
+impl Ranked {
+    /// Recomputes `rank_pr` and `rank_pr_battles` against `expected` and clears `eq` for the next `attach()`.
+    pub fn rescore(&mut self, expected: &ExpectedMap) {
+        let rank_pr_battles = crate::rating::counted(&self.rank_ships, expected);
+        let rank_pr = crate::rating::overall_ratios(&self.rank_ships, expected).map(crate::rating::pr).filter(|_| rank_pr_battles > 0.0);
+        self.rank_pr_battles = rank_pr_battles;
+        self.rank_pr = rank_pr;
+        self.eq = None;
+    }
 }
 
 /// Ranked numbers on the random battles' scale (`to_random`), each (n × converted ranked + 20 × random) / (n + 20) with
@@ -190,7 +204,7 @@ pub fn equate(r: &Ranked, overall_pr: Option<f64>, score: Option<f64>, ship_wr_a
 }
 
 /// Puts a ranked battle's numbers on a roster row: `ranked`, its `eq`, and the score on the random scale with its band
-/// (the 大佬 / 不如脚本 tags and the centre figure follow it).
+/// (the 大佬 tag and the centre figure follow it).
 pub fn attach(p: &mut crate::battle::PlayerView, ranked: Option<Ranked>) {
     p.ranked = ranked.map(|mut r| {
         r.eq = Some(equate(&r, p.overall.as_ref().and_then(|o| o.pr), p.score, p.ship_stats.as_ref().and_then(|s| s.win_rate_adj)));
@@ -303,10 +317,9 @@ fn seasons(account: &Value, infos: &Infos, now: i64) -> (Vec<Season>, Option<Lea
     (list, league)
 }
 
-/// `ranked` for one account from vortex's three answers and WG's season answer (`Value::Null` when they failed).
+/// `ranked` for one account from vortex's account (`data[id]`) and ship answers, plus WG's season answer (`Value::Null` when failed).
 #[allow(clippy::too_many_arguments)]
-fn read(id: &str, ship: &str, account: &Value, ship_solo: &Value, ship_rank: &Value, season: &Value, infos: &Infos, now: i64, expected: &ExpectedMap) -> Option<Ranked> {
-    let acc = &account["data"][id];
+fn read(id: &str, ship: &str, acc: &Value, ship_solo: &Value, ship_rank: &Value, season: &Value, infos: &Infos, now: i64, expected: &ExpectedMap) -> Option<Ranked> {
     if acc["hidden_profile"].as_bool() == Some(true) || !acc["statistics"].is_object() {
         return None;
     }
@@ -316,26 +329,30 @@ fn read(id: &str, ship: &str, account: &Value, ship_solo: &Value, ship_rank: &Va
     let (seasons, league) = seasons(&season["data"][id], infos, now);
     // the account's ranked PR, as the curve was made: every ranked ship with expected values, nothing padded
     let ships: HashMap<String, super::Combat> = ship_rank["data"][id]["statistics"].as_object().into_iter().flatten().map(|(sid, v)| (sid.clone(), super::parse::parse_combat(&v["rank_solo"]))).collect();
-    let rank_pr_battles = crate::rating::counted(&ships, expected);
-    let rank_pr = crate::rating::overall_ratios(&ships, expected).map(crate::rating::pr).filter(|_| rank_pr_battles > 0.0);
-    Some(Ranked {
+    let mut ranked = Ranked {
         solo: Line::of(&stats["pvp_solo"]),
         rank: Line::of(&stats["rank_solo"]),
         ship: blend(ship_rank_line, ship_solo),
         league,
         seasons,
         ship_rank: ship_rank_line,
-        rank_pr,
-        rank_pr_battles,
+        rank_pr: None,
+        rank_pr_battles: 0.0,
         eq: None,
-    })
+        rank_ships: std::sync::Arc::new(ships),
+    };
+    ranked.rescore(expected);
+    Some(ranked)
 }
 
-/// `ranked` for every (account id, ship id) of a ranked roster: three vortex requests a player, two WG ones in all.
+/// `ranked` for every unique (account id, ship id) of a ranked roster: reuses the battle's vortex account lookup when
+/// already fetched, plus two per-ship vortex requests a player and two WG ones in all.
 /// A player whose account answer failed or is hidden is left out.
 pub async fn fetch_ranked(clients: &Clients, region: Region, players: &[(String, String)], expected: &ExpectedMap) -> HashMap<String, Ranked> {
     let base = vortex_base(region);
-    let ids = players.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",");
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&(String, String)> = players.iter().filter(|(id, _)| seen.insert(id.as_str())).collect();
+    let ids = unique.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",");
     let wg = &clients.wg;
     let wg_call = |method: &'static str, params: Vec<(&'static str, String)>| async move {
         let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -349,13 +366,21 @@ pub async fn fetch_ranked(clients: &Clients, region: Region, players: &[(String,
     };
     // shortcut: season names in Chinese whatever the UI language, fine for a test build; pass the UI's language when it ships
     let wg_side = async { tokio::join!(wg_call("seasons/accountinfo", vec![("account_id", ids.clone())]), wg_call("seasons/info", vec![("language", "zh-cn".into())])) };
-    let vortex_side = futures::future::join_all(players.iter().map(|(id, _)| async move {
+    let vortex_side = futures::future::join_all(unique.iter().map(|(id, _)| async move {
+        let acc = async { clients.vortex_account(region, id).await.ok() };
         let get = |path: String| async move { clients.vortex.wg_json(&path).await.unwrap_or(Value::Null) };
-        tokio::join!(get(format!("{base}{id}/")), get(format!("{base}{id}/ships/pvp_solo/")), get(format!("{base}{id}/ships/rank_solo/")))
+        tokio::join!(acc, get(format!("{base}{id}/ships/pvp_solo/")), get(format!("{base}{id}/ships/rank_solo/")))
     }));
     let ((season, info), answers) = tokio::join!(wg_side, vortex_side);
     let (infos, now) = (infos(&info), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
-    players.iter().zip(answers).filter_map(|((id, ship), (account, solo, rank))| Some((id.clone(), read(id, ship, &account, &solo, &rank, &season, &infos, now, expected)?))).collect()
+    unique
+        .into_iter()
+        .zip(answers)
+        .filter_map(|((id, ship), (account, solo, rank))| {
+            let acc = account.as_deref().unwrap_or(&Value::Null);
+            Some((id.clone(), read(id, ship, acc, &solo, &rank, &season, &infos, now, expected)?))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -406,14 +431,14 @@ mod tests {
 
     #[test]
     fn a_hidden_or_failed_account_has_nothing() {
-        let hidden = json!({ "data": { "7": { "hidden_profile": true } } });
+        let hidden = json!({ "hidden_profile": true });
         let none = ExpectedMap::new();
         assert!(read("7", "1", &hidden, &Value::Null, &Value::Null, &Value::Null, &Infos::new(), 0, &none).is_none());
         assert!(read("7", "1", &Value::Null, &Value::Null, &Value::Null, &Value::Null, &Infos::new(), 0, &none).is_none());
-        let account = json!({ "data": { "7": { "statistics": {
+        let account = json!({ "statistics": {
             "pvp_solo": { "battles_count": 100, "wins": 55, "damage_dealt": 5_000_000, "original_exp": 120_000 },
             "rank_solo": { "battles_count": 10, "wins": 6, "damage_dealt": 600_000, "original_exp": 15_000 }
-        }}}});
+        }});
         let ship = |mode: &str| json!({ "data": { "7": { "statistics": { "1": { mode: { "battles_count": 4, "wins": 2, "damage_dealt": 200_000, "frags": 4, "original_exp": 4_000 } } } } } });
         let expected = ExpectedMap::from([("1".to_string(), crate::expected::Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 })]);
         let got = read("7", "1", &account, &ship("pvp_solo"), &ship("rank_solo"), &Value::Null, &Infos::new(), 0, &expected).unwrap();
@@ -474,5 +499,54 @@ mod tests {
         let o = p.overall.as_ref().unwrap();
         assert_eq!((Some(o.win_rate), o.pr), (e.win_rate, e.pr));
         assert_eq!(p.inputs.overall_wins, Some((e.win_rate.unwrap() * 10.0).round() as u64));
+    }
+
+    #[test]
+    fn ranked_reuses_battle_vortex_account_and_fetches_when_missing() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = crate::fetch::tests::quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            if url.contains("seasons/") {
+                return (std::time::Duration::ZERO, Some(json!({"status": "ok", "data": {}})));
+            }
+            let id = url.split("accounts/").nth(1).and_then(|s| s.split('/').next()).unwrap_or_default();
+            if url.contains("/ships/pvp_solo/") {
+                return (std::time::Duration::ZERO, Some(json!({"status": "ok", "data": {id: {"statistics": {"1": {"pvp_solo": {"battles_count": 20, "wins": 11, "damage_dealt": 1_000_000, "original_exp": 20_000}}}}}})));
+            }
+            if url.contains("/ships/rank_solo/") {
+                return (std::time::Duration::ZERO, Some(json!({"status": "ok", "data": {id: {"statistics": {"1": {"rank_solo": {"battles_count": 10, "wins": 6, "damage_dealt": 600_000, "original_exp": 15_000}}}}}})));
+            }
+            (
+                std::time::Duration::ZERO,
+                Some(json!({"status": "ok", "data": {id: {"statistics": {
+                    "pvp": {"battles_count": 100, "wins": 55},
+                    "pvp_solo": {"battles_count": 100, "wins": 55, "damage_dealt": 5_000_000, "original_exp": 120_000},
+                    "rank_solo": {"battles_count": 10, "wins": 6, "damage_dealt": 600_000, "original_exp": 15_000}
+                }}}})),
+            )
+        }));
+        let mut c = crate::fetch::tests::clients(http);
+        c.begin_battle(Vec::new());
+        let expected = ExpectedMap::from([("1".to_string(), crate::expected::Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 })]);
+
+        let got = crate::fetch::tests::paused().block_on(async {
+            // Player 7 already fetched in opening battle lookup; player 8 came from compressed shared cache (not in battle map).
+            let _ = c.vortex_account(Region::Asia, "7").await.unwrap();
+            log.lock().unwrap().clear();
+            // Duplicate seat for player 7 must be deduplicated too.
+            let asked = vec![("7".into(), "1".into()), ("7".into(), "1".into()), ("8".into(), "1".into())];
+            fetch_ranked(&c, Region::Asia, &asked, &expected).await
+        });
+
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["7"].solo.xp, 120_000);
+        assert_eq!(got["8"].solo.xp, 120_000);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/7/")).count(), 0, "player 7 account should be reused: {sent:?}");
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/7/ships/pvp_solo/")).count(), 1, "duplicate seat should be deduped: {sent:?}");
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/7/ships/rank_solo/")).count(), 1);
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/8/")).count(), 1, "missing raw account should be fetched once: {sent:?}");
     }
 }

@@ -63,7 +63,8 @@ pub(super) fn choice(size: f32, on: bool, hover: bool) -> Ink {
 impl<'a> Pen<'a> {
     pub(super) fn new(v: &View, measure: &'a dyn TextMeasure) -> Self {
         crate::lang::set(v.prefs.lang);
-        let scale = v.scale.max(1.0);
+        let scale = v.scale.max(0.5);
+        let left = if is_compact(v.size) { 26.0 } else { SIDE + 26.0 };
         Pen {
             items: Vec::new(),
             hits: Vec::new(),
@@ -71,8 +72,8 @@ impl<'a> Pen<'a> {
             measure,
             id: ("", 0),
             clip: Rect::new(0.0, 0.0, v.size.0, v.size.1),
-            pane: (SIDE + 26.0, v.size.0 - 26.0),
-            hair: scale.floor() / scale,
+            pane: (left, v.size.0 - 26.0),
+            hair: if scale >= 1.0 { scale.floor() / scale } else { 1.0 },
             scale,
             zh: v.prefs.zh,
             maps: v.prefs.maps,
@@ -149,19 +150,21 @@ impl<'a> Pen<'a> {
             _ => (v.size.1 - 6.0 - h).max(6.0),
         };
         self.section("tip");
-        let first = self.items.len();
-        self.fill(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, Color { a: 0.35, ..WHITE }); // stands out on the dark column too
-        self.fill(x, y, w, h, 6.0, Color::hex(0x1d2228, 1.0));
-        match (body, said.map(|s| s.words)) {
-            (Some(lines), _) => {
-                for (i, line) in lines.iter().enumerate() {
-                    self.put(line, x + 12.0, y + 9.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, ink);
+        let s = anim::ease_at(&anim::TIP_IN, v.fx.tip, anim::TIP_D);
+        let a = anim::ease_at(&anim::MODAL_BG, v.fx.tip, anim::TIP_D);
+        self.with_group(0.0, 4.0 * (1.0 - s), 0.97 + 0.03 * s, (x + w / 2.0, y + h / 2.0), a, |pen| {
+            pen.fill(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, Color { a: 0.35, ..WHITE }); // stands out on the dark column too
+            pen.fill(x, y, w, h, 6.0, Color::hex(0x1d2228, 1.0));
+            match (body, said.map(|s| s.words)) {
+                (Some(lines), _) => {
+                    for (i, line) in lines.iter().enumerate() {
+                        pen.put(line, x + 12.0, y + 9.0 + 23.0 * i as f32 + base(23.0, 15.0), Align::Left, ink);
+                    }
                 }
+                (None, Some(Words::Table(t, swatch))) => pen.table_tip(&t, swatch, x, y, w),
+                _ => {}
             }
-            (None, Some(Words::Table(t, swatch))) => self.table_tip(&t, swatch, x, y, w),
-            _ => {}
-        }
-        shade(&mut self.items[first..], ease("power2.out", v.fx.tip, 0.15), 0.0, 0.0);
+        });
     }
     /// How wide the labels and the values of a table tip are: of the first pair of each line, then of the second.
     fn table_cols(&self, t: &recent::Tip, swatch: bool) -> [f32; 4] {
@@ -251,6 +254,19 @@ impl<'a> Pen<'a> {
     pub(super) fn next(&mut self) {
         self.id.1 += 1;
     }
+    /// Wraps `draw` in `PushGroup`/`PopGroup` only when a transform or opacity is actually active.
+    pub(super) fn with_group(&mut self, dx: f32, dy: f32, scale: f32, origin: (f32, f32), opacity: f32, draw: impl FnOnce(&mut Self)) {
+        let active = opacity < 0.999 || dx.abs() > 0.01 || dy.abs() > 0.01 || (scale - 1.0).abs() > 1e-4;
+        if active {
+            self.item(Kind::PushGroup { dx, dy, scale, origin, opacity: opacity.clamp(0.0, 1.0) });
+            self.next();
+        }
+        draw(self);
+        if active {
+            self.item(Kind::PopGroup);
+            self.next();
+        }
+    }
     /// Every text is written in Chinese and drawn and measured in the language of 设置 (`lang::t`); `wide` and `put`
     /// take one already worded.
     pub(super) fn width(&self, text: &str, ink: Ink) -> f32 {
@@ -307,6 +323,13 @@ impl<'a> Pen<'a> {
     }
     /// A titled card of name, class and figures; the names in `size`. Returns its bottom.
     pub(super) fn list(&mut self, y: f32, title: &str, note: &str, tip: &'static str, size: f32, rows: &[(impl AsRef<str>, impl AsRef<str>, Vec<(String, Color)>)]) -> f32 {
+        self.list_inner(y, title, note, tip, size, rows, false)
+    }
+    /// Like `list`, but `kind` is already worded (e.g. contains raw player names) and is not passed through `lang::t`.
+    pub(super) fn list_raw(&mut self, y: f32, title: &str, note: &str, tip: &'static str, size: f32, rows: &[(impl AsRef<str>, impl AsRef<str>, Vec<(String, Color)>)]) -> f32 {
+        self.list_inner(y, title, note, tip, size, rows, true)
+    }
+    fn list_inner(&mut self, y: f32, title: &str, note: &str, tip: &'static str, size: f32, rows: &[(impl AsRef<str>, impl AsRef<str>, Vec<(String, Color)>)], raw_kind: bool) -> f32 {
         let top = self.heading(y, title, note);
         if !rows.is_empty() {
             self.fill(self.pane.0, top, self.pane.1 - self.pane.0, 48.0 * rows.len() as f32, 8.0, WHITE);
@@ -325,9 +348,37 @@ impl<'a> Pen<'a> {
                 right -= self.width(figure, ink) + 14.0;
             }
             let (x, kind_ink) = (self.pane.0 + 16.0, (16.0, 400, MUTE));
-            let room = right + 14.0 - x - self.width(kind, kind_ink) - 20.0;
-            let w = self.ell(name, x, c - size * 0.75 + base(size * 1.5, size), room, Align::Left, (size, 600, INK));
-            self.text(kind, x + w + 10.0, c - 12.0 + base(24.0, 16.0), Align::Left, kind_ink);
+            let fig_left = if figures.is_empty() { self.pane.1 - 16.0 } else { right + 14.0 - 10.0 };
+            let avail = (fig_left - x).max(0.0);
+            let kind_w = if kind.is_empty() {
+                0.0
+            } else if raw_kind {
+                self.wide(kind, kind_ink)
+            } else {
+                self.width(kind, kind_ink)
+            };
+            let room = if kind.is_empty() {
+                avail
+            } else {
+                // Cap kind's reservation so long alert reasons truncate instead of dropping name.
+                let usable = (avail - 10.0).max(0.0);
+                usable - kind_w.min(usable * 0.5)
+            };
+            let w = if room > 0.0 && !name.is_empty() {
+                self.ell(name, x, c - size * 0.75 + base(size * 1.5, size), room, Align::Left, (size, 600, INK))
+            } else {
+                0.0
+            };
+            let kind_x = if w > 0.0 { x + w + 10.0 } else { x };
+            let kind_room = (fig_left - kind_x).max(0.0);
+            if kind_room > 0.0 && !kind.is_empty() {
+                let kind_y = c - 12.0 + base(24.0, 16.0);
+                if raw_kind {
+                    self.cut(kind, kind_x, kind_y, kind_room, Align::Left, kind_ink);
+                } else {
+                    self.ell(kind, kind_x, kind_y, kind_room, Align::Left, kind_ink);
+                }
+            }
         }
         let bottom = top + 48.0 * rows.len() as f32;
         self.tip(Rect::new(self.pane.0, y + 14.0, self.pane.1 - self.pane.0, bottom - y - 14.0), tip);
@@ -342,26 +393,51 @@ pub(super) fn shade(items: &mut [Item<Style>], alpha: f32, dx: f32, dy: f32) {
         return;
     }
     let move_by = |r: &mut Rect| (r.x, r.y) = (r.x + dx, r.y + dy);
+    let mut group_depth = 0usize;
     for item in items {
+        let a = if group_depth == 0 { alpha } else { 1.0 };
         match &mut item.kind {
             Kind::Fill { rect, color, .. } | Kind::Border { rect, color, .. } | Kind::Icon { rect, color, .. } => {
-                move_by(rect);
-                color.a *= alpha;
+                if group_depth == 0 {
+                    move_by(rect);
+                }
+                color.a *= a;
             }
             Kind::Text { x, y, color, .. } | Kind::Styled { x, y, color, .. } => {
-                (*x, *y) = (*x + dx, *y + dy);
-                color.a *= alpha;
+                if group_depth == 0 {
+                    (*x, *y) = (*x + dx, *y + dy);
+                }
+                color.a *= a;
             }
             Kind::Line { points, color, .. } => {
-                points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
-                color.a *= alpha;
+                if group_depth == 0 {
+                    points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+                }
+                color.a *= a;
             }
             Kind::Image { rect, opacity, .. } => {
-                move_by(rect);
-                *opacity *= alpha;
+                if group_depth == 0 {
+                    move_by(rect);
+                }
+                *opacity *= a;
             }
-            Kind::PushClip { rect, .. } => move_by(rect),
+            Kind::PushClip { rect, .. } => {
+                if group_depth == 0 {
+                    move_by(rect);
+                }
+            }
+            Kind::PushGroup { dx: gx, dy: gy, opacity, .. } => {
+                if group_depth == 0 {
+                    *gx += dx;
+                    *gy += dy;
+                    *opacity *= alpha;
+                }
+                group_depth += 1;
+            }
             Kind::PopClip => {}
+            Kind::PopGroup => {
+                group_depth = group_depth.saturating_sub(1);
+            }
         }
     }
 }
@@ -374,23 +450,82 @@ pub(super) fn joins(piece: &str, c: char) -> bool {
 /// `text` in lines of at most `room`. Figures and Latin words stay whole, and a closing mark stays with the character
 /// before it.
 pub(super) fn wrap(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
-    let mut pieces: Vec<String> = Vec::new();
-    for c in text.chars() {
-        let whole = pieces.last().is_some_and(|p| joins(p, c));
-        match pieces.last_mut().filter(|_| whole) {
-            Some(p) => p.push(c),
-            None => pieces.push(c.into()),
-        }
-    }
-    let mut lines = vec![String::new()];
-    for p in pieces {
-        let line = lines.last_mut().unwrap();
-        if !line.is_empty() && width(&(line.clone() + &p)) > room {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut piece_start: Option<usize> = None;
+
+    let mut push_piece = |piece: &str| {
+        let prev_len = line.len();
+        line.push_str(piece);
+        if prev_len > 0 && width(&line) > room {
+            line.truncate(prev_len);
+            lines.push(std::mem::take(&mut line));
             // an English line does not start with the space it broke at
-            lines.push(if p == " " { String::new() } else { p });
-        } else {
-            line.push_str(&p);
+            if piece != " " {
+                line.push_str(piece);
+            }
+        }
+    };
+
+    for (i, c) in text.char_indices() {
+        if let Some(start) = piece_start {
+            if joins(&text[start..i], c) {
+                continue;
+            }
+            push_piece(&text[start..i]);
+        }
+        piece_start = Some(i);
+    }
+    if let Some(start) = piece_start {
+        push_piece(&text[start..]);
+    }
+    lines.push(line);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_ref(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
+        let mut pieces: Vec<String> = Vec::new();
+        for c in text.chars() {
+            let whole = pieces.last().is_some_and(|p| joins(p, c));
+            match pieces.last_mut().filter(|_| whole) {
+                Some(p) => p.push(c),
+                None => pieces.push(c.into()),
+            }
+        }
+        let mut lines = vec![String::new()];
+        for p in pieces {
+            let line = lines.last_mut().unwrap();
+            if !line.is_empty() && width(&(line.clone() + &p)) > room {
+                lines.push(if p == " " { String::new() } else { p });
+            } else {
+                line.push_str(&p);
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn wrap_matches_reference_across_scripts_and_edge_cases() {
+        let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 6.0 } else { 10.0 }).sum::<f32>();
+        let cases = [
+            ("", 40.0),
+            ("对局开始，1.20表示", 40.0),
+            ("我方50%线", 35.0),
+            ("hello world well-known ship", 60.0),
+            ("a superlongunbreakableword next", 50.0),
+            ("a  b\nc d", 12.0),
+            ("line1\nline2", 40.0),
+            ("a ", 10.0),
+            ("测", 5.0),
+            ("中文。", 20.0),
+            ("foo。」bar", 35.0),
+        ];
+        for (text, room) in cases {
+            assert_eq!(wrap(text, room, &wide), wrap_ref(text, room, &wide), "text={text:?} room={room}");
         }
     }
-    lines
 }

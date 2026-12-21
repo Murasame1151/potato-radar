@@ -7,10 +7,176 @@ use crate::upload::find_replay;
 use crate::win::Token;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+const LOG_CACHE_SLOTS: usize = 4;
+const LOG_CACHE_ENTRY_MAX: usize = 16 << 20;
+const LOG_CACHE_TOTAL_MAX: usize = 32 << 20;
+const LIST_CACHE_DIRS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogStamp {
+    is_pack: bool,
+    len: u64,
+    mtime: SystemTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: SystemTime,
+}
+
+struct LogCacheEntry {
+    dir: PathBuf,
+    id: String,
+    stamp: LogStamp,
+    bytes: Arc<Vec<u8>>,
+}
+
+struct HeadCacheEntry {
+    stamp: LogStamp,
+    full: bool,
+    /// `Some((battle, account, region))` when the first line holds a recorded battle object.
+    recorded: Option<(Value, Option<i64>, Option<crate::game::Region>)>,
+}
+
+struct ListCacheDir {
+    dir: PathBuf,
+    heads: HashMap<String, HeadCacheEntry>,
+    /// Replays already decoded without finding an ending outcome, keyed by id.
+    unfinished: HashMap<String, (PathBuf, FileStamp, PathBuf)>,
+    /// Replay owner account lookups for logs whose battle header lacks `account_id`.
+    owners: HashMap<String, (PathBuf, FileStamp, Option<i64>)>,
+}
+
+fn log_cache() -> &'static Mutex<VecDeque<LogCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<LogCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn list_cache() -> &'static Mutex<VecDeque<ListCacheDir>> {
+    static CACHE: OnceLock<Mutex<VecDeque<ListCacheDir>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    if !crate::own::file(path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp { len: meta.len(), mtime: meta.modified().ok()? })
+}
+
+/// Whether an OS I/O error is transient (e.g. file locked by the game or AV while flushing/scanning).
+fn is_transient_io(io: &std::io::Error) -> bool {
+    matches!(
+        io.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::TimedOut
+    ) || matches!(io.raw_os_error(), Some(32 | 33))
+}
+
+fn transient_anyhow_io(err: &anyhow::Error) -> bool {
+    err.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(is_transient_io)
+}
+
+fn active_log_file(log_dir: &Path, id: &str) -> Option<(PathBuf, bool, Option<LogStamp>)> {
+    let jsonl = log_file(log_dir, id);
+    if !crate::own::absent(&jsonl) {
+        if !crate::own::file(&jsonl) {
+            return None;
+        }
+        let stamp = std::fs::symlink_metadata(&jsonl)
+            .ok()
+            .and_then(|m| Some(LogStamp { is_pack: false, len: m.len(), mtime: m.modified().ok()? }));
+        return Some((jsonl, false, stamp));
+    }
+    let packed = jsonl.with_extension("pack");
+    if !crate::own::file(&packed) {
+        return None;
+    }
+    let stamp = std::fs::symlink_metadata(&packed)
+        .ok()
+        .and_then(|m| Some(LogStamp { is_pack: true, len: m.len(), mtime: m.modified().ok()? }));
+    Some((packed, true, stamp))
+}
+
+fn invalidate_log_cache(log_dir: &Path, id: &str) {
+    let mut cache = log_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| !(e.dir == log_dir && e.id == id));
+    drop(cache);
+    let mut lists = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = lists.iter_mut().find(|d| d.dir == log_dir) {
+        d.heads.remove(id);
+        d.unfinished.remove(id);
+        d.owners.remove(id);
+    }
+}
+
+fn replay_map(dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let entries = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten();
+    let mut map = HashMap::new();
+    for d in dirs {
+        for e in entries(d) {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let nested = is_dir.then(|| entries(&e.path())).into_iter().flatten();
+            for item in std::iter::once(e).chain(nested) {
+                let name = item.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(id) = s.get(..15).filter(|id| is_id(id) && s.as_bytes().get(15) == Some(&b'_')) else { continue };
+                if map.contains_key(id) {
+                    continue;
+                }
+                if item.file_type().ok().is_some_and(|t| t.is_file()) {
+                    let path = item.path();
+                    if replay::is_replay(&path) {
+                        map.insert(id.to_owned(), path);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+static LOG_UNPACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    static REPLAY_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Updates `history-results.json` for a single battle `id` (O(1) per commit instead of scanning every log with `list`).
+pub fn record_result(cache: &Path, replay_dirs: &[PathBuf], defs: &Path, id: &str, known_outcome: Option<(&str, u64)>) {
+    if !is_id(id) {
+        return;
+    }
+    let saved = match std::fs::read(cache) {
+        Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
+        Err(_) => None,
+    };
+    let Some(mut known) = saved else { return };
+    if known.contains_key(id) {
+        return;
+    }
+    let found = known_outcome.or_else(|| {
+        let ended = |(arena, stream): (Value, Vec<u8>)| replay::results(&stream).and_then(|r| replay::outcome(&r)).or_else(|| replay::decoded_outcome(defs, &arena, &stream));
+        find_replay(replay_dirs, id).and_then(|f| replay::read(&f).ok()).and_then(ended)
+    });
+    let Some((result, duration)) = found else { return };
+    known.insert(id.to_owned(), json!({ "result": result, "duration": duration }));
+    if let Err(e) = crate::cache::replace(cache, Value::Object(known).to_string()) {
+        eprintln!("对局结果缓存保存失败: {e}");
+    }
+}
 
 /// Newest first, one `{id, battle, result, duration}` per log. `battle` is the log's first line as stored;
 /// `result` ("win" | "loss" | "draw") and `duration` (seconds) come from the finished replay `<id>_*.wowsreplay`
@@ -19,6 +185,18 @@ use std::time::{Duration, Instant, SystemTime};
 /// Results found are kept in `cache`, a JSON object by id: the game only keeps its newest replays.
 /// Logs that cannot be read are skipped.
 pub fn list(log_dir: &Path, replay_dirs: &[PathBuf], cache: &Path, defs: &Path) -> Vec<Value> {
+    list_with(log_dir, replay_dirs, cache, defs, try_first_line, replay::read, replay::try_owner_account)
+}
+
+fn list_with(
+    log_dir: &Path,
+    replay_dirs: &[PathBuf],
+    cache: &Path,
+    defs: &Path,
+    mut read_head: impl FnMut(&Path, &str, bool) -> anyhow::Result<Option<Value>>,
+    mut read_replay: impl FnMut(&Path) -> anyhow::Result<(Value, Vec<u8>)>,
+    mut read_owner: impl FnMut(&Path) -> std::io::Result<Option<i64>>,
+) -> Vec<Value> {
     // A replay may be gone for good: never replace unreadable results with just the ones still on disk.
     let saved = match std::fs::read(cache) {
         Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes).ok(),
@@ -28,33 +206,144 @@ pub fn list(log_dir: &Path, replay_dirs: &[PathBuf], cache: &Path, defs: &Path) 
     let writable = saved.is_some();
     let mut known = saved.unwrap_or_default();
     let before = known.len();
-    let mut out = Vec::new();
-    for id in log_ids(log_dir) {
-        // Only a cached row can use a preview. Read and parse the entire header
-        // before considering a new replay for the results cache.
-        let cached = known.contains_key(&id);
-        let Some(mut head) = first_line(log_dir, &id, cached) else { continue };
-        let Some(battle) = head.get_mut("battle").map(Value::take).filter(Value::is_object) else { continue };
-        if !battle_recorded(&battle) {
-            continue;
-        }
-        // shortcut: a replay that never gets results and whose battle the game did not see end (left mid-battle) is
-        // decoded again on every call, remember its size here if the history tab ever feels slow
-        if !cached {
-            let ended = |(arena, stream): (Value, Vec<u8>)| replay::results(&stream).and_then(|r| replay::outcome(&r)).or_else(|| replay::decoded_outcome(defs, &arena, &stream));
-            if let Some((result, duration)) = find_replay(replay_dirs, &id).and_then(|f| replay::read(&f).ok()).and_then(ended) {
-                known.insert(id.clone(), json!({ "result": result, "duration": duration }));
+    let ids = log_ids(log_dir);
+    let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut replays: Option<HashMap<String, PathBuf>> = None;
+    let mut find = |id: &str| -> Option<PathBuf> {
+        replays.get_or_insert_with(|| replay_map(replay_dirs)).get(id).cloned()
+    };
+    let mut cached_dir = {
+        let mut lists = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = lists.iter().position(|d| d.dir == log_dir) {
+            lists.remove(pos).unwrap()
+        } else {
+            ListCacheDir {
+                dir: log_dir.to_path_buf(),
+                heads: HashMap::new(),
+                unfinished: HashMap::new(),
+                owners: HashMap::new(),
             }
         }
-        let (mut account, mut region, _) = battle_owner(&battle);
+    };
+    cached_dir.heads.retain(|id, _| id_set.contains(id.as_str()));
+    cached_dir.unfinished.retain(|id, _| id_set.contains(id.as_str()));
+    cached_dir.owners.retain(|id, _| id_set.contains(id.as_str()));
+
+    let mut out = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if !is_id(id) {
+            continue;
+        }
+        // Only a cached row can use a preview. Read and parse the entire header
+        // before considering a new replay for the results cache.
+        let cached = known.contains_key(id);
+        let stamp = active_log_file(log_dir, id).and_then(|(_, _, st)| st);
+        let head_hit = stamp.and_then(|st| {
+            let entry = cached_dir.heads.get(id)?;
+            (entry.stamp == st && (cached || entry.full)).then(|| entry.recorded.clone())
+        });
+        let recorded = match head_hit {
+            Some(entry) => entry,
+            None => match read_head(log_dir, id, cached) {
+                Err(e) if transient_anyhow_io(&e) => {
+                    cached_dir.heads.remove(id);
+                    None
+                }
+                res => {
+                    let parsed = res.ok().flatten().and_then(|mut head| {
+                        let battle = head.get_mut("battle").map(Value::take).filter(Value::is_object)?;
+                        if !battle_recorded(&battle) {
+                            return None;
+                        }
+                        let (account, region, _) = battle_owner(&battle);
+                        Some((battle, account, region))
+                    });
+                    if let Some(st) = stamp {
+                        cached_dir.heads.insert(id.clone(), HeadCacheEntry { stamp: st, full: !cached, recorded: parsed.clone() });
+                    }
+                    parsed
+                }
+            },
+        };
+        let Some((battle, mut account, mut region)) = recorded else { continue };
+        if !cached {
+            if let Some(file) = find(id) {
+                let r_stamp = file_stamp(&file);
+                let skip = r_stamp.is_some_and(|st| {
+                    cached_dir.unfinished.get(id).is_some_and(|(p, prev, d)| *p == file && *prev == st && d.as_path() == defs)
+                });
+                if !skip {
+                    #[cfg(test)]
+                    REPLAY_DECODE_COUNT.with(|c| c.set(c.get() + 1));
+                    let ended = |(arena, stream): (Value, Vec<u8>)| replay::results(&stream).and_then(|r| replay::outcome(&r)).or_else(|| replay::decoded_outcome(defs, &arena, &stream));
+                    match read_replay(&file) {
+                        Ok(pair) => {
+                            if let Some((result, duration)) = ended(pair) {
+                                known.insert(id.clone(), json!({ "result": result, "duration": duration }));
+                                cached_dir.unfinished.remove(id);
+                            } else if let Some(st) = r_stamp {
+                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf()));
+                            }
+                        }
+                        Err(e) if transient_anyhow_io(&e) => {
+                            cached_dir.unfinished.remove(id);
+                        }
+                        Err(_) => {
+                            if let Some(st) = r_stamp {
+                                cached_dir.unfinished.insert(id.clone(), (file, st, defs.to_path_buf()));
+                            }
+                        }
+                    }
+                }
+            } else {
+                cached_dir.unfinished.remove(id);
+            }
+        } else {
+            cached_dir.unfinished.remove(id);
+        }
         if account.is_none() {
-            account = find_replay(replay_dirs, &id).and_then(|f| replay::owner_account(&f));
+            if let Some(file) = find(id) {
+                let r_stamp = file_stamp(&file);
+                let hit = r_stamp.and_then(|st| {
+                    let (p, prev, acc) = cached_dir.owners.get(id)?;
+                    (*p == file && *prev == st).then_some(*acc)
+                });
+                account = match hit {
+                    Some(acc) => acc,
+                    None => match read_owner(&file) {
+                        Ok(acc) => {
+                            if let Some(st) = r_stamp {
+                                cached_dir.owners.insert(id.clone(), (file, st, acc));
+                            }
+                            acc
+                        }
+                        Err(e) if is_transient_io(&e) => {
+                            cached_dir.owners.remove(id);
+                            None
+                        }
+                        Err(_) => {
+                            if let Some(st) = r_stamp {
+                                cached_dir.owners.insert(id.clone(), (file, st, None));
+                            }
+                            None
+                        }
+                    },
+                };
+            }
         }
         if region.is_none() {
             region = account.and_then(crate::game::Region::from_account);
         }
-        let found = known.get(&id);
+        let found = known.get(id);
         out.push(json!({ "id": id, "battle": battle, "result": found.map(|f| &f["result"]), "duration": found.map(|f| &f["duration"]), "account": account, "region": region }));
+    }
+    {
+        let mut lists = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|d| d.dir != log_dir);
+        lists.push_back(cached_dir);
+        while lists.len() > LIST_CACHE_DIRS {
+            lists.pop_front();
+        }
     }
     if writable && known.len() != before {
         if let Err(e) = crate::cache::replace(cache, Value::Object(known).to_string()) {
@@ -76,44 +365,68 @@ pub fn curve(log_dir: &Path, id: &str) -> Option<Vec<(f64, f64)>> {
         sec: Option<f64>,
         p: Option<f64>,
     }
-    let log = read_log(log_dir, id)?;
+    let log = read_log_shared(log_dir, id)?;
     // neither the first line (the battle) nor a last one still being written is a frame
     let points: Vec<_> = log.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Frame>(line).ok()).filter_map(|f| Some((f.live.sec?, f.live.p?))).filter(|(s, p)| s.is_finite() && p.is_finite()).collect();
     (!points.is_empty()).then_some(points)
 }
 
+fn players_of(log: &[u8]) -> Option<Value> {
+    lines_back(log).filter_map(|mut v| Some(v.get_mut("live")?.get_mut("players")?.take())).find(|p| p.as_array().is_some_and(|a| !a.is_empty()))
+}
+
 /// What every player of one past battle did: the `live.players` of its last frame that has them, which is the settled one
 /// once there is one (`Settler`; the game's own frames after the battle have none). None when there is no such log, or it is from before 2026-12-11 06:09, when they were not kept yet.
 pub fn players(log_dir: &Path, id: &str) -> Option<Value> {
-    let log = read_log(log_dir, id)?;
-    let found = lines_back(&log).filter_map(|mut v| Some(v.get_mut("live")?.get_mut("players")?.take())).find(|p| p.as_array().is_some_and(|a| !a.is_empty()));
+    let log = read_log_shared(log_dir, id)?;
+    players_of(&log)
+}
+
+/// What every player of one past battle pulled (`live.pulls` of the last frame that has them).
+pub fn pulls(log_dir: &Path, id: &str) -> Option<Value> {
+    let log = read_log_shared(log_dir, id)?;
+    let found = lines_back(&log).filter_map(|mut v| Some(v.get_mut("live")?.get_mut("pulls")?.take())).find(|p| p.as_array().is_some_and(|a| !a.is_empty()));
     found
+}
+
+fn players_judged_of(log: &[u8], id: &str, ctx: &due::Ctx, results: &Path, battle: Option<&Value>) -> Option<Value> {
+    let mut live = lines_back(log).filter_map(|mut v| Some(v.get_mut("live")?.take())).find(|l| l["players"].as_array().is_some_and(|a| !a.is_empty()))?;
+    let settled = live["settled"] == true;
+    let mut players = live["players"].take();
+    let list = players.as_array_mut()?;
+    if list.iter().all(|p| p["band"].is_null()) {
+        let logged = || lines_back(log).find_map(|v| v["live"]["sec"].as_f64());
+        let kept = || serde_json::from_str::<Value>(&std::fs::read_to_string(results).ok()?).ok()?[id]["duration"].as_f64();
+        let seconds = if settled { kept().or_else(logged) } else { live["sec"].as_f64().or_else(logged) };
+        if let Some(seconds) = seconds {
+            let owned_battle;
+            let battle = match battle {
+                Some(b) => Some(b),
+                None => {
+                    owned_battle = first_battle_of(log);
+                    owned_battle.as_ref()
+                }
+            };
+            if let Some(battle) = battle {
+                due::fill(list, battle, ctx, seconds / 60.0, settled);
+            }
+        }
+    }
+    Some(players)
 }
 
 /// `players`, each with what he should have dealt and how he compares (`due::fill`). A frame logged with them is
 /// returned as it is; one from before 2026-12-12 is judged now: the settled one over the battle's length (from
 /// `results`, the cache `list` keeps; else the last second logged), any other by the damage seen until it.
 pub fn players_judged(log_dir: &Path, id: &str, ctx: &due::Ctx, results: &Path) -> Option<Value> {
-    let log = read_log(log_dir, id)?;
-    let mut live = lines_back(&log).filter_map(|mut v| Some(v.get_mut("live")?.take())).find(|l| l["players"].as_array().is_some_and(|a| !a.is_empty()))?;
-    let settled = live["settled"] == true;
-    let mut players = live["players"].take();
-    let list = players.as_array_mut()?;
-    if list.iter().all(|p| p["band"].is_null()) {
-        let logged = || lines_back(&log).find_map(|v| v["live"]["sec"].as_f64());
-        let kept = || serde_json::from_str::<Value>(&std::fs::read_to_string(results).ok()?).ok()?[id]["duration"].as_f64();
-        let seconds = if settled { kept().or_else(logged) } else { live["sec"].as_f64().or_else(logged) };
-        if let Some((seconds, battle)) = seconds.zip(first_battle(log_dir, id)) {
-            due::fill(list, &battle, ctx, seconds / 60.0, settled);
-        }
-    }
-    Some(players)
+    let log = read_log_shared(log_dir, id)?;
+    players_judged_of(&log, id, ctx, results, None)
 }
 
 /// Where the win probability of one past battle swung and why (`swings::swings` over its logged frames); None when
 /// there is no such log.
 pub fn swings(log_dir: &Path, id: &str) -> Option<Vec<swings::Swing>> {
-    let log = read_log(log_dir, id)?;
+    let log = read_log_shared(log_dir, id)?;
     let frames: Vec<swings::Frame> = log.split(|b| *b == b'\n').skip(1).filter_map(|line| serde_json::from_value(serde_json::from_slice::<Value>(line).ok()?.get_mut("live")?.take()).ok()).collect();
     Some(swings::swings(&frames))
 }
@@ -121,22 +434,51 @@ pub fn swings(log_dir: &Path, id: &str) -> Option<Vec<swings::Swing>> {
 /// One past battle told again (`review::review`): from its log, the cache of results `list` keeps, the replay while it
 /// is still in one of `replay_dirs`, and the user's own battles. None when there is no such log.
 pub fn review(log_dir: &Path, id: &str, replay_dirs: &[PathBuf], results: &Path, rows: &[crate::recent::Row], ctx: Option<&due::Ctx>) -> Option<crate::review::Review> {
+    let log = read_log_shared(log_dir, id)?;
+    let battle = first_battle_of(&log)?;
+    review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)
+}
+
+/// Like `review`, letting the caller filter owned `rows` using the battle's owner account after reading the log once.
+pub fn review_for(
+    log_dir: &Path,
+    id: &str,
+    replay_dirs: &[PathBuf],
+    results: &Path,
+    ctx: Option<&due::Ctx>,
+    rows: &mut Vec<crate::recent::Row>,
+    filter: impl FnOnce(Option<i64>, &mut Vec<crate::recent::Row>),
+) -> Option<crate::review::Review> {
+    let log = read_log_shared(log_dir, id)?;
+    let battle = first_battle_of(&log)?;
+    filter(battle_owner(&battle).0, rows);
+    review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)
+}
+
+fn review_with_log(
+    log_dir: &Path,
+    id: &str,
+    log: &[u8],
+    battle: &Value,
+    replay_dirs: &[PathBuf],
+    results: &Path,
+    rows: &[crate::recent::Row],
+    ctx: Option<&due::Ctx>,
+) -> Option<crate::review::Review> {
     #[derive(Deserialize)]
     struct Line {
         live: crate::review::Frame,
     }
-    let log = read_log(log_dir, id)?;
-    let battle = first_battle(log_dir, id)?;
     let frames: Vec<_> = log.split(|b| *b == b'\n').skip(1).filter_map(|line| Some(serde_json::from_slice::<Line>(line).ok()?.live)).collect();
-    let judged = ctx.map_or_else(|| players(log_dir, id), |ctx| players_judged(log_dir, id, ctx, results));
+    let judged = ctx.map_or_else(|| players_of(log), |ctx| players_judged_of(log, id, ctx, results, Some(battle)));
     let players: Vec<crate::review::Did> = judged.and_then(|p| serde_json::from_value(p).ok()).unwrap_or_default();
     let replay = find_replay(replay_dirs, id).and_then(|f| replay::read(&f).ok()).and_then(|(arena, stream)| Some((arena, replay::results(&stream)?)));
     let kept = std::fs::read_to_string(results).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut all| all[id].take());
     let end = |v: &Value| Some((["win", "loss", "draw"].into_iter().find(|r| v["result"] == *r)?, v["duration"].as_f64()?));
     let end = kept.as_ref().and_then(end).or_else(|| replay.as_ref().and_then(|r| replay::outcome(&r.1)).map(|(result, seconds)| (result, seconds as f64)));
     let results = replay.as_ref().and_then(|(arena, results)| Some((results, crate::recent::digest::columns_of(arena, results)?)));
-    let clan = clan(log_dir, id, &log);
-    Some(crate::review::review(&crate::review::Input { battle: &battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
+    let clan = clan(log_dir, id, log);
+    Some(crate::review::review(&crate::review::Input { battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
 }
 
 /// Gives the battles in the log their final damage: the live feed misses every hit on a ship out of the client's sight, and
@@ -236,7 +578,7 @@ impl Settler {
             if self.tried.insert(id.clone(), now) == Some(now) {
                 continue;
             }
-            let Some(log) = read_log(&self.logs, &id) else { continue };
+            let Some(log) = read_log_uncached(&self.logs, &id) else { continue };
             let Some(last) = unsettled(&log) else {
                 self.done.insert(id);
                 continue;
@@ -255,7 +597,10 @@ impl Settler {
                     self.done.insert(id);
                 } else {
                     match crate::own::remove_file(&log_file(&self.logs, &id)) {
-                        Ok(()) => eprintln!("{id}: 结算说这局是{}，不记", unrecorded_label(&arena)),
+                        Ok(()) => {
+                            invalidate_log_cache(&self.logs, &id);
+                            eprintln!("{id}: 结算说这局是{}，不记", unrecorded_label(&arena));
+                        }
                         Err(e) => eprintln!("{id}: 不该记的局没删掉: {e}"),
                     }
                     // the battle's own loop may write the log again while it still looks players up: looked at once more
@@ -288,6 +633,7 @@ impl Settler {
                 eprintln!("{id}: 结算伤害没写进留底: {e}");
                 continue;
             }
+            invalidate_log_cache(&self.logs, &id);
             self.done.insert(id.clone());
             return Some((id, line));
         }
@@ -324,13 +670,14 @@ impl Settler {
             if quiet < QUIET {
                 continue;
             }
-            let Some(log) = read_log(&self.logs, &id) else { continue };
+            let Some(log) = read_log_uncached(&self.logs, &id) else { continue };
             if n < NEWEST && quiet < STALE && unsettled(&log).is_some() {
                 self.later.insert(id, now + QUIET);
                 continue;
             }
             return match pack_replay(&file, &log, &id, std::slice::from_ref(&self.replays)) {
                 Ok(size) => {
+                    invalidate_log_cache(&self.logs, &id);
                     eprintln!("{id}: 日志压好了，{} → {size} 字节", log.len());
                     Some(id)
                 }
@@ -546,7 +893,7 @@ fn clan(log_dir: &Path, id: &str, log: &[u8]) -> Option<crate::clan::Review> {
 /// shortcut: every one of these logs is read whenever a clan battle starts or is opened; keep the medians in a file if that is felt
 fn clan_battles(log_dir: &Path, but: &str) -> Vec<crate::clan::Review> {
     let kept = |log: &[u8]| lines_back(log).find_map(|mut f| serde_json::from_value::<crate::clan::Review>(f.get_mut("live")?.get_mut("clan")?.take()).ok());
-    log_ids(log_dir).into_iter().filter(|id| id != but && first_battle(log_dir, id).is_some_and(|b| b["mode"] == "clan")).take(CLAN_LOGS).filter_map(|id| kept(&read_log(log_dir, &id)?)).collect()
+    log_ids(log_dir).into_iter().filter(|id| id != but && first_battle(log_dir, id).is_some_and(|b| b["mode"] == "clan")).take(CLAN_LOGS).filter_map(|id| kept(&read_log_uncached(log_dir, &id)?)).collect()
 }
 
 /// What each ship usually fires and deals a second in the clan battles kept in `log_dir`: what the live alerts of the
@@ -592,7 +939,11 @@ pub(crate) fn pack_operations(logs: &Path, current: &str, dirs: &[PathBuf]) -> u
     let pack = |id: &String| {
         let file = log_file(logs, id);
         // no .jsonl: packed already
-        id != current && crate::own::file(&file) && quiet(&file) && read_log(logs, id).is_some_and(|log| pack_replay(&file, &log, id, dirs).map_err(|e| eprintln!("{id}: 日志没压成，原样留着: {e:#}")).is_ok())
+        let ok = id != current && crate::own::file(&file) && quiet(&file) && read_log_uncached(logs, id).is_some_and(|log| pack_replay(&file, &log, id, dirs).map_err(|e| eprintln!("{id}: 日志没压成，原样留着: {e:#}")).is_ok());
+        if ok {
+            invalidate_log_cache(logs, id);
+        }
+        ok
     };
     log_ids(logs).iter().filter(|id| pack(id)).count()
 }
@@ -655,10 +1006,72 @@ pub fn is_id(id: &str) -> bool {
 }
 
 pub fn read_log(log_dir: &Path, id: &str) -> Option<Vec<u8>> {
-    if !is_id(id) {
+    Some(read_log_shared(log_dir, id)?.as_ref().clone())
+}
+
+fn read_log_uncached(log_dir: &Path, id: &str) -> Option<Vec<u8>> {
+    if !is_id(id) || !crate::own::dir(log_dir) {
         return None;
     }
-    read_file(&log_file(log_dir, id))
+    let (path, is_pack, _) = active_log_file(log_dir, id)?;
+    let raw = read_own_bounded(&path, MAX_LOG_BYTES)?;
+    if is_pack {
+        log_pack::unpack(&raw).map_err(|e| eprintln!("{}: {e:#}", path.display())).ok()
+    } else {
+        Some(raw)
+    }
+}
+
+/// Shared, bounded 4-slot LRU read of a battle log (invalidated by `(is_pack, len, mtime)`).
+pub fn read_log_shared(log_dir: &Path, id: &str) -> Option<Arc<Vec<u8>>> {
+    if !is_id(id) || !crate::own::dir(log_dir) {
+        return None;
+    }
+    let Some((path, is_pack, stamp)) = active_log_file(log_dir, id) else {
+        invalidate_log_cache(log_dir, id);
+        return None;
+    };
+    if let Some(st) = stamp {
+        let mut cache = log_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|e| e.dir == log_dir && e.id == id) {
+            if cache[pos].stamp == st {
+                let entry = cache.remove(pos).unwrap();
+                let bytes = entry.bytes.clone();
+                cache.push_back(entry);
+                return Some(bytes);
+            }
+            cache.remove(pos);
+        }
+    }
+    #[cfg(test)]
+    LOG_UNPACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let raw = read_own_bounded(&path, MAX_LOG_BYTES)?;
+    let bytes = if is_pack {
+        log_pack::unpack(&raw).map_err(|e| eprintln!("{}: {e:#}", path.display())).ok()?
+    } else {
+        raw
+    };
+    let shared = Arc::new(bytes);
+    if let Some(st) = stamp.filter(|_| shared.len() <= LOG_CACHE_ENTRY_MAX) {
+        let mut cache = log_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| !(e.dir == log_dir && e.id == id));
+        cache.push_back(LogCacheEntry {
+            dir: log_dir.to_path_buf(),
+            id: id.to_owned(),
+            stamp: st,
+            bytes: shared.clone(),
+        });
+        while cache.len() > LOG_CACHE_SLOTS {
+            cache.pop_front();
+        }
+        let mut total: usize = cache.iter().map(|e| e.bytes.len()).sum();
+        while total > LOG_CACHE_TOTAL_MAX && cache.len() > 1 {
+            if let Some(evicted) = cache.pop_front() {
+                total = total.saturating_sub(evicted.bytes.len());
+            }
+        }
+    }
+    Some(shared)
 }
 
 /// A candidate for the one-time replay refresh. Keep normal history fallback and retention separate.
@@ -705,18 +1118,39 @@ pub fn read_head(log_dir: &Path, id: &str) -> Option<Value> {
     serde_json::from_slice(&head).ok()
 }
 
-/// A log's first line: `{"battle": …, "seats": …}`, read without the frames after it.
-fn first_line(log_dir: &Path, id: &str, listing: bool) -> Option<Value> {
+fn try_first_line(log_dir: &Path, id: &str, listing: bool) -> anyhow::Result<Option<Value>> {
     if !is_id(id) {
-        return None;
+        return Ok(None);
     }
     let (file, mut line) = (log_file(log_dir, id), String::new());
     match std::fs::File::open(&file) {
-        Ok(log) => drop(std::io::BufReader::new(log).read_line(&mut line).ok()?),
-        Err(_) if listing => return log_pack::listing_head(std::fs::File::open(file.with_extension("pack")).ok()?).ok(),
-        Err(_) => line = String::from_utf8(log_pack::head(std::fs::File::open(file.with_extension("pack")).ok()?).ok()?).ok()?,
+        Ok(log) => {
+            std::io::BufReader::new(log).read_line(&mut line)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let pack = std::fs::File::open(file.with_extension("pack"))?;
+            if listing {
+                return Ok(Some(log_pack::listing_head(pack)?));
+            }
+            let raw = log_pack::head(pack)?;
+            let Ok(text) = String::from_utf8(raw) else { return Ok(None) };
+            line = text;
+        }
+        Err(e) => return Err(e.into()),
     }
-    serde_json::from_str(&line).ok()
+    Ok(serde_json::from_str(&line).ok())
+}
+
+/// A log's first line: `{"battle": …, "seats": …}`, read without the frames after it.
+fn first_line(log_dir: &Path, id: &str, listing: bool) -> Option<Value> {
+    try_first_line(log_dir, id, listing).ok().flatten()
+}
+
+/// The `battle` object of a log's first line.
+fn first_battle_of(log: &[u8]) -> Option<Value> {
+    let first = log.split(|b| *b == b'\n').next()?;
+    let battle = serde_json::from_slice::<Value>(first).ok()?.get_mut("battle")?.take();
+    battle.is_object().then_some(battle)
 }
 
 /// The `battle` object of a log's first line.
@@ -894,6 +1328,8 @@ pub fn recheck_modes(logs: &Path, replay_dirs: &[PathBuf], seen: &crate::seen::T
                     if let Err(e) = move_to_backup(f, &removed_dir) {
                         eprintln!("{id}: 不该记的局没移走: {e}");
                         report.move_failed = true;
+                    } else {
+                        invalidate_log_cache(logs, id);
                     }
                 }
                 eprintln!("{id}: 结算说这局是{}，移到备份目录", unrecorded_label(&arena));
@@ -1060,6 +1496,19 @@ mod tests {
         let got = ["20261211_085327", "20261210_144042", "20261210_150247", "../20261211_085327"].map(|id| players(&dir, id));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, [Some(json!([{ "account": 1, "damage": 9 }])), None, None, None]);
+    }
+
+    #[test]
+    fn pulls_of_one_battle() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-pulls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frame = |pulls: &str| format!("{{\"clock\":40.5,\"live\":{{\"sec\":7{pulls}}}}}\n");
+        let log = ["{\"battle\":{}}\n".into(), frame(r#","pulls":[{"account":1,"points":12.4}]"#), frame(r#","pulls":[]"#)].concat();
+        std::fs::write(dir.join("20261220_120000.jsonl"), log).unwrap();
+        std::fs::write(dir.join("20261215_120000.jsonl"), ["{\"battle\":{}}\n".into(), frame("")].concat()).unwrap();
+        let got = ["20261220_120000", "20261215_120000", "../20261220_120000"].map(|id| pulls(&dir, id));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [Some(json!([{ "account": 1, "points": 12.4 }])), None, None]);
     }
 
     #[test]
@@ -2636,6 +3085,335 @@ mod tests {
         assert_eq!(read_refresh_log(&logs2, id_jsonl), None);
 
         std::fs::remove_dir(&entry_link).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_log_shared_caches_lru_unpacks_review_once_and_invalidates() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("potato-radar-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("live-log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let sample = |map: &str| {
+            format!(
+                "{{\"battle\":{{\"map\":\"{map}\",\"mode\":\"pvp\",\"allies\":{{\"players\":[{{\"account_id\":\"1\",\"is_self\":true,\"name\":\"me\",\"ship\":{{\"id\":\"1\",\"kind\":\"Cruiser\",\"tier\":10}}}}]}},\"enemies\":{{\"players\":[]}}}}}}\n\
+                 {{\"clock\":120.0,\"live\":{{\"sec\":120,\"p\":0.55,\"players\":[{{\"account\":1,\"team\":0,\"damage\":10000,\"exact\":true}}]}}}}\n"
+            )
+        };
+        let ids = [
+            "20261220_010101",
+            "20261220_010102",
+            "20261220_010103",
+            "20261220_010104",
+            "20261220_010105",
+        ];
+        for id in ids {
+            let raw = sample("14_Atlantic");
+            std::fs::write(logs.join(format!("{id}.pack")), log_pack::pack(raw.as_bytes()).unwrap()).unwrap();
+        }
+        // Reset global cache impact by loading fresh ids; count unpacks on review.
+        let before = LOG_UNPACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let results = dir.join("history-results.json");
+        let mut rows = Vec::new();
+        let rev = review_for(&logs, ids[0], &[], &results, None, &mut rows, |_, _| {});
+        assert!(rev.is_some());
+        let after_review = LOG_UNPACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_review - before, 1, "review_for must unpack a .pack log exactly once");
+
+        // Second call via curve/players/swings hits the LRU with zero additional unpacks.
+        let a = read_log_shared(&logs, ids[0]).unwrap();
+        assert!(curve(&logs, ids[0]).is_some());
+        assert!(players(&logs, ids[0]).is_some());
+        assert!(swings(&logs, ids[0]).is_some());
+        assert_eq!(LOG_UNPACK_COUNT.load(std::sync::atomic::Ordering::Relaxed), after_review);
+        assert!(Arc::ptr_eq(&a, &read_log_shared(&logs, ids[0]).unwrap()));
+
+        // Fill 4 other entries to evict ids[0].
+        for id in &ids[1..] {
+            assert!(read_log_shared(&logs, id).is_some());
+        }
+        let after_fill = LOG_UNPACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_fill - after_review, 4);
+        assert!(read_log_shared(&logs, ids[0]).is_some());
+        assert_eq!(LOG_UNPACK_COUNT.load(std::sync::atomic::Ordering::Relaxed), after_fill + 1, "5th entry should evict oldest");
+
+        // Updating the file length invalidates the cached bytes.
+        let updated = sample("20_NE_two_brothers");
+        let p = logs.join(format!("{}.jsonl", ids[0]));
+        std::fs::write(&p, &updated).unwrap();
+        let fresh = read_log_shared(&logs, ids[0]).unwrap();
+        assert!(std::str::from_utf8(&fresh).unwrap().contains("20_NE_two_brothers"));
+
+        // Invalid ids are rejected cleanly.
+        assert!(read_log_shared(&logs, "../20261220_010101").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_negative_caches_unfinished_replay_and_redecodes_on_change() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("potato-radar-list-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("live-log");
+        let replays = dir.join("replays");
+        let defs = dir.join("defs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&defs).unwrap();
+        let id = "20261220_020202";
+        std::fs::write(
+            logs.join(format!("{id}.jsonl")),
+            "{\"battle\":{\"map\":\"14_Atlantic\",\"mode\":\"pvp\",\"allies\":{\"players\":[{\"account_id\":\"123\",\"is_self\":true,\"name\":\"me\",\"ship\":{\"id\":\"1\",\"kind\":\"Cruiser\",\"tier\":10}}]},\"enemies\":{\"players\":[{\"account_id\":\"456\",\"is_self\":false,\"name\":\"foe\",\"ship\":{\"id\":\"2\",\"kind\":\"Cruiser\",\"tier\":10}}]}}}\n",
+        )
+        .unwrap();
+        let rep = replays.join(format!("{id}_test.wowsreplay"));
+        std::fs::write(&rep, b"not-yet-finished-replay").unwrap();
+        let results = dir.join("history-results.json");
+
+        let before = REPLAY_DECODE_COUNT.with(|c| c.get());
+        let r1 = list(&logs, std::slice::from_ref(&replays), &results, &defs);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(REPLAY_DECODE_COUNT.with(|c| c.get()), before + 1);
+
+        // Unchanged unfinished replay is skipped on the next list().
+        let r2 = list(&logs, std::slice::from_ref(&replays), &results, &defs);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(REPLAY_DECODE_COUNT.with(|c| c.get()), before + 1);
+
+        // Growing the replay invalidates the negative cache and re-decodes once.
+        std::fs::write(&rep, b"not-yet-finished-replay-longer").unwrap();
+        let r3 = list(&logs, std::slice::from_ref(&replays), &results, &defs);
+        assert_eq!(r3.len(), 1);
+        assert_eq!(REPLAY_DECODE_COUNT.with(|c| c.get()), before + 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn finished_lesta_replay() -> Vec<u8> {
+        let arena = json!({
+            "clientVersionFromXml": "26,12,0,8873943",
+            "playerName": "a",
+            "vehicles": [{ "id": 1, "name": "a", "relation": 0, "shipId": 1 }],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12
+        });
+        let results = json!({
+            "arenaUniqueID": 1,
+            "accountDBID": 7,
+            "commonList": [1, 4622, 1797344620, 0, 9, 0, 0, 0, 600.0],
+            "playersPublicInfo": { "7": [0, 0, 0, 0, 0, 0, 0] }
+        });
+        replay::with_results(&arena, &results)
+    }
+
+    fn cache_flags(log_dir: &Path, id: &str) -> (bool, bool, bool) {
+        let lists = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(d) = lists.iter().find(|d| d.dir == log_dir) else {
+            return (false, false, false);
+        };
+        (d.heads.contains_key(id), d.unfinished.contains_key(id), d.owners.contains_key(id))
+    }
+
+    #[test]
+    fn list_does_not_negative_cache_transient_permission_denied() {
+        use anyhow::Context;
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-m16-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (logs, replays, defs) = (dir.join("live-log"), dir.join("replays"), dir.join("defs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&defs).unwrap();
+        let results = dir.join("history-results.json");
+
+        let id_head = "20261220_030301";
+        let id_rep = "20261220_030302";
+        let id_bad = "20261220_030303";
+        std::fs::write(logs.join(format!("{id_head}.jsonl")), "{\"battle\":{\"map\":\"14_Atlantic\"}}\n").unwrap();
+        std::fs::write(logs.join(format!("{id_rep}.jsonl")), "{\"battle\":{\"map\":\"58_RidgeNew\"}}\n").unwrap();
+        std::fs::write(logs.join(format!("{id_bad}.jsonl")), "{\"battle\":{\"map\":\"20_NE_two_brothers\"}}\n").unwrap();
+        std::fs::write(replays.join(format!("{id_rep}_ok.korablireplay")), finished_lesta_replay()).unwrap();
+        std::fs::write(replays.join(format!("{id_bad}_bad.wowsreplay")), b"bad").unwrap();
+
+        let (mut bad_replay_calls, mut bad_owner_calls) = (0usize, 0usize);
+        let r1 = list_with(
+            &logs,
+            std::slice::from_ref(&replays),
+            &results,
+            &defs,
+            |d, id, listing| {
+                if id == id_head {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")).context("head open");
+                }
+                try_first_line(d, id, listing)
+            },
+            |p| {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(id_rep)) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")).context("replay read");
+                }
+                bad_replay_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt").into())
+            },
+            |p| {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(id_rep)) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"));
+                }
+                bad_owner_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated"))
+            },
+        );
+
+        // id_head skipped and NOT negative-cached in heads.
+        assert!(!r1.iter().any(|v| v["id"] == id_head));
+        assert!(!cache_flags(&logs, id_head).0);
+
+        // id_rep present with null result/account and NOT negative-cached in unfinished or owners.
+        let rep_row = r1.iter().find(|v| v["id"] == id_rep).unwrap();
+        assert_eq!((&rep_row["result"], &rep_row["duration"], &rep_row["account"]), (&Value::Null, &Value::Null, &Value::Null));
+        assert_eq!(cache_flags(&logs, id_rep), (true, false, false));
+
+        // Non-transient parse/EOF errors on id_bad ARE still negative-cached.
+        assert_eq!(cache_flags(&logs, id_bad), (true, true, true));
+        assert_eq!((bad_replay_calls, bad_owner_calls), (1, 1));
+
+        // Second call with unchanged file stamps retries id_head / id_rep and skips id_bad.
+        let r2 = list_with(
+            &logs,
+            std::slice::from_ref(&replays),
+            &results,
+            &defs,
+            try_first_line,
+            |p| {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(id_bad)) {
+                    bad_replay_calls += 1;
+                }
+                replay::read(p)
+            },
+            |p| {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(id_bad)) {
+                    bad_owner_calls += 1;
+                }
+                replay::try_owner_account(p)
+            },
+        );
+
+        assert!(r2.iter().any(|v| v["id"] == id_head));
+        let rep_row2 = r2.iter().find(|v| v["id"] == id_rep).unwrap();
+        assert_eq!(
+            (&rep_row2["result"], &rep_row2["duration"], &rep_row2["account"], &rep_row2["region"]),
+            (&json!("win"), &json!(600), &json!(7), &json!("RU"))
+        );
+        assert!(cache_flags(&logs, id_head).0);
+        assert_eq!(cache_flags(&logs, id_rep), (true, false, true));
+        assert_eq!((bad_replay_calls, bad_owner_calls), (1, 1));
+
+        // Read-time transient I/O errors through log_pack::head / listing_head (including past magic bytes)
+        // must remain classified as transient, while EOF/corrupt errors are not.
+        struct PrefixThenErr<'a> {
+            prefix: &'a [u8],
+            err: fn() -> std::io::Error,
+        }
+        impl Read for PrefixThenErr<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.prefix.is_empty() {
+                    let n = self.prefix.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[..n]);
+                    self.prefix = &self.prefix[n..];
+                    return Ok(n);
+                }
+                Err((self.err)())
+            }
+        }
+        for prefix in [&b""[..], &[0x28, 0xb5, 0x2f, 0xfd][..], &[0x1f, 0x8b, 0x08, 0x00][..]] {
+            for err in [
+                (|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")) as fn() -> std::io::Error,
+                || std::io::Error::from_raw_os_error(32),
+                || std::io::Error::from_raw_os_error(33),
+            ] {
+                let e1 = log_pack::head(PrefixThenErr { prefix, err }).unwrap_err();
+                assert!(transient_anyhow_io(&e1), "head should preserve transient io error: {e1:#}");
+                let e2 = log_pack::listing_head(PrefixThenErr { prefix, err }).unwrap_err();
+                assert!(transient_anyhow_io(&e2), "listing_head should preserve transient io error: {e2:#}");
+            }
+        }
+        let eof = log_pack::head(std::io::Cursor::new(&b""[..])).unwrap_err();
+        assert!(!transient_anyhow_io(&eof));
+        let bad = log_pack::head(std::io::Cursor::new(&b"not-a-pack"[..])).unwrap_err();
+        assert!(!transient_anyhow_io(&bad));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_does_not_negative_cache_sharing_violation_locks() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-m16-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (logs, replays, defs) = (dir.join("live-log"), dir.join("replays"), dir.join("defs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&defs).unwrap();
+
+        let id_jsonl = "20261220_040401";
+        let id_pack_full = "20261220_040402";
+        let id_pack_listing = "20261220_040403";
+        let id_replay = "20261220_040404";
+
+        let line = "{\"battle\":{\"map\":\"14_Atlantic\"}}\n";
+        let packed = log_pack::pack(line.as_bytes()).unwrap();
+        let jsonl_path = logs.join(format!("{id_jsonl}.jsonl"));
+        let pack_full_path = logs.join(format!("{id_pack_full}.pack"));
+        let pack_listing_path = logs.join(format!("{id_pack_listing}.pack"));
+        let rep_log_path = logs.join(format!("{id_replay}.jsonl"));
+        let rep_path = replays.join(format!("{id_replay}_test.korablireplay"));
+
+        std::fs::write(&jsonl_path, line).unwrap();
+        std::fs::write(&pack_full_path, &packed).unwrap();
+        std::fs::write(&pack_listing_path, &packed).unwrap();
+        std::fs::write(&rep_log_path, line).unwrap();
+        std::fs::write(&rep_path, finished_lesta_replay()).unwrap();
+
+        // Mark id_pack_listing as already cached in results so list() takes the log_pack::listing_head path.
+        let results = dir.join("history-results.json");
+        std::fs::write(&results, json!({ id_pack_listing: { "result": "win", "duration": 500 } }).to_string()).unwrap();
+
+        // Exclusively lock files (share_mode(0) => ERROR_SHARING_VIOLATION on open, while symlink_metadata succeeds).
+        let lock_exclusive = |p: &Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap();
+        let h_jsonl = lock_exclusive(&jsonl_path);
+        let h_pack_full = lock_exclusive(&pack_full_path);
+        let h_pack_listing = lock_exclusive(&pack_listing_path);
+        let h_rep = lock_exclusive(&rep_path);
+
+        let r1 = list(&logs, std::slice::from_ref(&replays), &results, &defs);
+        assert!(!r1.iter().any(|v| v["id"] == id_jsonl));
+        assert!(!r1.iter().any(|v| v["id"] == id_pack_full));
+        assert!(!r1.iter().any(|v| v["id"] == id_pack_listing));
+        let rep_locked = r1.iter().find(|v| v["id"] == id_replay).unwrap();
+        assert_eq!((&rep_locked["result"], &rep_locked["duration"], &rep_locked["account"]), (&Value::Null, &Value::Null, &Value::Null));
+
+        assert!(!cache_flags(&logs, id_jsonl).0);
+        assert!(!cache_flags(&logs, id_pack_full).0);
+        assert!(!cache_flags(&logs, id_pack_listing).0);
+        assert_eq!(cache_flags(&logs, id_replay), (true, false, false));
+
+        // Release locks without modifying any file (identical len and mtime stamps).
+        drop((h_jsonl, h_pack_full, h_pack_listing, h_rep));
+
+        let r2 = list(&logs, std::slice::from_ref(&replays), &results, &defs);
+        assert!(r2.iter().any(|v| v["id"] == id_jsonl));
+        assert!(r2.iter().any(|v| v["id"] == id_pack_full));
+        assert!(r2.iter().any(|v| v["id"] == id_pack_listing));
+        let rep_unlocked = r2.iter().find(|v| v["id"] == id_replay).unwrap();
+        assert_eq!(
+            (&rep_unlocked["result"], &rep_unlocked["duration"], &rep_unlocked["account"], &rep_unlocked["region"]),
+            (&json!("win"), &json!(600), &json!(7), &json!("RU"))
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -66,7 +66,7 @@ mod archive_tests {
         assert_eq!(a["shiptool"], checksum(&c.strength_json()));
         let old = c.table_versions(&expected);
         let id = c.ships.keys().next().unwrap().clone();
-        c.ships.get_mut(&id).unwrap().nation = "changed".into();
+        std::sync::Arc::make_mut(&mut c.ships).get_mut(&id).unwrap().nation = "changed".into();
         assert_ne!(a["catalog"], c.static_refs()["catalog"]);
         assert_eq!(old, c.table_versions(&expected)); // schema 1 ignores nation
         expected.insert(

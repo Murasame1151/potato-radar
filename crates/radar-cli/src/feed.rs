@@ -40,6 +40,8 @@ pub(crate) struct LiveFeed {
     one_sided: bool,
     research_events: Option<Vec<serde_json::Value>>,
     frames: usize,
+    joint: Option<crate::joint::JointRunner>,
+    stake_buf: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,11 +82,56 @@ impl LiveFeed {
     }
 
     pub(crate) fn open(arena: &arena::Arena, view: &battle::BattleView, models: &Path, stream: Option<&Path>, expected: &Path, plan: Option<(Plans, seat::Session, Option<PathBuf>)>) -> Result<Self> {
+        let map = expected::cached(expected).unwrap_or_default();
+        Self::open_with_expected(arena, view, models, stream, expected, map, plan)
+    }
+
+    /// A stream attached later (CN roster check, or WG alias battle whose replay file is not on disk yet).
+    pub(crate) fn waiting_with_expected(
+        arena: &arena::Arena,
+        view: &battle::BattleView,
+        models: &Path,
+        expected_file: &Path,
+        expected: expected::ExpectedMap,
+        plan: Option<(Plans, seat::Session, Option<PathBuf>)>,
+    ) -> Result<Self> {
+        Self::open_with_expected_inner(arena, view, models, None, expected_file, expected, plan, Origin::Live)
+    }
+
+    /// A CN stream is attached only after its open handle has passed the roster check.
+    pub(crate) fn waiting_for_cn(arena: &arena::Arena, view: &battle::BattleView, models: &Path, expected: &Path, plan: Option<(Plans, seat::Session, Option<PathBuf>)>) -> Result<Self> {
+        let map = expected::cached(expected).unwrap_or_default();
+        Self::waiting_with_expected(arena, view, models, expected, map, plan)
+    }
+
+    pub(crate) fn open_with_expected(
+        arena: &arena::Arena,
+        view: &battle::BattleView,
+        models: &Path,
+        stream: Option<&Path>,
+        expected_file: &Path,
+        expected: expected::ExpectedMap,
+        plan: Option<(Plans, seat::Session, Option<PathBuf>)>,
+    ) -> Result<Self> {
+        let origin = if stream.is_some() { Origin::Live } else { Origin::ImportedReplay };
+        Self::open_with_expected_inner(arena, view, models, stream, expected_file, expected, plan, origin)
+    }
+
+    fn open_with_expected_inner(
+        arena: &arena::Arena,
+        view: &battle::BattleView,
+        models: &Path,
+        stream: Option<&Path>,
+        expected_file: &Path,
+        expected: expected::ExpectedMap,
+        plan: Option<(Plans, seat::Session, Option<PathBuf>)>,
+        origin: Origin,
+    ) -> Result<Self> {
         let mut model = live::LiveModel::new()?;
         // bound to the battle as its log's first line keeps it; a stream we follow is live, bytes handed over are a replay
-        let stakes = Stakes::open(seal::identity(&serde_json::to_value(view)?), if stream.is_some() { Origin::Live } else { Origin::ImportedReplay });
+        let stakes = Stakes::open(seal::identity(&serde_json::to_value(view)?), origin);
         // without definitions for this client version there is no live estimate; the pre-battle numbers do not need them
-        let defs = live::Defs::load(&models.join("defs"), arena.client_version_from_xml.as_deref().context("阵容文件里没有 clientVersionFromXml")?)?;
+        let defs = live::Defs::load_cached(&models.join("defs"), arena.client_version_from_xml.as_deref().context("阵容文件里没有 clientVersionFromXml")?)?;
         // side being one division to the game, nothing is said of what rests on whom
         let (clan, read) = (win::clan(view), win::alike(view));
         let places = clan || view.mode == "ranked";
@@ -92,7 +139,7 @@ impl LiveFeed {
         let (view, plan) = (&*read, plan.filter(|_| !clan && !one_sided));
         if clan {
             // the logs lie beside the expected values, in the data folder
-            model.alike(radar_core::history::clan_usual(&expected.with_file_name("live-log")));
+            model.alike(radar_core::history::clan_usual(&expected_file.with_file_name("live-log")));
         }
         let players = win::players(view);
         // std opens with FILE_SHARE_READ | WRITE | DELETE on Windows, so the game's writes and its clean-up never fail on us
@@ -100,7 +147,6 @@ impl LiveFeed {
         if let Some(stream) = stream {
             eprintln!("跟随 {}（客户端 {}）", stream.display(), defs.version);
         }
-        let expected = expected::cached(expected).unwrap_or_default();
         let seats = live::due::seats(&serde_json::to_value(view)?, &expected);
         let who = live::alerts::seats(view, &expected);
         model.players(&players, &seats, &who)?;
@@ -110,10 +156,36 @@ impl LiveFeed {
                 PlanFeed { mode: plans.mode, session, personal: personal.map(|d| (d, None)) }
             })
         });
-        let mut follower = live::Follower::new(live::Decoder::new(defs));
+        let mut dec = live::Decoder::new_shared(defs);
+        dec.track_deeds = clan;
+        let mut follower = live::Follower::new(dec);
         // a followed temp file has Lesta's numbers; bytes handed over come from `replay::read`, which has renumbered them
         follower.lesta = stream.is_some() && arena.client_version_from_xml.as_deref().is_some_and(live::lesta::is_client);
-        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0 })
+        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, stake_buf: Vec::new() })
+    }
+
+    pub(crate) fn enable_joint(&mut self, cfg: crate::joint::JointConfig) {
+        self.follower.decoder.enable_research();
+        self.joint = Some(crate::joint::JointRunner::new(cfg));
+    }
+
+    pub(crate) fn advance_joint(&mut self, base_line: &serde_json::Value, catalog: &radar_core::ships::Catalog, capture: &crate::capture::Capture, view: &battle::BattleView) -> bool {
+        let Some(runner) = &mut self.joint else { return false };
+        runner.on_frame(base_line, &self.follower.decoder, catalog, capture, view)
+    }
+
+    pub(crate) fn finish_joint(&mut self) -> bool {
+        let Some(runner) = &mut self.joint else { return false };
+        runner.finish()
+    }
+
+    pub(crate) fn abort_joint(&mut self, reason: &'static str) -> bool {
+        let Some(runner) = &mut self.joint else { return false };
+        runner.abort(reason)
+    }
+
+    pub(crate) fn joint_display(&self) -> Option<&crate::joint::JointDisplay> {
+        self.joint.as_ref().map(crate::joint::JointRunner::display)
     }
 
     pub(crate) fn capture(&mut self) {
@@ -149,6 +221,14 @@ impl LiveFeed {
         Some(trace)
     }
 
+    /// Replaces the in-memory expected values and 90-minute session snapshot; follow with `update()` to rebuild seats.
+    pub(crate) fn replace_expected(&mut self, expected: expected::ExpectedMap, session: seat::Session) {
+        self.expected = expected;
+        if let Some(plan) = &mut self.plan {
+            plan.session = session;
+        }
+    }
+
     /// The full mode's inputs have come in; `missing` pieces were still missing after every try: this battle's minute 5
     /// is then worked out by the no-request model.
     pub(crate) fn full(&mut self, inputs: seat::FullInputs, missing: usize) {
@@ -182,6 +262,48 @@ impl LiveFeed {
         }
     }
 
+    pub(crate) fn cn_roster(&self, arena: &arena::Arena) -> Option<HashMap<String, live::replay::RosterAccount>> {
+        live::replay::matched_cn_accounts(&self.follower.decoder, arena)
+    }
+
+    pub(crate) fn attached(&self) -> bool {
+        self.file.is_some()
+    }
+
+    pub(crate) fn idle_offset(&self) -> Option<u64> {
+        (self.file.as_ref()?.metadata().ok()?.len() == self.read).then_some(self.read)
+    }
+
+    pub(crate) fn follow_verified(&mut self, mut file: std::fs::File) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        if let Some(previous) = &mut self.file {
+            // A reconnect can replace a file under the same name. Continue only at the same
+            // byte boundary of an identical stream, never mix a new beginning with old frames.
+            if previous.metadata()?.len() != self.read || file.metadata()?.len() <= self.read {
+                return Ok(());
+            }
+            let same = (|| -> std::io::Result<bool> {
+                previous.rewind()?;
+                file.rewind()?;
+                let (mut a, mut b) = ([0; 8192], [0; 8192]);
+                let mut left = self.read;
+                while left > 0 {
+                    let n = left.min(a.len() as u64) as usize;
+                    previous.read_exact(&mut a[..n])?;
+                    file.read_exact(&mut b[..n])?;
+                    if a[..n] != b[..n] { return Ok(false); }
+                    left -= n as u64;
+                }
+                Ok(true)
+            })();
+            previous.seek(SeekFrom::Start(self.read))?;
+            if !same? { return Ok(()); }
+        }
+        file.seek(SeekFrom::Start(self.read))?;
+        self.file = Some(file);
+        Ok(())
+    }
+
     pub(crate) fn poll(&mut self) -> Result<Poll> {
         // the game empties the file when the battle ends
         let Some(file) = &mut self.file else { return Ok(Poll::Ended) };
@@ -202,7 +324,7 @@ impl LiveFeed {
         let Some((data, had)) = &mut plan.personal else { return };
         let dec = &self.follower.decoder;
         let me = self.players.iter().find(|p| p.1.me > 0.0).and_then(|p| p.0).or_else(|| dec.me().and_then(|p| p.account)).filter(|a| *a > 0);
-        let sec = dec.snapshot().filter(|s| s.stage == Some(0)).and_then(|s| Some((s.duration? - s.left?) as f64));
+        let sec = dec.running_second().map(|s| s as f64);
         let at_m5 = !self.model.m5_done() && sec.is_some_and(|s| s >= plan_a::M5_S);
         if let Some(me) = me.filter(|me| *had != Some(*me) || at_m5) {
             self.model.personal(Some(personal::load(&personal::file(data, me), plan.mode.hyper())));
@@ -301,7 +423,16 @@ impl LiveFeed {
     /// The line as it is about to be logged goes into the stakes, read back from its text as the log will be.
     fn stake(&mut self, line: &mut serde_json::Value) {
         let Some(stakes) = &mut self.stakes else { return };
-        match stakes.frame(&seal::logged_frame(&serde_json::from_str(&line.to_string()).unwrap_or_default())) {
+        self.stake_buf.clear();
+        let rounded = serde_json::to_writer(&mut self.stake_buf, line)
+            .ok()
+            .and_then(|()| serde_json::from_slice::<serde_json::Value>(&self.stake_buf).ok());
+        let Some(rounded) = rounded else {
+            eprintln!("埋桩失败，这一局不能上传");
+            self.stakes = None;
+            return;
+        };
+        match stakes.frame(&seal::logged_frame(&rounded)) {
             Ok(Some(Stake(stake))) => line["stake"] = seal::hex(&stake).into(),
             Ok(None) => {}
             Err(_) => {
@@ -496,5 +627,78 @@ mod tests {
             assert_eq!(t["model_events"].as_array().unwrap().len(), MODEL_EVENTS);
         }
         assert!(division_rows(&(1..=65).map(|id| (id,true)).collect()).is_none());
+    }
+
+    #[test]
+    fn disk_replacement_does_not_split_feed_and_battle_expected() {
+        let root = std::env::temp_dir().join(format!("potato-radar-feed-exp-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _guard = TempDir(root.clone());
+        let models = root.join("models");
+        let defs_dir = models.join("defs");
+        std::fs::create_dir_all(&defs_dir).unwrap();
+        std::fs::write(
+            defs_dir.join("15_99_0.json"),
+            serde_json::json!({
+                "version": "15_99_0",
+                "types": [],
+                "entities": [{"name": "Avatar", "client": [], "internal": [], "base": [], "methods": []}],
+                "hooks": {},
+                "players": {
+                    "player": {"0": "id", "1": "accountDBID", "2": "teamId", "3": "maxHealth", "4": "avatarId"},
+                    "bot": {},
+                    "observer": {}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Disk expected.json has a DIFFERENT value (99,999) from the in-memory snapshot (50,000).
+        let expected_file = root.join("expected.json");
+        std::fs::write(
+            &expected_file,
+            r#"{"data":{"3248404240":{"average_damage_dealt":99999.0,"average_frags":0.8,"win_rate":50.0}}}"#,
+        )
+        .unwrap();
+        let mem_exp1 = expected::ExpectedMap::from([("3248404240".into(), expected::Expected { damage: 50_000.0, frags: 0.8, win_rate: 50.0 })]);
+        let mem_exp2 = expected::ExpectedMap::from([("3248404240".into(), expected::Expected { damage: 80_000.0, frags: 0.8, win_rate: 50.0 })]);
+
+        let catalog = Catalog::load(None);
+        let arena_1v1 = arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240},{"id":2,"name":"foe","relation":2,"shipId":3248404240}],"matchGroup":"pvp","clientVersionFromXml":"15,99,0,1"}"#,
+        )
+        .unwrap();
+        let view = battle::build(
+            &arena_1v1,
+            Region::Asia,
+            vec![
+                RawPlayer { account_id: Some("1".into()), ..RawPlayer::new("me") },
+                RawPlayer { account_id: Some("2".into()), ..RawPlayer::new("foe") },
+            ],
+            &catalog,
+            &mem_exp1,
+        );
+        let plans = Plans::load(plan_a::Mode::NoApi).unwrap();
+        let mut feed = LiveFeed::open_with_expected(&arena_1v1, &view, &models, None, &expected_file, mem_exp1.clone(), Some((plans, seat::Session::default(), None))).unwrap();
+
+        // LiveFeed must use the passed-in snapshot (50,000), NOT re-read disk (99,999)!
+        assert_eq!(feed.expected["3248404240"].damage, 50_000.0);
+
+        // Replacing expected + session updates both feed.expected and plan.session without losing LiveModel.
+        let past = vec![radar_core::history::PastBattle {
+            id: "20261219_110000".into(),
+            start_secs: 1000,
+            end_secs: 1600,
+            players: vec![radar_core::history::PastPlayer { account: 1, ship: "3248404240".into(), damage: Some(100_000), won: true }],
+        }];
+        let session2 = seat::Session::from_battles(&past, &mem_exp2);
+        let expected_dmg_r = (100_000.0 / 80_000.0) - 1.0;
+        feed.replace_expected(mem_exp2.clone(), session2);
+        feed.update(&view);
+        assert_eq!(feed.expected["3248404240"].damage, 80_000.0);
+        let stat = feed.plan.as_ref().unwrap().session.get(1);
+        assert_eq!(stat.n, 1);
+        assert!((stat.dmg - expected_dmg_r).abs() < 1e-9);
     }
 }

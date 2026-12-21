@@ -243,7 +243,10 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     pen.cover();
     pen.section("mod-ask");
     let (w, h) = v.size;
-    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let bg_a = anim::ease_at(&anim::MODAL_BG, v.fx.modal, anim::MODAL_BG_D);
+    let card_s = anim::ease_at(&anim::MODAL_CARD, v.fx.modal, anim::MODAL_CARD_D);
+    let card_a = anim::ease_at(&anim::PAGE_FADE, v.fx.modal, anim::MODAL_BG_D);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
     // wider in a wider window: fewer lines
     let wide = (w - 48.0).clamp(520.0, 680.0);
     const PAD: f32 = 24.0;
@@ -260,61 +263,87 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let (left, top) = ((w - wide) / 2.0, ((h - height) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + wide - PAD);
     let buttons = top + height - PAD - 36.0;
-    pen.fill(left, top, wide, height, 12.0, WHITE);
-    let whole = pen.clip;
-    let text = Rect::new(left, top, wide, (buttons - 20.0 - top).max(0.0));
-    pen.item(Kind::PushClip { rect: text, radius: 0.0 });
-    pen.clip = super::parts::within(text, whole);
-    pen.cut(&title, x, top + PAD + base(30.0, 20.0), room, Align::Left, (20.0, 600, INK));
-    let mut at = top + PAD + 30.0 + 12.0;
-    for (lines, ink) in first.iter().map(|l| (l, say)).chain(warns.iter().map(|l| (l, warn))) {
-        for line in lines {
-            pen.put(line, x, at + base(22.0, 15.0), Align::Left, ink);
-            at += 22.0;
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + wide / 2.0, top + height / 2.0), card_a, |pen| {
+        pen.fill(left, top, wide, height, 12.0, WHITE);
+        let whole = pen.clip;
+        let text = Rect::new(left, top, wide, (buttons - 20.0 - top).max(0.0));
+        pen.item(Kind::PushClip { rect: text, radius: 0.0 });
+        pen.clip = super::parts::within(text, whole);
+        pen.cut(&title, x, top + PAD + base(30.0, 20.0), room, Align::Left, (20.0, 600, INK));
+        let mut at = top + PAD + 30.0 + 12.0;
+        for (lines, ink) in first.iter().map(|l| (l, say)).chain(warns.iter().map(|l| (l, warn))) {
+            for line in lines {
+                pen.put(line, x, at + base(22.0, 15.0), Align::Left, ink);
+                at += 22.0;
+            }
+            at += 8.0;
         }
-        at += 8.0;
-    }
-    if show_path {
-        pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
-    }
-    pen.item(Kind::PopClip);
-    pen.clip = whole;
-    let (at, mut end) = (buttons, right);
-    for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)] {
-        let ink = (15.0, 600, if main { WHITE } else { INK });
-        let wide = pen.width(label, ink) + 48.0;
-        let r = Rect::new(end - wide, at, wide, 36.0);
-        let hover = v.hover == Some(hit);
-        let ground = match (main, hover) {
-            (true, false) => INK,
-            (true, true) => EVEN,
-            (false, false) => Color { a: 0.06, ..INK },
-            (false, true) => Color { a: 0.12, ..INK },
-        };
-        pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
-        pen.text(label, r.x + wide / 2.0, r.y + 7.0 + base(22.0, 15.0), Align::Center, ink);
-        pen.hit(r, hit);
-        end -= wide + 10.0;
-    }
+        if show_path {
+            pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
+        }
+        pen.item(Kind::PopClip);
+        pen.clip = whole;
+        let (at, mut end) = (buttons, right);
+        for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)] {
+            let ink = (15.0, 600, if main { WHITE } else { INK });
+            let wide = pen.width(label, ink) + 48.0;
+            let r = Rect::new(end - wide, at, wide, 36.0);
+            let hover = v.hover == Some(hit);
+            let ground = match (main, hover) {
+                (true, false) => INK,
+                (true, true) => EVEN,
+                (false, false) => Color { a: 0.06, ..INK },
+                (false, true) => Color { a: 0.12, ..INK },
+            };
+            pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
+            pen.text(label, r.x + wide / 2.0, r.y + 7.0 + base(22.0, 15.0), Align::Center, ink);
+            pen.hit(r, hit);
+            end -= wide + 10.0;
+        }
+    });
 }
 
 /// Foldable section keys on 小本本: each tag anyone has in `Notes::offered()` order (plus any extra tag on someone),
 /// then `None` for 未贴标签 if anyone has lines with no tag.
 pub(crate) fn section_keys(notes: &Notes) -> Vec<Option<String>> {
-    let mut tags: Vec<String> = notes.offered().map(str::to_string).collect();
-    for (_, n) in notes.recent() {
+    section_keys_from(notes, None)
+}
+
+fn section_keys_from(notes: &Notes, sorted: Option<&[(&str, &radar_core::notes::Note)]>) -> Vec<Option<String>> {
+    let mut present: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut has_untagged = false;
+    for n in notes.people.values() {
+        if n.tags.is_empty() && !n.lines.is_empty() {
+            has_untagged = true;
+        }
         for t in &n.tags {
-            if !tags.contains(t) {
-                tags.push(t.clone());
+            present.insert(t.as_str());
+        }
+    }
+    let mut out: Vec<Option<String>> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for t in notes.offered() {
+        if present.contains(t) && seen.insert(t) {
+            out.push(Some(t.to_string()));
+        }
+    }
+    // Keep extra tags in recency order.
+    let ordered;
+    let people: &[(&str, &radar_core::notes::Note)] = match sorted {
+        Some(s) => s,
+        None => {
+            ordered = notes.recent();
+            &ordered
+        }
+    };
+    for (_, n) in people {
+        for t in &n.tags {
+            if seen.insert(t.as_str()) {
+                out.push(Some(t.clone()));
             }
         }
     }
-    let mut out: Vec<Option<String>> = tags
-        .into_iter()
-        .filter(|t| notes.people.values().any(|n| n.tags.iter().any(|nt| nt == t)))
-        .map(Some)
-        .collect();
-    if notes.people.values().any(|n| n.tags.is_empty() && !n.lines.is_empty()) {
+    if has_untagged {
         out.push(None);
     }
     out
@@ -326,29 +355,41 @@ fn row_h(n: &radar_core::notes::Note) -> f32 {
     if n.lines.is_empty() { ROW_SHORT } else { ROW }
 }
 
-fn rows_height(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], width: f32) -> f32 {
+fn rows_height(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], width: f32, open_t: f32) -> f32 {
     people
         .iter()
         .filter(|(a, _)| a.parse::<u64>().is_ok())
         .map(|(a, n)| {
             let open = a.parse::<u64>().is_ok_and(|id| open_id == Some(id));
-            row_h(n) + if open { panel_height(pen, notes, a, width - 32.0, note_all) + 12.0 } else { 0.0 }
+            row_h(n) + if open { (panel_height(pen, notes, a, width - 32.0, note_all) + 12.0) * open_t } else { 0.0 }
         })
         .sum()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], left: f32, right: f32, mut y: f32, first_hairline: bool) -> f32 {
+    let vis_top = pen.clip.y;
+    let vis_bot = pen.clip.bottom() + 0.5;
     let mut drawn = 0usize;
+    let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
+    let open_a = anim::ease_at(&anim::PAGE_FADE, v.fx.book_open, anim::PAGE_FADE_D);
     for (account, n) in people {
         let Ok(id) = account.parse::<u64>() else { continue };
-        let hit = Hit::Book(sec, id);
         let is_open = open_id == Some(id);
+        let rh = row_h(n);
+        let extra = if is_open { (panel_height(pen, notes, account, right - left - 32.0, v.note_all) + 12.0) * open_t } else { 0.0 };
+        let end_y = y + rh + extra;
+        if end_y < vis_top || y > vis_bot {
+            drawn += 1;
+            y = end_y;
+            continue;
+        }
+        let hit = Hit::Book(sec, id);
         if first_hairline || drawn > 0 {
             pen.hairline(left + 16.0, y, right - left - 32.0);
         }
         drawn += 1;
-        let r = Rect::new(left, y, right - left, row_h(n));
+        let r = Rect::new(left, y, right - left, rh);
         if v.hover == Some(hit) || is_open {
             pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
         }
@@ -357,8 +398,8 @@ fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option
         let count = format!("{} 条", n.lines.len());
         let cw = pen.width(&count, (14.0, 400, MUTE));
         pen.text(&count, right - 16.0, first, Align::Right, (14.0, 400, MUTE));
-        let name = if n.name.is_empty() { account.to_string() } else { n.name.clone() };
-        let mut at = x + pen.cut(&name, x, first, (right - x - 16.0 - cw) * 0.5, Align::Left, (16.0, 600, INK)) + 10.0;
+        let name = if n.name.is_empty() { *account } else { n.name.as_str() };
+        let mut at = x + pen.cut(name, x, first, (right - x - 16.0 - cw) * 0.5, Align::Left, (16.0, 600, INK)) + 10.0;
         for tag in &n.tags {
             let text = tag_text(tag);
             let ink = (12.0, 600, WHITE);
@@ -374,9 +415,31 @@ fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option
             let said = format!("{}  {}", meta(pen, l), l.text);
             pen.cut(&said, x, y + 30.0 + base(22.0, 14.0), right - x - 16.0, Align::Left, (14.0, 400, MUTE));
         }
-        y += row_h(n);
+        y += rh;
         if is_open {
-            y = panel(pen, v, notes, account, x, y + 4.0, right - left - 32.0) + 8.0;
+            let x = left + 16.0;
+            let start_y = y + 4.0;
+            if open_t >= 0.999 && open_a >= 0.999 {
+                y = panel(pen, v, notes, account, x, start_y, right - left - 32.0) + 8.0;
+            } else {
+                let first_item = pen.items.len();
+                let first_hit = pen.hits.len();
+                let full_bottom = panel(pen, v, notes, account, x, start_y, right - left - 32.0) + 8.0;
+                let clip_h = ((full_bottom - y) * open_t).max(0.0);
+                let area = Rect::new(left, y, right - left, clip_h);
+                for h in &mut pen.hits[first_hit..] {
+                    h.0 = super::parts::within(h.0, area);
+                }
+                let id = pen.id;
+                pen.items.splice(first_item..first_item, [
+                    Item { id, kind: Kind::PushClip { rect: area, radius: 0.0 } },
+                    Item { id, kind: Kind::PushGroup { dx: 0.0, dy: 6.0 * (1.0 - open_t), scale: 1.0, origin: (0.0, 0.0), opacity: open_a } },
+                ]);
+                pen.item(Kind::PopGroup);
+                pen.item(Kind::PopClip);
+                pen.next();
+                y += clip_h;
+            }
         }
     }
     y
@@ -409,12 +472,13 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let recent = &everyone[..everyone.len().min(RECENT)];
     let top = pen.heading(y - 14.0, "最近", "");
     let open_recent = d.book.and_then(|(s, id)| (*s == BookSec::Recent).then_some(*id));
-    let height = rows_height(pen, notes, v.note_all, open_recent, recent, right - left);
+    let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
+    let height = rows_height(pen, notes, v.note_all, open_recent, recent, right - left, open_t);
     pen.fill(left, top, right - left, height, 8.0, WHITE);
     let mut y = draw_rows(pen, v, notes, 0, open_recent, recent, left, right, top, false) + 12.0;
 
     // One foldable section per tag in offered() order, then 未贴标签
-    for (i, key) in section_keys(notes).into_iter().enumerate() {
+    for (i, key) in section_keys_from(notes, Some(&everyone)).into_iter().enumerate() {
         let people: Vec<_> = everyone
             .iter()
             .copied()
@@ -425,7 +489,16 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             .collect();
         let open = d.book_open.contains(&key);
         let open_id = d.book.and_then(|(s, id)| s.matches(&key).then_some(*id));
-        let body_h = if open { rows_height(pen, notes, v.note_all, open_id, &people, right - left) } else { 0.0 };
+        let (fold_t, fold_a) = if v.fx.book_fold.0 == Some(i) {
+            (
+                anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_fold.1, anim::DRAWER_OPEN_D),
+                anim::ease_at(&anim::PAGE_FADE, v.fx.book_fold.1, anim::PAGE_FADE_D),
+            )
+        } else {
+            (1.0, 1.0)
+        };
+        let full_body_h = if open { rows_height(pen, notes, v.note_all, open_id, &people, right - left, open_t) } else { 0.0 };
+        let body_h = full_body_h * fold_t;
         pen.fill(left, y, right - left, HEADER + body_h, 8.0, WHITE);
         let hr = Rect::new(left, y, right - left, HEADER);
         let hovered = v.hover == Some(Hit::BookFold(i)) || (key.is_some() && v.hover == Some(Hit::BookDropTag(i)));
@@ -451,7 +524,20 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.hit(hr, Hit::BookFold(i));
         y += HEADER;
         if open {
-            y = draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+            if fold_t >= 0.999 && fold_a >= 0.999 {
+                y = draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+            } else {
+                let whole = pen.clip;
+                let area = Rect::new(left, y, right - left, body_h);
+                pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+                pen.clip = super::parts::within(area, whole);
+                pen.with_group(0.0, 6.0 * (1.0 - fold_t), 1.0, (0.0, 0.0), fold_a, |pen| {
+                    draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+                });
+                pen.item(Kind::PopClip);
+                pen.clip = whole;
+                y += body_h;
+            }
         }
         y += 8.0;
     }

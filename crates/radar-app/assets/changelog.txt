@@ -3,6 +3,91 @@
 # 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
 # 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
 # 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，没有就用简中的。图名不跨版本重用。
+## 0.1.16 2026-12-21
+注意 **主播模式已修复**：现已兼容 ==阿斯兰 mod（主播福音）==，直接对齐游戏内 Player_000 编号，不再闪 Player_??? 或串缓存
+  tw **主播模式已修復**：現已相容 ==阿斯蘭 mod（主播福音）==，直接對齊遊戲內 Player_000 編號，不再閃 Player_??? 或串快取
+  en **Streamer Mode fixed**: now compatible with ==Aslain's StreamerMode mod==, matching in-game Player_000 IDs directly without flashing Player_??? or mixing cache entries
+  ja **配信モードを修正**：==Aslain の StreamerMode MOD== に対応し、ゲーム内の Player_000 番号をそのまま同期（Player_??? のちらつきやキャッシュ混線を解消）
+注意 **默认阵容改为海猴式**：新装及老用户首次升级后自动切到 ==海猴式==（保留你配好的格子和小窗排序）
+  tw **預設陣容改為海猴式**：新裝及舊用戶首次升級後自動切到 ==海猴式==（保留你配好的格子和小窗排序）
+  en **ApeRadar is now the default roster**: new installs and existing users switch once to ==ApeRadar== on upgrade (keeping your custom cells and Mini order)
+  ja **既定の編成を ApeRadar に変更**：新規および初回更新時に自動で ==ApeRadar== へ切替（配置済みの項目と簡易表示の順番はそのまま）
+  - 习惯旧版的：点阵容页 **界面设置** 可随时切回 ==自定义==
+    tw 習慣舊版的：點陣容頁 **介面設定** 可隨時切回 ==自訂==
+    en Prefer the old layout: open **Display settings** from Roster to switch back to ==Custom== anytime
+    ja 従来の表示に戻したい場合：編成ページの **表示設定** からいつでも ==カスタム== に戻せます
+新功能 **窄屏与竖屏适配**：支持更窄窗口（最小宽 480 px），自动切换紧凑顶栏与折叠导航，**设置 → 显示** 新增 ==界面缩放==（80%–110%）
+  tw **窄螢幕與直立畫面適配**：支援更窄視窗（最小寬 480 px），自動切換緊湊頂欄與摺疊導覽，**設定 → 顯示** 新增 ==介面縮放==（80%–110%）
+  en **Narrow & portrait layout**: supports narrower windows (down to 480 px wide) with a compact top bar and overflow nav menu, plus ==UI Scale== (80%–110%) in **Settings → Display**
+  ja **狭幅・縦画面に対応**：最小幅 480 px までの狭いウィンドウでコンパクトバーと折りたたみナビに自動切替。**設定 → 表示** に ==UI倍率==（80%–110%）を追加
+新功能 **全局快捷键**：**设置 → 快捷键** 支持自定义 ==展开/收起浮窗== 和 ==切换重点/阵容==，带冲突检测
+  tw **全域快捷鍵**：**設定 → 快捷鍵** 支援自訂 ==展開/收起浮窗== 和 ==切換重點/陣容==，附衝突偵測
+  en **Global hotkeys**: bind custom ==Toggle overlay== and ==Switch Focus/Roster== keys in **Settings → Hotkeys**, with conflict detection
+  ja **グローバルショートカット**：**設定 → ショートカット** で ==オーバーレイ切替== と ==注目/編成切替== を設定可能（キー競合チェック付き）
+新功能 **玩家详情改版与分排数据**：点开玩家按 ==本船 / 近期表现 / 账号生涯== 分区展示
+  tw **玩家詳情改版與分排數據**：點開玩家按 ==本船 / 近期表現 / 帳號生涯== 分區展示
+  en **Redesigned player details & division stats**: clicking a player now groups stats into ==Ship / Recent / Account Career== sections
+  ja **プレイヤー詳細の刷新と分隊別データ**：プレイヤーを開くと ==本艦 / 直近の成績 / 通算戦績== ごとに整理して表示
+  - 本船新增 **单排 / 双排 / 三排** 胜率（点开时按需查询）
+    tw 本船新增 **單排 / 雙排 / 三排** 勝率（點開時按需查詢）
+    en Added per-ship **Solo / Div2 / Div3** win rates (fetched on demand when opened)
+    ja 本艦に **ソロ / 2人分隊 / 3人分隊** 勝率を追加（開いたときにオンデマンド取得）
+  - 近期表现并列显示 **近 7 天 / 近 30 天**，按随机、排位、军团战区分，并附本船近期数据
+    tw 近期表現並列顯示 **近 7 天 / 近 30 天**，按隨機、排名、軍團戰區分，並附本船近期數據
+    en Recent stats show **7d / 30d** side by side, split by Random, Ranked and Clan Battles, with recent per-ship stats
+    ja 直近の成績に **直近 7 日 / 30 日** を並べて表示し、ランダム・ランク・クラン戦別に集計（本艦の直近データ付き）
+  - 阵容格子新增 **同排胜率**，排位补充排位场均等数据
+    tw 陣容格子新增 **同排勝率**，排名戰補充排名戰場均等數據
+    en Added **Same-Div WR** to roster cells, plus Ranked average damage in Ranked battles
+    ja 編成項目に **同分隊勝率** を追加、ランク戦ではランク戦平均ダメージなども表示
+新功能 **开局分房拆解**：随机 / 排位前 2 分钟分房明显失衡时，**重点** 页展示 ==分房拆解卡片==（车队对位与主要来源），左栏同步高亮开局分房提示
+  tw **開局分房拆解**：隨機 / 排名戰前 2 分鐘分房明顯失衡時，**重點** 頁展示 ==分房拆解卡片==（組隊對位與主要來源），左欄同步高亮開局分房提示
+  en **Opening MM breakdown**: when matchmaking leans sharply in the first 2 minutes of Random or Ranked, **Focus** shows a ==matchmaking breakdown card== (division matchups & key factors) and highlights the opening lean in the sidebar
+  ja **開幕マッチ偏りの内訳**：ランダム・ランク戦の開幕 2 分間でマッチが大きく偏った際、**注目** ページに ==偏り内訳カード==（分隊対比と主な要因）を表示し、左欄でも強調表示
+改进 **胜率与伤害模型升级**：更换全新的 ==胜率估计模型== 与 ==伤害统计模型==
+  tw **勝率與傷害模型升級**：更換全新的 ==勝率估計模型== 與 ==傷害統計模型==
+  en **Upgraded win-rate & damage models**: switched to the new ==win-rate prediction model== and ==damage estimation model==
+  ja **勝率・ダメージモデルを刷新**：新しい ==勝率予測モデル== と ==ダメージ推定モデル== に更新
+  - 想用旧版胜率模型的：可在 **设置 → 胜率模型** 关闭 ==新版胜率模型== 切回（即时生效）
+    tw 想用舊版勝率模型的：可在 **設定 → 勝率模型** 關閉 ==新版勝率模型== 切回（即時生效）
+    en Prefer the legacy win-rate model: turn off ==New win-rate model== in **Settings → Win Model** anytime (takes effect immediately)
+    ja 旧版の勝率モデルを使いたい場合：**設定 → 勝率モデル** で ==新版勝率モデル== をオフにすると戻せます（即時反映）
+改进 **实力标签按个人分量统一**
+  tw **實力標籤按個人份量統一**
+  en **Strength tags unified on personal pull**
+  ja **実力タグを個人貢献度に統一**
+改进 **加载更快、占用更小**：玩家战绩不再等军团数据返回才出数，历史与战绩读取不再卡住实况；对局留底改用新压缩格式，==更省空间和流量==
+  tw **載入更快、佔用更小**：玩家戰績不再等公會資料返回才出數，歷史與戰績讀取不再卡住實況；對局留底改用新壓縮格式，==更省空間和流量==
+  en **Faster loading & smaller logs**: player stats show without waiting on clan lookups, and History/Recent reads no longer stall live updates; battle logs use a new compact format for ==less disk and bandwidth==
+  ja **読み込み高速化と軽量化**：クラン取得を待たずに戦績を表示し、戦歴・戦績の読み込みで実況が止まらないように改善。対戦ログも新圧縮形式で ==容量と通信量を削減==
+改进 **全局过渡动效与渲染优化**：全界面统一 ==流畅过渡动效==，并优化界面渲染表现
+  tw **全域過渡動效與渲染最佳化**：全介面統一 ==流暢過渡動效==，並最佳化介面渲染表現
+  en **Smooth transitions & rendering optimization**: unified ==snappy transition animations== across the UI with smoother rendering
+  ja **アニメーション統一と描画の最適化**：画面全体の ==遷移アニメーション== を統一し、描画パフォーマンスを最適化
+改进 **后台端口自动分配**：不再固定占用 5174 端口，避免端口冲突打不开
+  tw **背景連接埠自動分配**：不再固定佔用 5174 連接埠，避免連接埠衝突打不開
+  en **Automatic background port**: no longer hard-codes port 5174, avoiding startup failures from port conflicts
+  ja **バックグラウンドポート自動割当**：5174 番固定をやめ、ポート競合で起動できない問題を解消
+改进 **帮助页全面改版**：完整支持四语，常见问题按 ==5 大分类== 切换，正文支持表格与提示框，重写指标计算指南并补充游戏加加 / 微星小飞机（RTSS）等监控软件冲突解决办法
+  tw **說明頁全面改版**：完整支援四語，常見問題按 ==5 大分類== 切換，正文支援表格與提示框，重寫指標計算指南並補充遊戲加加 / 微星小飛機（RTSS）等監控軟體衝突解決辦法
+  en **Redesigned Help page**: now fully translated in all 4 languages, with FAQs grouped into ==5 categories==, tables and callouts, a rewritten stats calculation guide, and troubleshooting for overlay conflicts (GamePP, MSI Afterburner / RTSS)
+  ja **ヘルプページを全面刷新**：4 言語に完全対応し、よくある質問を ==5 カテゴリ== で切り替え可能に。表・注釈に対応し、指標の計算ガイドを書き直して監視ソフト競合（GamePP・MSI Afterburner / RTSS）の対処法も追加
+改进 **非中文伤害单位**：英文与日文界面的伤害统计统一改用 ==k==（如 123k / 99k+），不再使用中文特有的「万 / w」
+  tw **非中文傷害單位**：英文與日文介面的傷害統計統一改用 ==k==（如 123k / 99k+），不再使用中文特有的「萬 / w」
+  en **Damage units outside Chinese**: English and Japanese now display all damage stats in ==k== (e.g. 123k / 99k+) instead of the Chinese-specific w / 万 notation
+  ja **ダメージ表記の統一**：英語・日本語表示でのダメージ統計を ==k== 表記（例：123k / 99k+）に統一し、中国語圏特有の「万 / w」表記を廃止
+修复 **国服名单与回放**：修复国服开局名单校验、晚到账号补全、回放及单局查战绩匹配问题，修正军团战区服识别
+  tw **陸服名單與重播**：修復陸服開局名單校驗、晚到帳號補全、重播及單局查戰績匹配問題，修正軍團戰伺服器識別
+  en **CN roster & replays**: fixed CN opening roster checks, late account recovery, replay and single-battle lookup matching, and Clan Battle region detection
+  ja **CN 編成とリプレイ**：CN サーバーの開幕編成チェック・遅延アカウント補完・リプレイおよび単戦照合を修正し、クラン戦のサーバー判定も改善
+修复 **排位与界面细节**：排位“倒数几名”按实际队伍人数判定；修复历史局单野误标「车队组件」、重点页预警/复盘文本与翻译、小窗截断、回放拐点排版等一些小问题
+  tw **排名戰與介面細節**：排名戰「倒數幾名」按實際隊伍人數判定；修復歷史局單排誤標「組隊零件」、重點頁預警/復盤文字與翻譯、小窗截斷、重播轉折點排版等一些小問題
+  en **Ranked & UI polish**: bottom-rank verdicts in Ranked now scale with team size; fixed false solo Div Part tags in past battles, Focus alerts/review wording and translations, Mini clipping, replay swing layout and other minor issues
+  ja **ランク戦と画面の細かな修正**：ランク戦の下位判定をチーム人数に合わせるよう修正。過去戦のソロへの「プラ要員」誤表示、注目ページの警告・振り返り文言と翻訳、簡易表示の途切れ、リプレイ転換点レイアウトなどを修正
+新功能 **帮助/赞赏**：新增 ==赞助支持页面==
+  tw **說明/贊賞**：新增 ==贊助支援頁面==
+  en **Help/Tip**: added ==support & tipping page==
+  ja **ヘルプ/支援**：==支援ページ== を追加
 ## 0.1.15 2026-12-19
 修复 **界面设置** 打不开
   tw **介面設定** 打不開

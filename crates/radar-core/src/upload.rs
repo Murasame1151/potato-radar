@@ -6,7 +6,7 @@
 use crate::history::{pack_operations, parse_battle_time, OPS_LOGS};
 use crate::relay::Relay;
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 pub const DONE_FILE: &str = "pack-uploaded.txt";
 /// Between two uploads at least: the server takes four a minute from a key (packs.rs).
 const GAP: Duration = Duration::from_secs(15);
+const BACKOFF_SECS: [u64; 4] = [60, 300, 900, 3600];
 /// How often the operations' finished logs are packed.
 const PACK_EVERY: Duration = Duration::from_secs(60);
 /// Every mode that may go up, as the arena's match group has it: random, ranked, clan battles, operations.
@@ -79,6 +80,7 @@ pub struct Uploader {
     busy: Arc<AtomicBool>,
     /// The server's answers not read yet: the pack, and whether it is done with (sent, or never will be).
     answers: Arc<Mutex<Vec<(String, bool)>>>,
+    retry_at: HashMap<String, (u32, Instant)>,
     last: Option<Instant>,
     /// This build cannot seal (no key in the module): no uploads at all.
     off: bool,
@@ -139,7 +141,7 @@ impl Uploader {
         let done = std::fs::read_to_string(&done_file).unwrap_or_default().lines().map(str::to_owned).collect();
         let logs = [logs.to_path_buf(), logs.with_file_name(OPS_LOGS)];
         let ships = data.join("ships-extra.json");
-        Self { logs, modes, ships, replays: Vec::new(), passed: HashSet::new(), wanted: Arc::default(), packed: None, done_file, done, busy: Arc::default(), answers: Arc::default(), last: None, off: false }
+        Self { logs, modes, ships, replays: Vec::new(), passed: HashSet::new(), wanted: Arc::default(), packed: None, done_file, done, busy: Arc::default(), answers: Arc::default(), retry_at: HashMap::new(), last: None, off: false }
     }
 
     pub fn with_replays(mut self, dirs: &[PathBuf]) -> Self {
@@ -152,6 +154,11 @@ impl Uploader {
     /// Nothing going up and nothing waiting to be made again.
     pub fn idle(&self) -> bool {
         !self.busy.load(Relaxed) && self.wanted.lock().unwrap().is_empty()
+    }
+
+    /// IDs of ordinary packs currently deferred in backoff so background refresh does not race them.
+    pub fn deferred_ids(&self) -> HashSet<String> {
+        self.retry_at.keys().cloned().collect()
     }
 
     /// Whether ordinary pack uploads or server-requested replay audits still have work ahead of background refresh.
@@ -184,7 +191,11 @@ impl Uploader {
             let path = e.path();
             (crate::history::is_id(&id) && crate::own::file(&path)).then_some((id, path))
         };
-        packs.filter_map(pick).filter(|(id, _)| !self.done.contains(id) && !self.passed.contains(id)).max()
+        let now = Instant::now();
+        packs
+            .filter_map(pick)
+            .filter(|(id, _)| !self.done.contains(id) && !self.passed.contains(id) && !self.retry_at.get(id).is_some_and(|(_, at)| now < *at))
+            .max()
     }
 
     fn mark(&mut self, id: &str) {
@@ -199,6 +210,26 @@ impl Uploader {
         }
     }
 
+    /// Drains finished upload answers and updates per-pack backoff state.
+    pub fn drain_answers(&mut self) {
+        let answers = std::mem::take(&mut *self.answers.lock().unwrap());
+        if answers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.last = Some(now);
+        for (id, gone) in answers {
+            if gone {
+                self.retry_at.remove(&id);
+                self.mark(&id);
+            } else {
+                let attempts = self.retry_at.get(&id).map_or(0, |(n, _)| *n).saturating_add(1);
+                let delay = BACKOFF_SECS[usize::try_from(attempts - 1).unwrap_or(usize::MAX).min(BACKOFF_SECS.len() - 1)];
+                self.retry_at.insert(id, (attempts, now + Duration::from_secs(delay)));
+            }
+        }
+    }
+
     /// Between battles (`current`, the one on show): packs the operations' finished logs now and then, and starts the
     /// next upload unless one is going, the last was under `GAP` ago or the server is resting. What the server answers
     /// is read on the next call.
@@ -206,13 +237,8 @@ impl Uploader {
         // busy first: an upload that ends after the answers are taken must not look idle with its answer unread (it
         // would be sent again)
         let busy = self.busy.load(Acquire);
-        let answers = std::mem::take(&mut *self.answers.lock().unwrap());
-        for (id, gone) in answers {
-            if gone {
-                self.mark(&id);
-            }
-        }
-        if self.off || busy || self.last.is_some_and(|t| t.elapsed() < GAP) || relay.resting() {
+        self.drain_answers();
+        if self.off || busy || self.last.is_some_and(|t| t.elapsed() < GAP) || relay.pack_resting() {
             return;
         }
         if self.packed.is_none_or(|t| t.elapsed() >= PACK_EVERY) {
@@ -220,7 +246,6 @@ impl Uploader {
             pack_operations(&self.logs[1], current, &self.replays);
         }
         let Some((id, file)) = self.next() else { return };
-        self.last = Some(Instant::now());
         let read = std::fs::read(&file).ok().and_then(|pack| {
             let head: Value = serde_json::from_slice(&crate::log_pack::head(pack.as_slice()).ok()?).ok()?;
             let battle = battle_of(&head, utc_bias())?;
@@ -233,14 +258,12 @@ impl Uploader {
         };
         if !self.modes.iter().any(|m| head["battle"]["mode"] == m.as_str()) {
             self.passed.insert(id);
-            self.last = None;
             return;
         }
         // the player in a test ship (`Catalog::is_test`) keeps the battle off the server for good
         if let Some(ship) = own_test_ship(&head, &crate::ships::Catalog::load_for(Some(self.ships.clone()), false)) {
             eprintln!("{id}: 本人开的是测试船 {ship}，不上传");
             self.mark(&id);
-            self.last = None;
             return;
         }
         // no whole stake chain (before the hardening, no live feed, cut short): the opener refuses it, so it is not sent
@@ -248,7 +271,6 @@ impl Uploader {
             Ok(sealed) => sealed,
             Err(NotSent::Unclosed) => {
                 self.mark(&id);
-                self.last = None;
                 return;
             }
             Err(NotSent::NoSeal) => {
@@ -259,10 +281,10 @@ impl Uploader {
             Err(NotSent::Oversize) => {
                 eprintln!("{id}: 封装超过 1 MiB，留在本机");
                 self.passed.insert(id);
-                self.last = None;
                 return;
             }
         };
+        self.last = Some(Instant::now());
         self.busy.store(true, Relaxed);
         let (busy, answers, wanted, relay) = (self.busy.clone(), self.answers.clone(), self.wanted.clone(), relay.clone());
         tokio::spawn(async move {
@@ -600,5 +622,33 @@ mod tests {
         let b = battle_of(&h, utc_bias()).unwrap();
         let r = registration(&h, "pvp", "asia").unwrap();
         assert_eq!((r.battle, r.start), (b.fingerprint, b.start));
+    }
+
+    #[test]
+    fn uploader_backs_off_failed_pack_and_advances_to_older_pack() {
+        let dir = std::env::temp_dir().join(format!("radar-upload-backoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("live-log");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("20261216_070733.pack"), b"old").unwrap();
+        std::fs::write(logs.join("20261216_080808.pack"), b"new").unwrap();
+
+        let mut uploader = Uploader::new(&dir, &logs, vec!["pvp".into()]);
+        assert_eq!(uploader.next().unwrap().0, "20261216_080808");
+        assert!(uploader.pending());
+
+        // Transient failure on the newest pack defers it and selects the older one instead.
+        uploader.answers.lock().unwrap().push(("20261216_080808".into(), false));
+        uploader.drain_answers();
+        assert_eq!(uploader.next().unwrap().0, "20261216_070733");
+        assert!(uploader.pending());
+
+        // Transient failure on the older pack too leaves pending() false so research1 is not starved.
+        uploader.answers.lock().unwrap().push(("20261216_070733".into(), false));
+        uploader.drain_answers();
+        assert!(uploader.next().is_none());
+        assert!(!uploader.pending());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

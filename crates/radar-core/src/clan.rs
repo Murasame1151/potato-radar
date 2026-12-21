@@ -698,7 +698,9 @@ pub fn costs(review: &mut Review, dec: &Decoder, sights: &[Sight], ship: &dyn Fn
 /// `costs` has it. None for a client without definitions in `defs`, or where `review` gives none.
 pub fn told(defs: &std::path::Path, arena: &Value, stream: &[u8], results: &Value, ship: &dyn Fn(i64) -> (String, u8)) -> Option<Review> {
     let defs = crate::live::Defs::load(defs, arena["clientVersionFromXml"].as_str()?).ok()?;
-    let mut f = crate::live::Follower::new(Decoder::new(defs));
+    let mut dec = Decoder::new(defs);
+    dec.track_deeds = true;
+    let mut f = crate::live::Follower::new(dec);
     f.feed(stream);
     let mut out = review(f.decoder.players(), &f.decoder.deeds, &f.sights, results, &|id| ship(id).0)?;
     costs(&mut out, &f.decoder, &f.sights, ship);

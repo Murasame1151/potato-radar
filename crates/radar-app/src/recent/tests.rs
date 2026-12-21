@@ -207,7 +207,11 @@ fn recent_formats() {
     assert_eq!(span("2026-12-11T06:09:57", "2026-12-12T02:55:30", false), "12-11 06:09 – 12-12 02:55");
     assert_eq!(span("2026-12-06T10:00:00", "2026-12-12T02:55:30", false), "12-06 10:00 – 12-12 02:55");
     assert_eq!(span("2026-11-30T22:00:00", "2026-12-01T01:00:00", true), "11-30 22:00 – 次日 01:00");
+    assert_eq!(sync_line(Sync { done: 0, total: 0 }), "正在整理历史…");
     assert_eq!(sync_line(Sync { done: 312, total: 1024 }), "正在读旧录像（312 / 1 024），更早的还要等会。");
+    crate::lang::set(crate::lang::Lang::En);
+    assert_eq!(crate::lang::t(&sync_line(Sync { done: 0, total: 0 })), "Organizing history…");
+    crate::lang::set(crate::lang::Lang::Zh);
     assert_eq!(down_line("10:42"), "后台没回应，这是 10:42 的旧数。");
     let fill = Import { phase: "fill".into(), done: 312, total: 1024, waiting: vec![] };
     assert_eq!(import_progress(&fill), "正在导入（312 / 1 024）");
@@ -444,4 +448,75 @@ fn review_mt1_1_clan_draw_shows_grey_and_counts_as_draw() {
     assert!(!lost_more(&card));
     let text: String = say(&card).into_iter().map(|r| r.0).collect();
     assert!(text.starts_with("1 局逆风，拿下 0 局；1 局顺风，输掉 0 局。"), "{text}");
+}
+
+#[test]
+fn ranked_verdict_reason_uses_dynamic_bottom_count() {
+    let brief = |mode: &str, v: &str, rank: u32, team_n: u32, dr: Option<f64>| Brief {
+        mode: mode.into(),
+        v: v.into(),
+        rank,
+        team_n: Some(team_n),
+        dr,
+        ..Default::default()
+    };
+    // 6v6 / 7v7 ranked: rank 3 or 4 with low damage -> damage reason, NOT bottom rank
+    assert_eq!(reason(&brief("ranked", "carried", 3, 6, Some(0.3))), "赢了，但伤害才同船平均 0.3 倍。");
+    assert_eq!(reason(&brief("ranked", "fed", 4, 7, Some(0.4))), "输了，伤害才打到同船平均 0.4 倍。");
+    // 6v6 / 7v7 ranked: rank 5/6 (6v6) or 6/7 (7v7) -> bottom 2 ("倒数两名")
+    assert_eq!(reason(&brief("ranked", "carried", 5, 6, Some(0.3))), "赢了，裸经验排第 5（倒数两名），躺赢。");
+    assert_eq!(reason(&brief("ranked", "fed", 7, 7, Some(0.4))), "输了，队内经验排第 7，掉到倒数两名了。");
+    // 12v12 random: rank 9..=12 -> bottom 4 ("倒数四名")
+    assert_eq!(reason(&brief("pvp", "carried", 9, 12, Some(0.3))), "赢了，裸经验排第 9（倒数四名），躺赢。");
+    assert_eq!(reason(&brief("pvp", "fed", 12, 12, Some(0.4))), "输了，队内经验排第 12，掉到倒数四名了。");
+    // English translation check for bottom 2
+    crate::lang::set(crate::lang::Lang::En);
+    assert_eq!(crate::lang::t(&reason(&brief("ranked", "carried", 5, 6, Some(0.3)))), "Won, though #5 Base XP (bottom 2) — carried.");
+    assert_eq!(crate::lang::t(&reason(&brief("ranked", "fed", 7, 7, Some(0.4)))), "Lost, finishing #7 on team XP (bottom 2).");
+    crate::lang::set(crate::lang::Lang::Zh);
+}
+
+#[test]
+fn ranked_summary_card_briefs_preserve_mode_for_reason() {
+    use radar_core::expected::{Expected, ExpectedMap};
+    use radar_core::recent::{summary::summary_of, Log, Row};
+
+    let row = |id: &str, rank: u32, damage: f64| Row {
+        id: id.into(),
+        ship: "1".into(),
+        start: "2026-12-20T10:00:00".into(),
+        version: "15.11".into(),
+        win: true,
+        draw: false,
+        map: "m".into(),
+        damage,
+        kills: 0,
+        kills_by: Default::default(),
+        rank,
+        div: 1,
+        alive: true,
+        life: 600.0,
+        team_n: 6,
+        duration: 600.0,
+        left: [3, 0],
+        lost7: [0, 0],
+        hits: 10,
+        shots: 20,
+        xp: 800.0,
+        xpw: 800.0,
+        mode: "ranked".into(),
+        account: None,
+        region: None,
+        name: None,
+        log: Log::default(),
+    };
+    let mut expected = ExpectedMap::default();
+    expected.insert("1".into(), Expected { damage: 50_000.0, win_rate: 50.0, frags: 1.0 });
+    let rows = vec![row("r4", 4, 15_000.0), row("r5", 5, 15_000.0)];
+    let sum = summary_of(&rows, "2026-12-20T12:00:00", &expected, "ranked");
+    let json = serde_json::to_string(&sum.days["2026-12-20"]).unwrap();
+    let card: Card = serde_json::from_str(&json).unwrap();
+    assert_eq!(card.rows[0].mode, "ranked");
+    assert_eq!(reason(&card.rows[0]), "赢了，但伤害才同船平均 0.3 倍。");
+    assert_eq!(reason(&card.rows[1]), "赢了，裸经验排第 5（倒数两名），躺赢。");
 }

@@ -21,7 +21,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // (zh_sg converted to Traditional vs zh_tw) while its maps stay English
     let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
     let map_names = matches!(lang, Lang::Zh | Lang::Ja);
-    let display_rows = 4 + usize::from(ship_names) + usize::from(map_names);
+    let display_rows = 5 + usize::from(ship_names) + usize::from(map_names);
     let top = card(pen, y, "显示", display_rows);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
@@ -68,6 +68,17 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.text("删除 mod", x, row + 12.0 + base(24.0, 16.0), Align::Left, ink);
     }
     friends(pen, row, d.friends, d.drop_failed, drop.map_or(left + 148.0, |(r, ..)| r.right() + 16.0));
+    let row = next(pen);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "set_scale");
+    label(pen, "界面缩放", row);
+    let cur_scale = if v.ui_scale <= 0.0 { 1.0 } else { v.ui_scale };
+    let scale_opts = [(80u8, "80%"), (90, "90%"), (100, "100%"), (110, "110%")];
+    choices(
+        pen,
+        row,
+        scale_opts.into_iter().map(|(pct, text)| (Hit::UiScale(pct), text, ((cur_scale * 100.0).round() as u8) == pct)),
+        v.hover,
+    );
     pen.next();
 
     // 2. 备份与录像, right under 显示 so that 导入录像, its first row, is on show without scrolling when a first start
@@ -118,12 +129,21 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     toggle(pen, stats_row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
 
     // 5. 胜率模型
-    let top = card(pen, top + upload_h, "胜率模型", 2);
-    toggle_row(pen, top, 0, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
-    toggle_row(pen, top, 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
+    let external = radar_cli::linked_external();
+    let model_note = if external { "" } else { "开源版（旧模型）" };
+    let model_rows = if external { 3 } else { 2 };
+    let top = pen.heading(top + upload_h, "胜率模型", model_note);
+    pen.fill(left, top, right - left, pitch * model_rows as f32 - pen.hair, 8.0, WHITE);
+    let mut row_i = 0;
+    if external {
+        toggle_row(pen, top, row_i, Toggle::NewModel, "新版胜率模型", v.prefs.new_win_model, "set_new_model");
+        row_i += 1;
+    }
+    toggle_row(pen, top, row_i, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
+    toggle_row(pen, top, row_i + 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
 
     // 6. 更新与反馈
-    let top = card(pen, top + pitch * 2.0 - pen.hair, "更新与反馈", 3);
+    let top = card(pen, top + pitch * model_rows as f32 - pen.hair, "更新与反馈", 3);
     toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
     // 检查更新: the running version and what the last look found; a click looks again, or opens the window
     let row = slot(pen, top, 1);
@@ -169,8 +189,46 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // the QQ group for feedback, to Chinese readers only (user, 2026-12-16: "英文和日语不写qq群只有github")
     label(pen, if matches!(lang, Lang::Zh | Lang::Tw) { "加群反馈 274187814" } else { "GitHub" }, row);
     pen.text(link, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::GitHub)));
-    // 7. 实验
-    let top = card(pen, top + pitch * 3.0 - pen.hair, "实验", 1);
+    // 7. 快捷键
+    let top = card(pen, top + pitch * 3.0 - pen.hair, "快捷键", 2);
+    for (slot_idx, name) in [(0usize, "展开/收起浮窗"), (1usize, "切换重点/阵容")] {
+        let row = slot(pen, top, slot_idx);
+        label(pen, name, row);
+        let mut rx = right - 16.0;
+        let line_y = row + 12.0 + base(24.0, 16.0);
+        if v.hotkeys[slot_idx].is_some() {
+            let clear_ink = choice(14.0, false, v.hover == Some(Hit::HotkeyClear(slot_idx)));
+            let cw = pen.width("清除", clear_ink);
+            pen.text("清除", rx, line_y, Align::Right, clear_ink);
+            pen.hit(Rect::new(rx - cw - 6.0, row, cw + 12.0, 48.0), Hit::HotkeyClear(slot_idx));
+            rx -= cw + 14.0;
+        }
+        let capturing = v.capturing_hotkey == Some(slot_idx);
+        let bound_text = if capturing {
+            "请按键...".to_string()
+        } else if let Some(b) = v.hotkeys[slot_idx] {
+            b.format()
+        } else {
+            "未绑定".to_string()
+        };
+        let rec_ink = if capturing {
+            (15.0, 600, LINK)
+        } else {
+            choice(15.0, v.hotkeys[slot_idx].is_some(), v.hover == Some(Hit::HotkeyRecord(slot_idx)))
+        };
+        let bw = pen.width(&bound_text, rec_ink).max(64.0) + 18.0;
+        let bx = rx - bw;
+        pen.fill(bx, row + 10.0, bw, 28.0, 6.0, Color::hex(if v.hover == Some(Hit::HotkeyRecord(slot_idx)) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
+        pen.text(&bound_text, bx + bw / 2.0, row + 10.0 + base(28.0, 15.0), Align::Center, rec_ink);
+        pen.hit(Rect::new(bx, row, bw, 48.0), Hit::HotkeyRecord(slot_idx));
+        if v.hotkey_conflict[slot_idx] {
+            let warn_x = bx - 10.0;
+            pen.text("快捷键冲突", warn_x, line_y, Align::Right, (13.0, 600, WARN));
+        }
+    }
+
+    // 8. 实验
+    let top = card(pen, top + pitch * 2.0 - pen.hair, "实验", 1);
     let row = slot(pen, top, 0);
     pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Replay);
     pen.tip(Rect::new(left, row, right - left, 48.0), "set_replay");
@@ -265,6 +323,7 @@ fn friends(pen: &mut Pen, row: f32, link: Option<Link>, failed: bool, from: f32)
         Some(Link::Waiting) => ("好友 mod 已装，重启游戏后连上".into(), MUTE),
         Some(Link::Unread) => ("好友 mod 读不到好友".into(), THEM),
         Some(Link::Missing) => ("好友 mod 没装上".into(), THEM),
+        Some(Link::Unsupported) => ("莱服暂不支持主播模式".into(), MUTE),
         None => return,
     };
     let right = pen.pane.1;

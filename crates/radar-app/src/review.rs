@@ -262,7 +262,7 @@ impl Review {
         parts.extend(o.xp.map(|x| format!("经验 {:.0}", x[1])));
         parts.extend(o.hit.map(|h| format!("命中 {:.0}%", h[1] * 100.0)));
         parts.extend(o.life.map(|l| format!("存活 {}", mmss(l[1]))));
-        Some(Line { label: "平时", title, detail: parts.join(" · "), figure: (format!("×{times:.1}"), tone(times >= 1.0)) })
+        Some(Line { label: "平时", title, detail: parts.join(" · "), figure: (format!("{times:.1}倍"), tone(times >= 1.0)) })
     }
 }
 
@@ -385,9 +385,9 @@ impl Moment {
 }
 
 impl Stood {
-    /// "×1.5": dealt over due.
+    /// "1.5倍": dealt over due.
     pub fn times(&self) -> String {
-        format!("×{:.1}", self.ratio)
+        format!("{:.1}倍", self.ratio)
     }
     /// "19.7万 · 1694经验".
     pub fn figures(&self) -> String {

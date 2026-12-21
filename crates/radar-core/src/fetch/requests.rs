@@ -1,6 +1,6 @@
 //! The single requests a lookup is made of, beyond vortex's own (`progressive::Vortex`).
-use super::parse::{parse_clan_info, parse_recent, parse_wg_clan_account, parse_wg_ships};
-use super::{ClanInfo, Combat, PlayerClan, Recent};
+use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_clan_account, parse_wg_ships};
+use super::{ClanInfo, Combat, PlayerClan, Recent, ShipModes};
 use crate::api::{self, clans_base, vortex_base, wg_base, Http};
 use crate::game::Region;
 use anyhow::Result;
@@ -30,12 +30,27 @@ pub(super) async fn wg_account_clans(http: &Http, region: Region, ids: &str) -> 
     http.wg_json(&http.wg_url(region, "clans/accountinfo", &[("account_id", ids)])?).await
 }
 
+/// Validates one WG `clans/accountinfo` entry for `id`: explicit `null` or `clan_id: null` is confirmed clanless;
+/// a missing key, wrong type, or out-of-range `clan_id` returns `None` so callers leave it unresolved for retry.
+pub(super) fn checked_wg_clan_account(clans: &Value, id: &str) -> Option<PlayerClan> {
+    let entry = clans.get("data")?.as_object()?.get(id)?;
+    if entry.is_null() {
+        return Some(PlayerClan::default());
+    }
+    let obj = entry.as_object()?;
+    match obj.get("clan_id") {
+        Some(v) if v.is_null() => Some(PlayerClan::default()),
+        Some(v) if v.as_i64().is_some_and(|cid| (1..=10_000_000_000).contains(&cid)) => Some(parse_wg_clan_account(entry)),
+        _ => None,
+    }
+}
+
 /// One player's clan membership: vortex first, then the public API.
 pub(super) async fn player_clan(vortex: &Http, wg: &Http, region: Region, id: &str) -> Option<PlayerClan> {
     if let Some(clan) = vortex_clan(region, vortex.wg_json(&format!("{}{id}/clans/", vortex_base(region))).await) {
         return Some(clan);
     }
-    wg_account_clans(wg, region, id).await.ok().map(|v| parse_wg_clan_account(&v["data"][id]))
+    wg_account_clans(wg, region, id).await.ok().and_then(|v| checked_wg_clan_account(&v, id))
 }
 
 /// Vortex's `/{id}/clans/` answer. One refused for good (a 404 for an account vortex keeps no clan record of, as
@@ -88,6 +103,27 @@ pub(super) async fn yuyuko_answer(http: &Http, region: Region, id: &str) -> Resu
     // 541: a hidden profile, nothing to show (and to keep: the shared cache stops asking for a day)
     anyhow::ensure!(matches!(v["code"].as_i64(), Some(200 | 405 | 412 | 541)), "近期战绩服务返回 {}", v["code"]);
     Ok(v)
+}
+
+/// Per-ship division modes from Vortex `/{id}/ships/{ship_id}/` (~6 KB), falling back to `/{id}/ships/` when
+/// Lesta (RU) returns 404/non-200 or an empty per-ship payload.
+pub(super) async fn ship_modes(http: &Http, region: Region, id: &str, ship_id: &str) -> Result<ShipModes> {
+    let base = vortex_base(region);
+    let one_url = format!("{base}{id}/ships/{ship_id}/");
+    if let Ok(v) = http.wg_json(&one_url).await {
+        if let Some(m) = parse_vortex_ship_modes(&v, id, ship_id) {
+            return Ok(m);
+        }
+    }
+    let all_url = format!("{base}{id}/ships/");
+    let v = http.wg_json(&all_url).await?;
+    if let Some(m) = parse_vortex_ship_modes(&v, id, ship_id) {
+        return Ok(m);
+    }
+    if super::parse::is_hidden(&v["data"][id]) {
+        return Ok(ShipModes::default());
+    }
+    anyhow::bail!("missing ship division stats for {id}/{ship_id}")
 }
 
 #[cfg(test)]
@@ -248,5 +284,76 @@ mod tests {
             assert_eq!(got.as_ref().and_then(|c| c.clan_id), Some(888));
             assert_eq!(sent.lock().unwrap().len(), 2);
         }
+    }
+
+    #[test]
+    fn checked_wg_clan_account_distinguishes_confirmed_clanless_from_missing_or_malformed() {
+        assert_eq!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": null}}), "42"), Some(PlayerClan::default()));
+        assert_eq!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": null}}}), "42"), Some(PlayerClan::default()));
+        assert_eq!(
+            checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 777, "role": "private", "joined_at": 100}}}), "42")
+                .and_then(|c| c.clan_id),
+            Some(777)
+        );
+        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {}}), "42").is_none());
+        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": null}), "42").is_none());
+        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {}}}), "42").is_none());
+        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": 0}}}), "42").is_none());
+        assert!(checked_wg_clan_account(&serde_json::json!({"status": "ok", "data": {"42": {"clan_id": "777"}}}), "42").is_none());
+    }
+
+    #[tokio::test]
+    async fn ship_modes_falls_back_to_ships_summary_on_lesta_404() {
+        let mut http = crate::fetch::tests::quick_http();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        http.answer = Some(Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            if url.ends_with("/ships/999/") {
+                (Duration::ZERO, None) // simulates HTTP 404 on Lesta
+            } else if url.ends_with("/ships/") {
+                (
+                    Duration::ZERO,
+                    Some(serde_json::json!({
+                        "status": "ok",
+                        "data": {
+                            "42": {
+                                "statistics": {
+                                    "999": {
+                                        "pvp_solo": {"battles_count": 15, "wins": 9, "damage_dealt": 900000},
+                                        "pvp_div2": {"battles_count": 25, "wins": 16, "damage_dealt": 1600000},
+                                        "pvp_div3": {"battles_count": 0, "wins": 0}
+                                    }
+                                }
+                            }
+                        }
+                    })),
+                )
+            } else {
+                (Duration::ZERO, None)
+            }
+        }));
+        let m = ship_modes(&http, Region::Ru, "42", "999").await.unwrap();
+        assert_eq!((m.solo.battles, m.solo.wins, m.div2.battles, m.div2.wins, m.div3.battles), (15, 9, 25, 16, 0));
+        let urls = sent.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].ends_with("/42/ships/999/"));
+        assert!(urls[1].ends_with("/42/ships/"));
+    }
+
+    #[tokio::test]
+    async fn empty_single_ship_payload_triggers_fallback_and_missing_modes_err() {
+        let mut http = crate::fetch::tests::quick_http();
+        http.answer = Some(Arc::new(move |url: &str| {
+            if url.ends_with("/ships/999/") {
+                // Single-ship response has pvp only, no division-mode keys -> must fall back
+                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"42": {"statistics": {"999": {"pvp": {"battles_count": 10, "wins": 5}}}}}})))
+            } else if url.ends_with("/ships/") {
+                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"42": {"statistics": {"999": {"pvp": {"battles_count": 10, "wins": 5}}}}}})))
+            } else {
+                (Duration::ZERO, None)
+            }
+        }));
+        assert!(ship_modes(&http, Region::Asia, "42", "999").await.is_err());
     }
 }

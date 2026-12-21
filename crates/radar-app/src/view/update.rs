@@ -212,11 +212,20 @@ struct LogDialog<'a> {
     entries: &'a [Entry],
 }
 
+fn modal_fx(v: &View) -> (f32, f32, f32) {
+    (
+        anim::ease_at(&anim::MODAL_BG, v.fx.modal, anim::MODAL_BG_D),
+        anim::ease_at(&anim::MODAL_CARD, v.fx.modal, anim::MODAL_CARD_D),
+        anim::ease_at(&anim::PAGE_FADE, v.fx.modal, anim::MODAL_BG_D),
+    )
+}
+
 fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     pen.cover();
     pen.section(if dlg.before { "update" } else { "news" });
     let (w, h) = v.size;
-    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let (bg_a, card_s, card_a) = modal_fx(v);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
 
     let card_w = CARD_W.min((w - 16.0).max(320.0));
     let inner = card_w - 2.0 * PAD;
@@ -266,16 +275,25 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     let avail_list_h = (max_card_h - chrome_h).max(0.0);
 
     let mut measured: Vec<MeasuredRelease> = dlg.entries.iter().enumerate().map(|(i, e)| measure_release(pen, e, is_open(i), inner)).collect();
-    let mut content_h: f32 = measured.iter().map(|m| m.height).sum();
+    let row_height = |i: usize, m: &MeasuredRelease| {
+        if is_open(i) && v.fx.release_fold.0 == Some(i) {
+            let t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.release_fold.1, 0.20);
+            40.0 + (m.height - 40.0) * t
+        } else {
+            m.height
+        }
+    };
+    let mut content_h: f32 = measured.iter().enumerate().map(|(i, m)| row_height(i, m)).sum();
     if content_h - avail_list_h >= 0.5 && avail_list_h > 0.0 {
         measured = dlg.entries.iter().enumerate().map(|(i, e)| measure_release(pen, e, is_open(i), inner - BAR)).collect();
-        content_h = measured.iter().map(|m| m.height).sum();
+        content_h = measured.iter().enumerate().map(|(i, m)| row_height(i, m)).sum();
     }
     let list_h = if dlg.entries.is_empty() { 0.0 } else { content_h.min(avail_list_h) };
     let card_h = chrome_h + list_h;
     let (left, top) = (((w - card_w) / 2.0).max(8.0), ((h - card_h) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + card_w - PAD);
 
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + card_w / 2.0, top + card_h / 2.0), card_a, |pen| {
     pen.fill(left, top, card_w, card_h, 12.0, WHITE);
 
     let mut at = top + PAD;
@@ -362,7 +380,8 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
         let mut cur_y = area.y - scroll.offset();
         for (i, (entry, m)) in dlg.entries.iter().zip(&measured).enumerate() {
             let open = is_open(i);
-            let visible = cur_y + m.height >= area.y && cur_y <= area.bottom();
+            let rh = row_height(i, m);
+            let visible = cur_y + rh >= area.y && cur_y <= area.bottom();
             if visible {
                 if i > 0 {
                     pen.hairline(x, cur_y, inner);
@@ -407,20 +426,40 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
             }
             let mut body_y = cur_y + 40.0;
             if open && visible {
-                for (gi, (kind, items)) in m.groups.iter().enumerate() {
-                    if gi > 0 {
-                        body_y += 6.0;
+                let fold_t = if v.fx.release_fold.0 == Some(i) {
+                    anim::ease_at(&anim::DRAWER_OPEN, v.fx.release_fold.1, 0.20)
+                } else {
+                    1.0
+                };
+                let body_clip = Rect::new(x, body_y, inner, (rh - 40.0).max(0.0));
+                let mut draw_body = |pen: &mut Pen| {
+                    for (gi, (kind, items)) in m.groups.iter().enumerate() {
+                        if gi > 0 {
+                            body_y += 6.0;
+                        }
+                        draw_chip(pen, x + 28.0, body_y, *kind, items.len());
+                        body_y += 24.0 + 6.0;
+                        let (fg, _) = kind_colors(*kind);
+                        for item in items {
+                            draw_item(pen, item, fg, x, body_y);
+                            body_y += item.height;
+                        }
                     }
-                    draw_chip(pen, x + 28.0, body_y, *kind, items.len());
-                    body_y += 24.0 + 6.0;
-                    let (fg, _) = kind_colors(*kind);
-                    for item in items {
-                        draw_item(pen, item, fg, x, body_y);
-                        body_y += item.height;
-                    }
+                };
+                if fold_t >= 0.999 {
+                    draw_body(pen);
+                } else {
+                    let prev_clip = pen.clip;
+                    pen.item(Kind::PushClip { rect: body_clip, radius: 0.0 });
+                    pen.clip = parts::within(body_clip, prev_clip);
+                    pen.with_group(0.0, 5.0 * (1.0 - fold_t), 1.0, (0.0, 0.0), fold_t, |pen| {
+                        draw_body(pen);
+                    });
+                    pen.item(Kind::PopClip);
+                    pen.clip = prev_clip;
                 }
             }
-            cur_y += m.height;
+            cur_y += rh;
         }
         pen.item(Kind::PopClip);
         pen.clip = whole;
@@ -457,6 +496,7 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
         pen.text("稍后", rect.x - 20.0, btn_base, Align::Right, ink);
         pen.hit(Rect::new(rect.x - 20.0 - lw - 8.0, footer_y, lw + 16.0, 36.0), Hit::UpdateLater);
     }
+    });
 }
 
 pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
@@ -490,7 +530,8 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
     pen.cover();
     pen.section("update");
     let (w, h) = v.size;
-    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let (bg_a, card_s, card_a) = modal_fx(v);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
     let body = match v.update {
         Update::Loading(_) => 40.0,
         _ => 48.0,
@@ -499,6 +540,7 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
     let height = PAD + 30.0 + 12.0 + body + buttons + PAD;
     let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + W - PAD);
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + W / 2.0, top + height / 2.0), card_a, |pen| {
     pen.fill(left, top, W, height, 12.0, WHITE);
     // the new exe is in place and only would not start or waits on a battle: not a failed update, nothing to download again
     let in_place = matches!(v.update, Update::Broken(crate::update::STUCK) | Update::Waiting(_));
@@ -547,6 +589,7 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
     let wide = pen.width(MANUAL, ink);
     pen.text(MANUAL, rect.x - 20.0, row + 7.0 + base(22.0, 15.0), Align::Right, ink);
     pen.hit(Rect::new(rect.x - 20.0 - wide - 8.0, row, wide + 16.0, 36.0), Hit::Manual);
+    });
 }
 
 /// First start of a newer version: what changed since the previous version, all expanded.
@@ -603,23 +646,26 @@ pub(super) fn told(pen: &mut Pen, v: &View) {
         lines.push(("不想要可在 设置 → 高级 里关掉", (15.0, 400, MUTE)));
     }
     let (w, h) = v.size;
-    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let (bg_a, card_s, card_a) = modal_fx(v);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
     let height = PAD + 30.0 + 12.0 + 24.0 * lines.len() as f32 + 20.0 + 36.0 + PAD;
     let (left, top) = ((w - W) / 2.0, ((h - height) / 2.0).max(8.0));
     let (x, right) = (left + PAD, left + W - PAD);
-    pen.fill(left, top, W, height, 12.0, WHITE);
-    pen.text(&format!("已更新到 v{}", crate::update::running()), x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
-    let at = top + PAD + 30.0 + 12.0;
-    for (i, (line, ink)) in lines.iter().enumerate() {
-        pen.ell(line, x, at + 24.0 * i as f32 + base(24.0, 15.0), right - x, Align::Left, *ink);
-    }
-    let (row, ink) = (at + 24.0 * lines.len() as f32 + 20.0, (15.0, 600, WHITE));
-    let wide = pen.width("知道了", ink) + 36.0;
-    let rect = Rect::new(right - wide, row, wide, 36.0);
-    pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Told) { EVEN } else { INK } });
-    pen.next();
-    pen.text("知道了", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
-    pen.hit(rect, Hit::Told);
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + W / 2.0, top + height / 2.0), card_a, |pen| {
+        pen.fill(left, top, W, height, 12.0, WHITE);
+        pen.text(&format!("已更新到 v{}", crate::update::running()), x, top + PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
+        let at = top + PAD + 30.0 + 12.0;
+        for (i, (line, ink)) in lines.iter().enumerate() {
+            pen.ell(line, x, at + 24.0 * i as f32 + base(24.0, 15.0), right - x, Align::Left, *ink);
+        }
+        let (row, ink) = (at + 24.0 * lines.len() as f32 + 20.0, (15.0, 600, WHITE));
+        let wide = pen.width("知道了", ink) + 36.0;
+        let rect = Rect::new(right - wide, row, wide, 36.0);
+        pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Told) { EVEN } else { INK } });
+        pen.next();
+        pen.text("知道了", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+        pen.hit(rect, Hit::Told);
+    });
 }
 
 /// What the window about the author's server says (user, 2026-12-17: "下次更新后直接弹框告诉用户有这回事"), a paragraph each.
@@ -654,12 +700,14 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
     pen.cover();
     pen.section("share");
     let (w, h) = v.size;
-    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45, ..INK });
+    let (bg_a, card_s, card_a) = modal_fx(v);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
     let boxes = [(Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay), (Toggle::Stats, "匿名统计", v.prefs.stats)];
-    let wide = (w - 32.0).clamp(560.0, 688.0);
-    let full = (w - 16.0).clamp(560.0, 704.0);
+    let base_w = (w - 32.0).min(560.0);
+    let wide = (w - 32.0).clamp(base_w, 688.0);
+    let full = (w - 16.0).clamp(base_w, 704.0);
     let default = ShareLayout {
-        w: 560.0,
+        w: base_w,
         pad_x: PAD,
         pad_y: PAD,
         title_size: 20.0,
@@ -734,38 +782,40 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
     });
     let (left, top) = ((w - l.w) / 2.0, ((h - height) / 2.0).max(0.0));
     let (x, right) = (left + l.pad_x, left + l.w - l.pad_x);
-    pen.fill(left, top, l.w, height, 12.0, WHITE);
-    pen.text("对局数据上传", x, top + l.pad_y + base(l.title_h, l.title_size), Align::Left, (l.title_size, 600, INK));
-    let mut at = top + l.pad_y + l.title_h + l.title_gap;
-    for (i, lines) in paragraphs.iter().enumerate() {
-        let ink = if i == 0 { (l.body_size, 400, INK) } else { (l.body_size, 400, MUTE) };
-        for line in lines {
-            pen.put(line, x, at + base(l.line_h, l.body_size), Align::Left, ink);
-            at += l.line_h;
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + l.w / 2.0, top + height / 2.0), card_a, |pen| {
+        pen.fill(left, top, l.w, height, 12.0, WHITE);
+        pen.text("对局数据上传", x, top + l.pad_y + base(l.title_h, l.title_size), Align::Left, (l.title_size, 600, INK));
+        let mut at = top + l.pad_y + l.title_h + l.title_gap;
+        for (i, lines) in paragraphs.iter().enumerate() {
+            let ink = if i == 0 { (l.body_size, 400, INK) } else { (l.body_size, 400, MUTE) };
+            for line in lines {
+                pen.put(line, x, at + base(l.line_h, l.body_size), Align::Left, ink);
+                at += l.line_h;
+            }
+            if i + 1 < paragraphs.len() {
+                at += l.para_gap;
+            }
         }
-        if i + 1 < paragraphs.len() {
-            at += l.para_gap;
+        at += l.after_body;
+        for (which, text, on) in boxes {
+            let rect = Rect::new(x - 8.0, at, right - x + 16.0, l.box_h);
+            pen.hit(rect, Hit::Toggle(which));
+            pen.check(Rect::new(x, at + (l.box_h - 20.0) / 2.0, 20.0, 20.0), 2.0, on);
+            pen.ell(text, x + 32.0, at + base(l.box_h, l.body_size), right - x - 32.0, Align::Left, choice(l.body_size, false, v.hover == Some(Hit::Toggle(which))));
+            at += l.box_h;
+            if which == Toggle::Relay {
+                settings::modes(pen, x + 32.0, at, l.mode_size, room - 32.0, l.mode_h, v);
+                at += l.mode_h * strips as f32;
+            }
         }
-    }
-    at += l.after_body;
-    for (which, text, on) in boxes {
-        let rect = Rect::new(x - 8.0, at, right - x + 16.0, l.box_h);
-        pen.hit(rect, Hit::Toggle(which));
-        pen.check(Rect::new(x, at + (l.box_h - 20.0) / 2.0, 20.0, 20.0), 2.0, on);
-        pen.ell(text, x + 32.0, at + base(l.box_h, l.body_size), right - x - 32.0, Align::Left, choice(l.body_size, false, v.hover == Some(Hit::Toggle(which))));
-        at += l.box_h;
-        if which == Toggle::Relay {
-            settings::modes(pen, x + 32.0, at, l.mode_size, room - 32.0, l.mode_h, v);
-            at += l.mode_h * strips as f32;
-        }
-    }
-    let (row, ink) = (at + l.btn_gap, (15.0, 600, WHITE));
-    let wide = pen.width("确定", ink) + 48.0;
-    let rect = Rect::new(right - wide, row, wide, 36.0);
-    pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Shared) { EVEN } else { INK } });
-    pen.next();
-    pen.text("确定", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
-    pen.hit(rect, Hit::Shared);
+        let (row, ink) = (at + l.btn_gap, (15.0, 600, WHITE));
+        let wide = pen.width("确定", ink) + 48.0;
+        let rect = Rect::new(right - wide, row, wide, 36.0);
+        pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::Shared) { EVEN } else { INK } });
+        pen.next();
+        pen.text("确定", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+        pen.hit(rect, Hit::Shared);
+    });
 }
 
 #[cfg(test)]

@@ -168,8 +168,9 @@ fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, 
     let end = right - pen.width(figure, ink) - 12.0;
     let p = account.and_then(|a| b.player(a));
     let w = p.map_or(0.0, |p| mid_ell(pen, p.ship_name(pen.zh), x, c, end - x, (17.0, 600, INK)) + 8.0);
-    let small = p.map_or(what.to_owned(), |p| format!("{} · {what}", p.short_name()));
-    fit_ell(pen, &crate::lang::t(&small), x + w, c - SMALL.0 * 0.75 + base(SMALL.0 * 1.5, SMALL.0), end - x - w, SMALL);
+    let what_t = crate::lang::t(what);
+    let small = if let Some(p) = p { format!("{} · {what_t}", p.short_name()) } else { what_t.into_owned() };
+    fit_ell(pen, &small, x + w, c - SMALL.0 * 0.75 + base(SMALL.0 * 1.5, SMALL.0), end - x - w, SMALL);
 }
 
 fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {

@@ -254,8 +254,10 @@ pub struct DeepStats {
     pub div2_wins: u64,
     pub div3_battles: u64,
     pub div3_wins: u64,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub rank_damage: Option<u64>,
 }
-wire!(DeepStats { created_at, has_pvp, pvp_battles, pvp_xp, damage_scouting, art_agro, torpedo_agro, capture_points, dropped_capture_points, main_hits, main_shots, rank_battles, rank_wins, rank_xp, club_battles, club_wins, div2_battles, div2_wins, div3_battles, div3_wins });
+wire!(DeepStats { created_at, has_pvp, pvp_battles, pvp_xp, damage_scouting, art_agro, torpedo_agro, capture_points, dropped_capture_points, main_hits, main_shots, rank_battles, rank_wins, rank_xp, club_battles, club_wins, div2_battles, div2_wins, div3_battles, div3_wins ; .. });
 
 #[derive(Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]

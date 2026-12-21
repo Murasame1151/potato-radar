@@ -44,11 +44,14 @@
 //! `radar-cli watch REPLAY --stream OUT`.
 mod backup;
 mod capture;
+mod cw;
 mod feed;
 mod http;
 mod import;
+pub(crate) mod joint;
 mod learn;
 mod one_battle;
+mod preload;
 mod prune;
 mod refresh;
 mod refresh_build;
@@ -64,12 +67,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Bind to an OS-assigned port. The window asks for the actual number on its private pipe.
+pub const DEFAULT_PORT: u16 = 0;
+
+/// True when the binary was linked against an explicit external `RADAR_MODEL_LIB_DIR` instead of the legacy fallback.
+pub fn linked_external() -> bool {
+    radar_joint::LINKED_EXTERNAL
+}
+
 /// The whole command line, also run by radar-app: the window starts its own exe again with `serve`.
 #[tokio::main]
 pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mode = args.next_if(|a| matches!(a.as_str(), "watch" | "simulate" | "serve" | "unpack" | "prune-bots")).unwrap_or_default();
-    let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, 5174u16);
+    let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, DEFAULT_PORT);
     let mut personal = false;
     let mut use_relay = false;
     let mut beat: Option<String> = None;
@@ -190,20 +201,63 @@ fn battle_plan(arena: &arena::Arena, region: game::Region, opts: fetch::Options,
     plan
 }
 
+fn standalone_roster(file: &Path, arena: &arena::Arena, region: game::Region, data: &Path) -> std::collections::HashMap<String, live::replay::RosterAccount> {
+    let cn = region == game::Region::Cn && !arena.lesta();
+    let is_cw = cw::is_wg_cw(arena, region);
+    if !cn && !is_cw {
+        return std::collections::HashMap::new();
+    }
+    if live::replay::is_replay(file) {
+        let Some(version) = arena.client_version_from_xml.as_deref() else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(defs) = live::Defs::load(&models_dir(data).join("defs"), version) else {
+            return std::collections::HashMap::new();
+        };
+        let Ok((_, stream)) = live::replay::read(file) else {
+            return std::collections::HashMap::new();
+        };
+        if cn {
+            live::replay::matched_cn_accounts_from_stream(defs, &stream, arena).unwrap_or_default()
+        } else {
+            live::replay::matched_wg_clan_accounts_from_stream(defs, &stream, arena).unwrap_or_default()
+        }
+    } else if cn {
+        one_battle::checked_cn_ids(arena, data, file).unwrap_or_default()
+    } else {
+        one_battle::checked_wg_clan_ids(arena, data, file).unwrap_or_default()
+    }
+}
+
+fn standalone_plan(file: &Path, arena: &arena::Arena, region: game::Region, data: &Path, opts: fetch::Options, players: &cache::PlayerCache, force: bool) -> fetch::Plan {
+    if region != game::Region::Cn && !cw::is_wg_cw(arena, region) {
+        return battle_plan(arena, region, opts, players, force);
+    }
+    let roster = standalone_roster(file, arena, region, data);
+    players.live_plan_with_age(region, arena, opts, &roster, if force { 0 } else { cache::FRESH_SECS })
+}
+
 /// Arena file -> battle view: ship catalogue, expected values and player stats (cached), then the scores.
 /// `with_win` adds the pre-battle win rate.
 async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch::Options, force: bool, with_win: bool) -> Result<(arena::Arena, battle::BattleView)> {
     let arena = arena::read_arena(file)?;
+    let opts = opts.of(&arena);
+    let is_cw = cw::is_wg_cw(&arena, region);
     let clients = fetch::Clients::new()?;
     let mut catalog = ships::Catalog::load_for(Some(data.join("ships-extra.json")), arena.lesta());
     let mut players = cache::PlayerCache::load(Some(data.join("players.json")));
     let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
-    let plan = battle_plan(&arena, region, opts, &players, force);
+    let plan = standalone_plan(file, &arena, region, data, opts, &players, force);
     let expected_file = data.join("expected.json");
     let fetch_raws = async {
         let mut raws = plan.players.clone();
-        fetch::fetch_progressive(&clients, region, &plan, opts, |i, update| raws[i].apply(update)).await;
-        players.store(region, &plan, &raws, opts, true);
+        if is_cw {
+            cw::fetch_plan(&clients, region, &plan, opts, |i, update| raws[i].apply(update)).await;
+            players.store_wg_clan(&plan, &raws, opts, true);
+        } else {
+            fetch::fetch_progressive(&clients, region, &plan, opts, |i, update| raws[i].apply(update)).await;
+            players.store(region, &plan, &raws, opts, true);
+        }
         raws
     };
     let (filled, expected, raws) = tokio::join!(catalog.fill_missing(&clients.wg, region, &ids), expected::load(&clients.wg, &expected_file), fetch_raws);
@@ -212,7 +266,7 @@ async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch
         eprintln!("玩家缓存保存失败: {e:#}");
     }
     let mut view = battle::build(&arena, region, raws, &catalog, &expected);
-    if with_win {
+    if with_win && !win::clan(&view) {
         view.win = win::predict(&view, map_id(&arena));
         view.win.margin = view.win.margin.filter(|p| p.is_finite());
     }

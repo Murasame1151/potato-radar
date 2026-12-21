@@ -57,6 +57,35 @@ struct Entry {
     player: RawPlayer,
 }
 
+impl Entry {
+    /// Same-timestamp merge: preserves optional fields and flags upgraded on disk without changing `at`
+    /// (e.g. `one_battle::keep` upgrading `karma`/`yuyuko`/`full`/`deep`/`clan`/`recent`/deep `hint`).
+    fn merge_same_at(&mut self, other: Self) {
+        if self.player.account_id != other.player.account_id || self.player.status != other.player.status {
+            return;
+        }
+        self.karma |= other.karma;
+        self.yuyuko |= other.yuyuko;
+        self.full |= other.full;
+        if self.player.karma.is_none() {
+            self.player.karma = other.player.karma;
+        }
+        if self.player.recent.is_none() {
+            self.player.recent = other.player.recent;
+        }
+        let took_deep = self.player.deep.is_none() && other.player.deep.is_some();
+        if took_deep {
+            self.player.deep = other.player.deep;
+            if self.player.status == Status::Ready {
+                CacheHint::adopt_deep(&mut self.hint, other.hint);
+            }
+        }
+        if self.player.clan.is_none() {
+            self.player.clan = other.player.clan;
+        }
+    }
+}
+
 pub struct PlayerCache {
     path: Option<PathBuf>,
     entries: HashMap<String, Entry>,
@@ -91,6 +120,8 @@ fn key(region: Region, name: &str) -> String {
     format!("{}:{}", region.code(), name.to_lowercase())
 }
 
+use crate::arena::is_streamer_alias;
+
 impl PlayerCache {
     pub fn load(path: Option<PathBuf>) -> Self {
         Self { entries: read(path.as_ref()), path, dirty: false }
@@ -98,6 +129,9 @@ impl PlayerCache {
 
     /// A full hit: younger than `max_age` seconds, and stored with every optional source `opts` asks for.
     fn get(&self, region: Region, name: &str, opts: Options, max_age: u64, at: u64) -> Option<RawPlayer> {
+        if is_streamer_alias(name) {
+            return None;
+        }
         let e = self.entries.get(&key(region, name))?;
         let fresh = at.saturating_sub(e.at) < max_age;
         (fresh && (e.karma || !opts.karma) && (e.yuyuko || !opts.yuyuko) && (e.full || opts.mode != Mode::Full)).then(|| {
@@ -117,25 +151,95 @@ impl PlayerCache {
     /// or was stored `max_age` seconds ago or earlier (0 = everybody). Cached players come with whatever karma / seven-day
     /// stats they were stored with.
     pub fn plan(&self, region: Region, names: &[String], opts: Options, max_age: u64) -> Plan {
+        self.plan_for(names, opts, max_age, |_| Some((region, None)))
+    }
+
+    // Resolve a verified identity before reading the cache. Plan::know must never relabel somebody else's stats.
+    fn plan_for(&self, names: &[String], opts: Options, max_age: u64, identity: impl Fn(&str) -> Option<(Region, Option<i64>)>) -> Plan {
         let at = now();
         let (mut players, mut need_stats, mut need_extras) = (Vec::new(), Vec::new(), Vec::new());
         for name in names {
-            let hit = self.stats(region, name, max_age, at);
-            let p = hit.clone().unwrap_or_else(|| RawPlayer::new(name));
-            need_stats.push(hit.is_none() && p.status != Status::Bot);
+            let hit = identity(name).and_then(|(region, id)| {
+                let p = self.stats(region, name, max_age, at)?;
+                if id.is_some() && p.account_id.as_deref().and_then(|s| s.parse().ok()) != id {
+                    return None;
+                }
+                let extras = p.account_id.is_some() && self.get(region, name, opts, max_age, at).is_none();
+                Some((p, extras))
+            });
+            let missing = hit.is_none();
+            let (p, extras) = hit.unwrap_or_else(|| (RawPlayer::new(name), opts.yuyuko));
+            need_stats.push(missing && p.status != Status::Bot);
             // a fresh player's karma comes with the stats; the account id is not known yet, and the fetch settles those without one
-            need_extras.push(p.status != Status::Bot && if hit.is_some() { p.account_id.is_some() && self.get(region, name, opts, max_age, at).is_none() } else { opts.yuyuko });
+            need_extras.push(p.status != Status::Bot && extras);
             players.push(p);
         }
         Plan { roster_human: vec![false; players.len()], players, need_stats, need_extras, ship_ids: vec![], bases: vec![] }.marked()
+    }
+
+    /// A CN name can change hands. Check each cached row before know() supplies the replay's id.
+    pub fn roster_plan(&self, region: Region, arena: &crate::arena::Arena, opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>) -> Plan {
+        self.roster_plan_at(region, arena, opts, ids, KEEP_SECS)
+    }
+
+    fn roster_plan_at(&self, region: Region, arena: &crate::arena::Arena, opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>, max_age: u64) -> Plan {
+        let names: Vec<_> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+        let cw = arena.clan() && !arena.lesta() && region != Region::Cn;
+        let mut plan = self.plan_for(&names, opts, max_age, |name| {
+            let id = ids.get(name).and_then(|entry| entry.human);
+            if cw {
+                Some((Region::from_account(id?).filter(|r| r.is_wg())?, id))
+            } else if region.is_wg() {
+                if let Some(real) = id.and_then(|i| Region::from_account(i).filter(|r| r.is_wg())) {
+                    Some((real, id))
+                } else {
+                    Some((region, None))
+                }
+            } else {
+                Some((region, if region == Region::Cn { id } else { None }))
+            }
+        });
+        if cw || region == Region::Cn || region.is_wg() {
+            for (p, name) in plan.players.iter_mut().zip(names) {
+                p.name = name;
+            }
+        }
+        plan.know(arena, ids);
+        plan.mark_bots(arena);
+        plan.marked()
+    }
+
+    /// During live CN play an empty roster can still be replaced. Leave the rows recoverable.
+    /// A finished replay has no later roster to wait for and keeps the existing name fallback.
+    pub fn live_plan(&self, region: Region, arena: &crate::arena::Arena, opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>) -> Plan {
+        self.live_plan_with_age(region, arena, opts, ids, KEEP_SECS)
+    }
+
+    pub fn live_plan_with_age(&self, region: Region, arena: &crate::arena::Arena, opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>, max_age: u64) -> Plan {
+        if region == Region::Cn && ids.is_empty() {
+            return Self::load(None).roster_plan(region, arena, opts, ids);
+        }
+        self.roster_plan_at(region, arena, opts, ids, max_age)
     }
 
     /// Keeps what was fetched under `plan`. Call it once the stats are in (`extras_done` false: the entries
     /// count as stored without seven-day stats) and again when everything has landed.
     /// Only ready and hidden results are stored; lookup failures retry next time.
     pub fn store(&mut self, region: Region, plan: &Plan, players: &[RawPlayer], opts: Options, extras_done: bool) {
+        self.store_by(plan, players, opts, extras_done, |p| if region.is_wg() { p.wg_region().or(Some(region)) } else { Some(region) });
+    }
+
+    pub fn store_wg_clan(&mut self, plan: &Plan, players: &[RawPlayer], opts: Options, extras_done: bool) {
+        self.store_by(plan, players, opts, extras_done, RawPlayer::wg_region);
+    }
+
+    fn store_by(&mut self, plan: &Plan, players: &[RawPlayer], opts: Options, extras_done: bool, realm: impl Fn(&RawPlayer) -> Option<Region>) {
         let at = now();
         for ((p, fresh_stats), fresh_extras) in players.iter().zip(&plan.need_stats).zip(&plan.need_extras) {
+            if is_streamer_alias(&p.name) {
+                continue;
+            }
+            let Some(region) = realm(p) else { continue };
             let full = full_known(p, opts);
             if *fresh_stats {
                 if matches!(p.status, Status::Ready | Status::Hidden) {
@@ -156,6 +260,9 @@ impl PlayerCache {
     /// A cached player was fetched again and `RawPlayer::refresh` took the answer: the entry gets it too, and with new
     /// `stats` a new age. A failed lookup never comes here, so it leaves the entry as it was.
     pub fn refreshed(&mut self, region: Region, p: &RawPlayer, opts: Options, stats: bool) {
+        if is_streamer_alias(&p.name) {
+            return;
+        }
         let new = stats && matches!(p.status, Status::Ready | Status::Hidden);
         let e = if new { self.entries.entry(key(region, &p.name)).or_insert_with(|| Entry { at: now(), karma: false, yuyuko: false, full: false, hint: None, player: cached_row(p) }) } else if let Some(e) = self.entries.get_mut(&key(region, &p.name)) { e } else { return };
         if stats {
@@ -176,14 +283,20 @@ impl PlayerCache {
         }
     }
 
-    /// `save`, after taking in what another writer saved since this was loaded (an entry newer there than here): a
-    /// battle and the replay import keep the same file, through the same `.tmp`, one at a time.
+    /// `save`, after taking in what another writer saved since this was loaded (an entry newer there than here, or
+    /// same-timestamp extras upgraded in place): a battle and the replay import keep the same file, through the same
+    /// `.tmp`, one at a time.
     pub fn merge_save(&mut self) -> Result<()> {
         let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let saved: HashMap<String, Entry> = read(self.path.as_ref());
         for (k, e) in saved {
-            if self.entries.get(&k).is_none_or(|mine| mine.at < e.at) {
-                self.entries.insert(k, e);
+            match self.entries.get_mut(&k) {
+                None => {
+                    self.entries.insert(k, e);
+                }
+                Some(mine) if mine.at < e.at => *mine = e,
+                Some(mine) if mine.at == e.at => mine.merge_same_at(e),
+                Some(_) => {}
             }
         }
         self.save()
@@ -290,6 +403,43 @@ pub fn seven_days(path: &Path, region: Region, id: &str, ask: impl FnOnce() -> R
     all.insert(key, SevenEntry { at, recent: recent.clone() });
     replace(path, serde_json::to_vec(&all)?)?;
     Ok(recent)
+}
+
+pub const SHIP_MODES_SECS: u64 = 3600;
+
+#[derive(Serialize, Deserialize)]
+struct ShipModesEntry {
+    at: u64,
+    modes: crate::fetch::ShipModes,
+}
+
+static SHIP_MODES_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Per-ship division modes cached per `(region, account_id, ship_id)` in `ship_modes.json`.
+pub fn ship_modes(
+    path: &Path,
+    region: Region,
+    id: &str,
+    ship_id: &str,
+    ask: impl FnOnce() -> Result<crate::fetch::ShipModes>,
+) -> Result<crate::fetch::ShipModes> {
+    let key = format!("{}:{id}:{ship_id}", region.code());
+    let held = || SHIP_MODES_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let read_all = || read::<HashMap<String, ShipModesEntry>>(Some(&path.to_path_buf()));
+    {
+        let _held = held();
+        if let Some(e) = read_all().remove(&key).filter(|e| now().saturating_sub(e.at) < SHIP_MODES_SECS) {
+            return Ok(e.modes);
+        }
+    }
+    let modes = ask()?;
+    let _held = held();
+    let mut all = read_all();
+    let at = now();
+    all.retain(|_, e| at.saturating_sub(e.at) < SHIP_MODES_SECS);
+    all.insert(key, ShipModesEntry { at, modes: modes.clone() });
+    replace(path, serde_json::to_vec(&all)?)?;
+    Ok(modes)
 }
 
 #[cfg(test)]
@@ -423,6 +573,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release gate p20-9"]
+    fn audit_p20_clan_roster_never_inherits_a_home_namesake() {
+        let mut cache = PlayerCache::load(None);
+        let arena = crate::arena::parse_arena_bytes(br#"{"matchGroup":"clan","vehicles":[{"id":1,"name":"A","shipId":5,"relation":0},{"id":2,"name":"B","shipId":6,"relation":2}]}"#).unwrap();
+        let opts = Options::default();
+        let old = cache.plan(Region::Asia, &["B".into()], opts, 0);
+        let mut wrong = player("B");
+        wrong.account_id = Some("2000000002".into());
+        wrong.overall.battles = 999;
+        cache.store(Region::Asia, &old, &[wrong], opts, true);
+        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), has_bot: false };
+        let ids = HashMap::from([("A".into(), roster(2000000001)), ("B".into(), roster(500000003))]);
+        let plan = cache.live_plan(Region::Asia, &arena, opts, &ids);
+        assert_eq!(plan.players[1].account_id.as_deref(), Some("500000003"));
+        assert_eq!(plan.players[1].overall.battles, 0);
+        assert!(plan.need_stats[1]);
+    }
+
+    #[test]
+    fn cn_roster_cache_checks_the_account_before_reusing_each_row() {
+        let mut cache = PlayerCache::load(None);
+        let arena = crate::arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"A","shipId":5,"relation":0},{"id":2,"name":"B","shipId":6,"relation":2}]}"#).unwrap();
+        let opts = Options::default();
+        let old = cache.plan(Region::Cn, &["A".into(), "b".into()], opts, 0);
+        let mut rows = [player("A"), player("b")];
+        rows[0].account_id = Some("7000000002".into());
+        rows[0].status = Status::Hidden;
+        rows[1].account_id = Some("7000000003".into());
+        cache.store(Region::Cn, &old, &rows, opts, true);
+        let waiting = cache.live_plan(Region::Cn, &arena, opts, &HashMap::new());
+        assert!(waiting.players.iter().all(|p| p.account_id.is_none() && p.status == Status::Unavailable),
+            "a cached namesake cannot block recovery before the CN ids arrive");
+        let roster = |id| crate::live::replay::RosterAccount { human: Some(id), has_bot: false };
+        let ids = HashMap::from([("A".into(), roster(7000000001)), ("B".into(), roster(7000000003))]);
+        let plan = cache.roster_plan(Region::Cn, &arena, opts, &ids);
+        assert_eq!(plan.need_stats, [true, false]);
+        assert_eq!(plan.players[0].status, Status::Unavailable);
+        assert_eq!(plan.players[0].account_id.as_deref(), Some("7000000001"));
+        assert_eq!(plan.players[1].name, "B");
+        assert_eq!(plan.players[1].status, Status::Ready);
+    }
+
+    #[test]
     fn plan_asks_only_for_what_the_cache_lacks() {
         let mut c = PlayerCache::load(None);
         let both = Options { karma: true, yuyuko: true, mode: Mode::NoApi };
@@ -463,7 +656,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("recent7.json");
         let _ = std::fs::remove_file(&path);
-        let recent = |battles| Some(Recent { days: 1, battles, win_rate: 50.0, avg_damage: 1.0, pr: None });
+        let recent = |battles| Some(Recent { days: 1, battles, win_rate: 50.0, avg_damage: 1.0, pr: None, ..Default::default() });
         let asked = std::cell::Cell::new(0);
         let ask = |answer: Result<Option<Recent>>| {
             asked.set(asked.get() + 1);
@@ -491,7 +684,7 @@ mod tests {
         const DAY: u64 = 24 * 3600;
         let on = Options { karma: true, yuyuko: true, mode: Mode::NoApi };
         let fought = |battles| Combat { battles, ..Default::default() };
-        let recent = |battles| Recent { days: 1, battles, win_rate: 50.0, avg_damage: 1.0, pr: None };
+        let recent = |battles| Recent { days: 1, battles, win_rate: 50.0, avg_damage: 1.0, pr: None, ..Default::default() };
         let names: Vec<String> = ["Old", "Expired", "New", ":Bot:"].map(String::from).into();
         let mut c = PlayerCache::load(None);
         for (name, days) in [("Old", 3), ("Expired", 8)] {
@@ -565,5 +758,411 @@ mod tests {
         let reloaded = ClanCache::load(Some(path));
         assert_eq!(reloaded.get(Region::Asia, 2000000001).unwrap().tag.as_deref(), Some("TAG01"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamer_alias_is_never_stored_or_reused_in_name_cache() {
+        let mut c = PlayerCache::load(None);
+        let opts = Options::default();
+        let names = ["Player_000".to_string(), "Player_02".to_string()];
+        let plan = c.plan(Region::Cn, &names, opts, KEEP_SECS);
+        let fetched = vec![
+            RawPlayer { account_id: Some("7000000001".into()), status: Status::Ready, ..RawPlayer::new("Player_000") },
+            RawPlayer { account_id: Some("7000000002".into()), status: Status::Ready, ..RawPlayer::new("Player_02") },
+        ];
+        c.store(Region::Cn, &plan, &fetched, opts, true);
+        c.refreshed(Region::Cn, &fetched[0], opts, true);
+        let next = c.plan(Region::Cn, &names, opts, KEEP_SECS);
+        // 3-digit StreamerMode alias never sticks across battles; normal 2-digit nickname still caches
+        assert!(next.need_stats[0] && next.players[0].account_id.is_none());
+        assert!(!next.need_stats[1] && next.players[1].account_id.as_deref() == Some("7000000002"));
+    }
+
+    #[test]
+    fn merge_save_preserves_same_timestamp_extras_from_disk() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("potato-cache-merge-same-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("players.json");
+        let catalog = crate::ships::Catalog::load(None);
+        let at = now();
+
+        let base_hint = |with_deep: bool| {
+            let mut h = json!({
+                "source": "wg",
+                "at": 1_700_001_000,
+                "times": [1_700_000_000, 1_700_000_010],
+                "ship_times": [null, null],
+                "pvp": [0, 0],
+                "solo": [0, 0]
+            });
+            if with_deep {
+                h["deep"] = json!({
+                    "kind": "refresh",
+                    "source": "wg",
+                    "times": [1_700_000_000, 1_700_000_010],
+                    "fetched_at": 1_700_001_050,
+                    "default_mask": 0,
+                    "capped_mask": 0
+                });
+            }
+            h
+        };
+
+        // Initial disk state at timestamp `at`:
+        // - "Abc": base stats with source hint, no extras/full yet
+        // - "NoHint": base stats with no hint yet
+        // - "KeepMine": already has recent(2), will be upgraded to recent(9) in memory while disk still has recent(2)
+        // - "Split": memory upgrades karma, disk upgrades full (deep+clan)
+        // - "DiffAcc": same timestamp, different account_id (must not cross-merge)
+        let recent = |battles| Recent { days: 7, battles, win_rate: 55.0, avg_damage: 50_000.0, pr: Some(1500.0), ..Default::default() };
+        let initial = json!({
+            key(Region::Asia, "Abc"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "hint": base_hint(false),
+                "player": player("Abc")
+            },
+            key(Region::Asia, "NoHint"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "player": RawPlayer { account_id: Some("2".into()), ..player("NoHint") }
+            },
+            key(Region::Asia, "KeepMine"): {
+                "at": at, "karma": true, "yuyuko": true, "full": false,
+                "player": RawPlayer { account_id: Some("3".into()), recent: Some(recent(2)), ..player("KeepMine") }
+            },
+            key(Region::Asia, "Split"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "player": RawPlayer { account_id: Some("4".into()), ..player("Split") }
+            },
+            key(Region::Asia, "DiffAcc"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "player": RawPlayer { account_id: Some("5".into()), ..player("DiffAcc") }
+            },
+        });
+        std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+
+        // Stale writer (like import's shared_cache) loads before concurrent live-battle upgrades.
+        let mut stale = PlayerCache::load(Some(path.clone()));
+        stale.entries.get_mut(&key(Region::Asia, "KeepMine")).unwrap().player.recent = Some(recent(9));
+        {
+            let split = stale.entries.get_mut(&key(Region::Asia, "Split")).unwrap();
+            split.karma = true;
+            split.player.karma = Some(11);
+        }
+        // Store a new player so `stale.dirty` is true and `merge_save()` writes to disk.
+        let other_plan = stale.plan(Region::Asia, &["Other".into()], Options::default(), KEEP_SECS);
+        stale.store(Region::Asia, &other_plan, &[RawPlayer { account_id: Some("99".into()), ..player("Other") }], Options::default(), true);
+
+        // Concurrent writer (like one_battle::keep) upgrades entries on disk while keeping `at` unchanged.
+        let deep = DeepStats { has_pvp: true, pvp_battles: 123, ..Default::default() };
+        let clan = PlayerClan { clan_id: Some(42), tag: Some("TAG".into()), role: Some("commander".into()), joined_at: Some(1_700_000_000) };
+        let upgraded = json!({
+            key(Region::Asia, "Abc"): {
+                "at": at, "karma": true, "yuyuko": true, "full": true,
+                "hint": base_hint(true),
+                "player": RawPlayer {
+                    karma: Some(77),
+                    recent: Some(recent(7)),
+                    deep: Some(deep.clone()),
+                    clan: Some(clan.clone()),
+                    ..player("Abc")
+                }
+            },
+            key(Region::Asia, "NoHint"): {
+                "at": at, "karma": false, "yuyuko": false, "full": true,
+                "hint": base_hint(true),
+                "player": RawPlayer {
+                    account_id: Some("2".into()),
+                    deep: Some(deep.clone()),
+                    clan: Some(clan.clone()),
+                    ..player("NoHint")
+                }
+            },
+            key(Region::Asia, "KeepMine"): {
+                "at": at, "karma": true, "yuyuko": true, "full": false,
+                "player": RawPlayer { account_id: Some("3".into()), recent: Some(recent(2)), ..player("KeepMine") }
+            },
+            key(Region::Asia, "Split"): {
+                "at": at, "karma": false, "yuyuko": false, "full": true,
+                "player": RawPlayer {
+                    account_id: Some("4".into()),
+                    deep: Some(deep.clone()),
+                    clan: Some(clan.clone()),
+                    ..player("Split")
+                }
+            },
+            key(Region::Asia, "DiffAcc"): {
+                "at": at, "karma": true, "yuyuko": true, "full": true,
+                "player": RawPlayer {
+                    account_id: Some("555".into()),
+                    karma: Some(88),
+                    deep: Some(deep),
+                    clan: Some(clan),
+                    ..player("DiffAcc")
+                }
+            },
+        });
+        std::fs::write(&path, serde_json::to_vec(&upgraded).unwrap()).unwrap();
+
+        // Stale writer flushes with merge_save().
+        stale.merge_save().unwrap();
+
+        let reloaded = PlayerCache::load(Some(path));
+        let abc = &reloaded.entries[&key(Region::Asia, "Abc")];
+        assert_eq!(abc.at, at);
+        assert!(abc.karma && abc.yuyuko && abc.full);
+        assert_eq!(abc.player.karma, Some(77));
+        assert_eq!(abc.player.recent.as_ref().unwrap().battles, 7);
+        assert_eq!(abc.player.deep.as_ref().unwrap().pvp_battles, 123);
+        assert_eq!(abc.player.clan.as_ref().unwrap().clan_id, Some(42));
+        let research = reloaded.get(Region::Asia, "Abc", Options { karma: true, yuyuko: true, mode: Mode::Full }, KEEP_SECS, at + 5).unwrap().research("99", &catalog);
+        assert_eq!(research["origin_source"], "wg");
+        assert_eq!(research["deep_origin"]["kind"], "refresh");
+        assert_eq!(research["deep_origin"]["fetched_at"], 1_700_001_050);
+
+        let no_hint = reloaded.get(Region::Asia, "NoHint", Options { karma: false, yuyuko: false, mode: Mode::Full }, KEEP_SECS, at + 5).unwrap().research("99", &catalog);
+        assert_eq!(no_hint["deep_origin"]["kind"], "refresh");
+        assert!(no_hint["origin_source"].is_null(), "only deep provenance should be adopted when self had no hint");
+
+        let keep_mine = &reloaded.entries[&key(Region::Asia, "KeepMine")];
+        assert_eq!(keep_mine.player.recent.as_ref().unwrap().battles, 9, "in-memory refresh must not be rolled back by older disk value at same timestamp");
+
+        let split = &reloaded.entries[&key(Region::Asia, "Split")];
+        assert!(split.karma && split.full);
+        assert_eq!(split.player.karma, Some(11));
+        assert_eq!(split.player.deep.as_ref().unwrap().pvp_battles, 123);
+        assert_eq!(split.player.clan.as_ref().unwrap().clan_id, Some(42));
+
+        let diff_acc = &reloaded.entries[&key(Region::Asia, "DiffAcc")];
+        assert_eq!(diff_acc.player.account_id.as_deref(), Some("5"));
+        assert!(!diff_acc.karma && !diff_acc.full && diff_acc.player.karma.is_none() && diff_acc.player.clan.is_none());
+
+        assert!(reloaded.entries.contains_key(&key(Region::Asia, "Other")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merge_save_isolates_same_timestamp_hint_provenance_and_base_xp() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("potato-cache-merge-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("players.json");
+        let catalog = crate::ships::Catalog::load(None);
+        let at = now();
+
+        let relay_hint = json!({
+            "source": "relay",
+            "at": 1_700_001_000,
+            "times": [null, null],
+            "ship_times": [null, null]
+        });
+        let wg_hint = json!({
+            "source": "wg",
+            "at": 1_700_001_000,
+            "times": [1_700_000_000, 1_700_000_010],
+            "ship_times": [null, null],
+            "pvp": [0, 0],
+            "solo": [0, 0]
+        });
+        let vortex_hint = |deep_kind: &str| {
+            json!({
+                "source": "vortex",
+                "at": 1_700_001_000,
+                "times": [1_700_000_000, 1_700_000_010],
+                "ship_at": 1_700_001_005,
+                "ship_id": 99,
+                "ship_times": [1_700_000_000, 1_700_000_010],
+                "pvp": [12, 0],
+                "solo": [4, 0],
+                "complete": true,
+                "deep": {
+                    "kind": deep_kind,
+                    "source": "vortex",
+                    "times": [1_700_000_000, 1_700_000_010],
+                    "fetched_at": 1_700_001_060,
+                    "default_mask": 0,
+                    "capped_mask": 0
+                },
+                "retained_xp": {
+                    "source": "vortex",
+                    "fetched_at": 1_700_000_500,
+                    "times": [1_700_000_000, 1_700_000_010]
+                }
+            })
+        };
+
+        let fought = |battles| Combat { battles, ..Default::default() };
+        let initial = json!({
+            // Relay hit that already has `deep` (`took_deep == false`): must not adopt Vortex masks/deep/retained_xp/base_xp.
+            key(Region::Asia, "RelayHasDeep"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "hint": relay_hint,
+                "player": RawPlayer {
+                    account_id: Some("10".into()),
+                    overall: fought(50),
+                    ships: HashMap::from([("99".into(), fought(50))]),
+                    deep: Some(DeepStats { has_pvp: true, pvp_battles: 50, ..Default::default() }),
+                    base_xp: None,
+                    ..player("RelayHasDeep")
+                }
+            },
+            // Relay hit without `deep` (`took_deep == true`): adopts ONLY `deep` + `deep_origin`, never Vortex stats masks/times/retained_xp/base_xp.
+            key(Region::Asia, "RelayNoDeep"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "hint": relay_hint,
+                "player": RawPlayer {
+                    account_id: Some("11".into()),
+                    overall: fought(100),
+                    ships: HashMap::from([("99".into(), fought(100))]),
+                    deep: None,
+                    base_xp: None,
+                    ..player("RelayNoDeep")
+                }
+            },
+            // WG fallback (100 battles, base_xp: None) vs Vortex (101 battles, base_xp: Some(500_000)): must never cross-merge base_xp.
+            key(Region::Asia, "WgFallback"): {
+                "at": at, "karma": false, "yuyuko": false, "full": false,
+                "hint": wg_hint,
+                "player": RawPlayer {
+                    account_id: Some("12".into()),
+                    overall: fought(100),
+                    base_xp: None,
+                    ..player("WgFallback")
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+
+        let mut mine = PlayerCache::load(Some(path.clone()));
+        let other_plan = mine.plan(Region::Asia, &["TriggerWrite".into()], Options::default(), KEEP_SECS);
+        mine.store(Region::Asia, &other_plan, &[RawPlayer { account_id: Some("99".into()), ..player("TriggerWrite") }], Options::default(), true);
+
+        let disk = json!({
+            key(Region::Asia, "RelayHasDeep"): {
+                "at": at, "karma": true, "yuyuko": false, "full": true,
+                "hint": vortex_hint("account"),
+                "player": RawPlayer {
+                    account_id: Some("10".into()),
+                    overall: fought(51),
+                    ships: HashMap::from([("99".into(), fought(51))]),
+                    karma: Some(9),
+                    deep: Some(DeepStats { has_pvp: true, pvp_battles: 51, ..Default::default() }),
+                    clan: Some(PlayerClan { clan_id: Some(7), tag: Some("C".into()), role: None, joined_at: None }),
+                    base_xp: Some(99_999),
+                    ..player("RelayHasDeep")
+                }
+            },
+            key(Region::Asia, "RelayNoDeep"): {
+                "at": at, "karma": true, "yuyuko": false, "full": true,
+                "hint": vortex_hint("refresh"),
+                "player": RawPlayer {
+                    account_id: Some("11".into()),
+                    overall: fought(101),
+                    ships: HashMap::from([("99".into(), fought(101))]),
+                    karma: Some(15),
+                    deep: Some(DeepStats { has_pvp: true, pvp_battles: 100, ..Default::default() }),
+                    clan: Some(PlayerClan { clan_id: Some(8), tag: Some("D".into()), role: None, joined_at: None }),
+                    base_xp: Some(123_456),
+                    ..player("RelayNoDeep")
+                }
+            },
+            key(Region::Asia, "WgFallback"): {
+                "at": at, "karma": true, "yuyuko": false, "full": false,
+                "hint": vortex_hint("account"),
+                "player": RawPlayer {
+                    account_id: Some("12".into()),
+                    overall: fought(101),
+                    karma: Some(20),
+                    base_xp: Some(500_000),
+                    ..player("WgFallback")
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+
+        mine.merge_save().unwrap();
+        let reloaded = PlayerCache::load(Some(path));
+
+        // 1) RelayHasDeep: took_deep == false => stats-level hint, deep, deep_origin, base_xp, retained_xp stay isolated.
+        let r1 = reloaded.get(Region::Asia, "RelayHasDeep", Options { karma: true, yuyuko: false, mode: Mode::Full }, KEEP_SECS, at + 5).unwrap();
+        assert_eq!(r1.deep.as_ref().unwrap().pvp_battles, 50);
+        assert_eq!(r1.karma, Some(9));
+        assert_eq!(r1.clan.as_ref().unwrap().clan_id, Some(7));
+        assert!(r1.base_xp.is_none());
+        let res1 = r1.research("99", &catalog);
+        assert_eq!(res1["origin_source"], "relay");
+        assert!(res1["pvp"]["missing_mask"].is_null());
+        assert!(res1["account_updated_at"].is_null() && res1["last_battle_time"].is_null());
+        assert!(res1["ship_fetched_at"].is_null());
+        assert_eq!(res1["ship_coverage"], "unverified");
+        assert!(res1["deep_origin"].is_null(), "must not graft Vortex deep_origin onto Relay's existing deep");
+        assert!(res1["base_xp_applied"].is_null() && res1["base_xp_retained"].is_null());
+
+        // 2) RelayNoDeep: took_deep == true => adopts deep + deep_origin only; stats-level hint & base_xp stay isolated.
+        let r2 = reloaded.get(Region::Asia, "RelayNoDeep", Options { karma: true, yuyuko: false, mode: Mode::Full }, KEEP_SECS, at + 5).unwrap();
+        assert_eq!(r2.deep.as_ref().unwrap().pvp_battles, 100);
+        assert!(r2.base_xp.is_none());
+        let res2 = r2.research("99", &catalog);
+        assert_eq!(res2["origin_source"], "relay");
+        assert!(res2["pvp"]["missing_mask"].is_null());
+        assert!(res2["account_updated_at"].is_null() && res2["last_battle_time"].is_null());
+        assert!(res2["ship_fetched_at"].is_null());
+        assert_eq!(res2["ship_coverage"], "unverified");
+        assert_eq!(res2["deep_origin"]["kind"], "refresh");
+        assert_eq!(res2["deep_origin"]["source"], "vortex");
+        assert_eq!(res2["deep_origin"]["fetched_at"], 1_700_001_060);
+        assert!(res2["base_xp_applied"].is_null() && res2["base_xp_retained"].is_null());
+
+        // 3) WgFallback: must not inherit Vortex's 101-battle base_xp onto WG's 100-battle stats.
+        let r3 = reloaded.get(Region::Asia, "WgFallback", Options { karma: true, yuyuko: false, mode: Mode::NoApi }, KEEP_SECS, at + 5).unwrap();
+        assert_eq!(r3.overall.battles, 100);
+        assert!(r3.base_xp.is_none());
+        assert_eq!(r3.karma, Some(20));
+        let res3 = r3.research("99", &catalog);
+        assert_eq!(res3["origin_source"], "wg");
+        assert!(res3["base_xp_applied"].is_null() && res3["base_xp_retained"].is_null());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn non_cw_wg_cross_server_cache_keys_by_real_realm() {
+        let mut cache = PlayerCache::load(None);
+        let arena = crate::arena::parse_arena_bytes(
+            br#"{"matchGroup":"cooperative","vehicles":[{"name":"_Saki","shipId":1,"relation":0,"id":10},{"name":"EuMate","shipId":2,"relation":1,"id":11}]}"#,
+        )
+        .unwrap();
+        let ids = HashMap::from([
+            ("_Saki".to_string(), crate::live::replay::RosterAccount { human: Some(2_007_854_337), has_bot: false }),
+            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(749_059_438), has_bot: false }),
+        ]);
+        let opts = Options::default();
+        let plan = cache.roster_plan(Region::Asia, &arena, opts, &ids);
+        assert_eq!(plan.need_stats, vec![true, true]);
+
+        let mut fetched = plan.players.clone();
+        fetched[0].status = Status::Ready;
+        fetched[0].overall.battles = 100;
+        fetched[1].status = Status::Ready;
+        fetched[1].overall.battles = 200;
+        cache.store(Region::Asia, &plan, &fetched, opts, true);
+
+        // Stored under each player's real WG realm, not Asia for the EU player.
+        assert!(cache.get(Region::Eu, "EuMate", opts, KEEP_SECS, now()).is_some());
+        assert!(cache.get(Region::Asia, "EuMate", opts, KEEP_SECS, now()).is_none());
+
+        // Subsequent Asia battle with same EU id hits Eu cache; same-named Asia account does not collide.
+        let hit = cache.roster_plan(Region::Asia, &arena, opts, &ids);
+        assert_eq!(hit.need_stats, vec![false, false]);
+        assert_eq!(hit.players[1].overall.battles, 200);
+
+        let same_name_asia = HashMap::from([
+            ("_Saki".to_string(), crate::live::replay::RosterAccount { human: Some(2_007_854_337), has_bot: false }),
+            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_099), has_bot: false }),
+        ]);
+        let miss = cache.roster_plan(Region::Asia, &arena, opts, &same_name_asia);
+        assert_eq!(miss.need_stats, vec![false, true]);
     }
 }

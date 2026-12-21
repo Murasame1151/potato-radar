@@ -56,8 +56,8 @@ pub fn hist_rows(d: &Lists) -> Vec<(String, Vec<Entry>)> {
             })
             .collect()
     });
-    let known: std::collections::HashSet<String> = all.iter().map(|e| e.brief.id.clone()).collect();
-    for p in logged.values().copied().filter(|p| !known.contains(&p.id)) {
+    let known: std::collections::HashSet<&str> = d.recent.into_iter().flat_map(|g| g.answer.battles.values().map(|b| b.id.as_str())).collect();
+    for p in logged.values().copied().filter(|p| !known.contains(p.id.as_str())) {
         let (day, t) = day_of(&p.battle.date_time);
         let brief = Brief {
             id: p.id.clone(),
@@ -104,7 +104,10 @@ pub(super) fn mode_counts(days: &[(String, Vec<Entry>)]) -> Vec<(recent::BattleM
 
 /// Segments shown in the mode switch for the current account, in order (随机 / 排位 / 军团战).
 pub fn mode_segments(d: &Lists) -> Vec<(recent::BattleMode, usize)> {
-    mode_counts(&hist_rows(d))
+    match d.hist_days {
+        Some(days) => mode_counts(days),
+        None => mode_counts(&hist_rows(d)),
+    }
 }
 
 /// The mode actually displayed: `wanted` if it has battles, else the first mode that does.
@@ -119,8 +122,15 @@ pub fn active_mode(wanted: recent::BattleMode, segments: &[(recent::BattleMode, 
 /// 历史: battles of the active mode, a heading for each day that stays at the top while its day scrolls by.
 pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let w = cq(v);
-    let all_days = hist_rows(d);
-    let segments = mode_counts(&all_days);
+    let owned_days;
+    let all_days = match d.hist_days {
+        Some(cached) => cached,
+        None => {
+            owned_days = hist_rows(d);
+            &owned_days
+        }
+    };
+    let segments = mode_counts(all_days);
     let mode = active_mode(v.mode, &segments);
     let hist_tip = if mode == recent::BattleMode::Clan { "hist_clan" } else { "hist" };
     let (title_bottom, top) = if segments.len() < 2 {
@@ -149,11 +159,11 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // a notice goes between the title and the card
     let below = d.recent.map_or(title_bottom, |got| notice(pen, got, title_bottom));
     let top = if below > title_bottom { below + 8.0 } else { top };
-    let days: Vec<(String, Vec<Entry>)> = all_days
-        .into_iter()
+    let days: Vec<(&str, Vec<&Entry>)> = all_days
+        .iter()
         .filter_map(|(day, entries)| {
-            let filtered: Vec<Entry> = entries.into_iter().filter(|e| recent::BattleMode::from_key(&e.brief.mode) == Some(mode)).collect();
-            (!filtered.is_empty()).then_some((day, filtered))
+            let filtered: Vec<&Entry> = entries.iter().filter(|e| recent::BattleMode::from_key(&e.brief.mode) == Some(mode)).collect();
+            (!filtered.is_empty()).then_some((day.as_str(), filtered))
         })
         .collect();
     if days.is_empty() {
@@ -173,12 +183,14 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let empty = Answer::default();
     let a = a.unwrap_or(&empty);
     // where each day's heading and each battle lie in the list, and where each day passes midnight
-    let mut heads = Vec::new();
-    let mut nights = Vec::new();
+    let mut heads = Vec::with_capacity(days.len());
+    let mut nights = Vec::with_capacity(days.len());
+    let mut newest = Vec::new();
     let mut at = 0.0;
     for (day, entries) in &days {
-        heads.push((at, day.as_str()));
-        let newest: Vec<&Brief> = entries.iter().map(|e| &e.brief).collect();
+        heads.push((at, *day));
+        newest.clear();
+        newest.extend(entries.iter().map(|e| &e.brief));
         let midnight = recent::midnight(&newest);
         at += 34.0 + 36.0 * entries.len() as f32;
         at += if midnight.is_some() { 24.0 } else { 0.0 };
@@ -186,10 +198,12 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     }
     let content = at;
     // down to the pane's bottom margin of 22 (see page), from where the list stands in the page so a scrolled pane keeps it
+    let compact = is_compact(v.size);
+    let content_top = pen.clip.y;
     let floor = v.size.1 - d.playback.map_or(0.0, |_| playback::STRIP) - 22.0;
-    let fill = (floor - (top + 32.0 - y + NAV)).max(180.0);
-    // the window height is fixed (`PAGE_H`), so the list fills what it has (at least 489 unless the window is very low)
-    let room = if low(v).is_some() { fill } else { fill.max(489.0) };
+    let fill = (floor - (top + 32.0 - y + content_top)).max(180.0);
+    // the window height is fixed (`PAGE_H`), so the list fills what it has (at least 489 unless the window is very low or compact)
+    let room = if low(v).is_some() || compact { fill } else { fill.max(489.0) };
     let area = Rect::new(left, top + 32.0, right - left, content.min(room));
     let mut scroll = v.list;
     pen.list = Bar::new(area, content, &mut scroll);
@@ -206,25 +220,47 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         (i, area.y + (next - 34.0).min(0.0))
     });
     if let Some((_, at)) = sticky {
-        pen.clip = within(Rect::new(area.x, at + 34.0, area.w, area.bottom() - at - 34.0), whole);
+        let sub = within(Rect::new(area.x, at + 34.0, area.w, (area.bottom() - at - 34.0).max(0.0)), whole);
+        pen.clip = sub;
+        pen.item(Kind::PushClip { rect: sub, radius: 0.0 });
     }
-    for ((day, entries), &midnight) in days.iter().zip(&nights) {
-        if y + 34.0 >= area.y && y <= area.bottom() {
-            day_head(pen, a, mode, day, Rect::new(left, y, row_right - left, 34.0), v);
-        }
-        y += 34.0;
-        for (i, e) in entries.iter().enumerate() {
-            if midnight == Some(i) {
-                divider(pen, left, row_right, y, recent::MIDNIGHT);
-                y += 24.0;
+    let (vis_top, vis_bot) = (pen.clip.y, pen.clip.bottom());
+    if pen.clip.h > 0.0 {
+        for ((day, entries), &midnight) in days.iter().zip(&nights) {
+            if y > vis_bot {
+                break;
             }
-            if y + 36.0 >= area.y && y <= area.bottom() {
-                battle_row(pen, a, &e.brief, &cols, Rect::new(left, y, row_right - left, 36.0), 12.0, Rows::Hist, v, e.logged, e.waiting, e.imported);
+            let day_h = 34.0 + 36.0 * entries.len() as f32 + if midnight.is_some() { 24.0 } else { 0.0 };
+            if y + day_h < vis_top {
+                y += day_h;
+                continue;
             }
-            y += 36.0;
+            if y + 34.0 >= vis_top && y <= vis_bot {
+                day_head(pen, a, mode, day, Rect::new(left, y, row_right - left, 34.0), v);
+            }
+            y += 34.0;
+            for (i, e) in entries.iter().enumerate() {
+                if y > vis_bot {
+                    break;
+                }
+                if midnight == Some(i) {
+                    if y + 24.0 >= vis_top {
+                        divider(pen, left, row_right, y, recent::MIDNIGHT);
+                    }
+                    y += 24.0;
+                    if y > vis_bot {
+                        break;
+                    }
+                }
+                if y + 36.0 >= vis_top {
+                    battle_row(pen, a, &e.brief, &cols, Rect::new(left, y, row_right - left, 36.0), 12.0, Rows::Hist, v, e.logged, e.waiting, e.imported);
+                }
+                y += 36.0;
+            }
         }
     }
     if let Some((i, y)) = sticky {
+        pen.item(Kind::PopClip);
         pen.clip = within(area, whole);
         day_head(pen, a, mode, heads[i].1, Rect::new(left, y, row_right - left, 34.0), v);
     }
@@ -325,4 +361,80 @@ pub(super) fn verdict(pen: &mut Pen, b: &Brief, clan: bool, d: &Lists, v: &View,
     }
     pen.item(Kind::PopClip);
     block.bottom()
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::super::tests::{Flat, answer, lists, logged};
+    use super::*;
+
+    #[test]
+    fn hist_days_matches_hist_rows_fallback() {
+        let got = answer();
+        let hist = logged(&got);
+        let d = lists(&got, &hist);
+        let cached = hist_rows(&d);
+        let d_cached = Lists { hist_days: Some(&cached), ..d };
+        assert_eq!(mode_segments(&d_cached), mode_segments(&d));
+
+        let mut scrolled = Scroll::default();
+        scrolled.fit(400.0, 2000.0);
+        scrolled.jump(150.0);
+        for list in [Scroll::default(), scrolled] {
+            let v = View { tab: Tab::History, size: (840.0, 700.0), scale: 1.0, list, ..Default::default() };
+            let fallback_p = super::super::page(&Model::default(), &d, &v, &Flat);
+            let cached_p = super::super::page(&Model::default(), &d_cached, &v, &Flat);
+            assert_eq!(cached_p.scene.items, fallback_p.scene.items);
+            assert_eq!(cached_p.hits, fallback_p.hits);
+            assert_eq!(cached_p.tips, fallback_p.tips);
+            assert_eq!(cached_p.list, fallback_p.list);
+            assert_eq!(cached_p.pane, fallback_p.pane);
+        }
+    }
+
+    #[test]
+    fn history_culls_offscreen_days_and_keeps_content_height() {
+        let got = answer();
+        let hist = logged(&got);
+        let base_days = hist_rows(&lists(&got, &hist));
+        let sample = &base_days[0].1[0];
+        let days: Vec<(String, Vec<Entry>)> = (0..30)
+            .map(|d| {
+                let day = format!("2026-11-{:02}", 30 - d);
+                let entries = (0..4)
+                    .map(|k| Entry {
+                        brief: Brief {
+                            id: format!("202611{:02}_{:02}0000", 30 - d, 20 - k),
+                            day: day.clone(),
+                            t: format!("{:02}:00", 20 - k),
+                            mode: "pvp".into(),
+                            margin: Some(0.5),
+                            ..sample.brief.clone()
+                        },
+                        logged: true,
+                        waiting: false,
+                        imported: false,
+                    })
+                    .collect();
+                (day, entries)
+            })
+            .collect();
+        let d = Lists { hist_days: Some(&days), recent: Some(&got), ..Lists::default() };
+        let expected_h = 30.0 * (34.0 + 4.0 * 36.0);
+        let v_top = View { tab: Tab::History, size: (840.0, PAGE_H), scale: 1.0, ..Default::default() };
+        let p_top = super::super::page(&Model::default(), &d, &v_top, &Flat);
+        let mut list = Scroll::default();
+        list.fit(100.0, 1e5);
+        list.jump(1e5);
+        let p_bot = super::super::page(&Model::default(), &d, &View { list, ..v_top }, &Flat);
+
+        assert_eq!(p_top.list.unwrap().content, expected_h);
+        assert_eq!(p_bot.list.unwrap().content, expected_h);
+        let open_count = |p: &Page| p.hits.iter().filter(|(_, h)| matches!(h, Hit::Open(_))).count();
+        assert!(open_count(&p_top) < 25, "expected culled history at top, got {}", open_count(&p_top));
+        assert!(open_count(&p_bot) < 25, "expected culled history at bottom, got {}", open_count(&p_bot));
+        assert!(p_top.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261130_200000"))));
+        assert!(!p_bot.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261130_200000"))));
+        assert!(p_bot.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of("20261101_170000"))));
+    }
 }

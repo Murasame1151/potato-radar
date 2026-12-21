@@ -1,9 +1,16 @@
 use super::*;
+use flate2::{write::GzEncoder, Compression};
 
 #[test]
 fn history_listing_reads_the_original_prefix_without_inflating_observations() {
     let old = json!({"battle":{"research":{"nested":true},"map":"x"},"seats":{}});
-    let payload: String = (0..40_000).map(|n| format!("{n:05}")).collect();
+    let mut x = 0x1234_5678_9abc_def0u64;
+    let payload: String = (0..24_000)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            format!("{x:016x}")
+        })
+        .collect();
     let first = format!("{},\"research\":{{\"observations\":\"{payload}\"}}}}", old.to_string().strip_suffix('}').unwrap());
     let packed = pack(first.as_bytes()).unwrap();
     let mut reader = packed.as_slice();
@@ -373,7 +380,8 @@ fn corrupt_limits_reject_bombs_and_deep_paths() {
     for _ in 0..(MAX_RAW >> 20) + 1 {
         enc.write_all(&chunk).unwrap();
     }
-    assert!(unpack(&enc.finish().unwrap()).is_err());
+    let err = unpack(&enc.finish().unwrap()).unwrap_err();
+    assert!(err.to_string().contains("太大"), "expected size cap error, got: {err:#}");
 
     // unpack() refuses declared cells above MAX_CELLS
     let huge_cells = with_chunks(b"{}", json!({ "frames": MAX_CELLS + 1, "paths": [["k"]], "scales": [0], "words": [] }), &[], &[]);
@@ -419,4 +427,174 @@ fn review_c07_1_unpack_caps_output_bytes() {
         &[0, 2],
     );
     assert!(unpack(&single_frame).is_err());
+}
+
+#[test]
+fn prlog2_obs_cols_roundtrips_byte_for_byte_and_supports_listing_and_with_head() {
+    let trace = json!({
+        "ship_state": {
+            "positions": [
+                [null, 0, 1, 1001, -800, -5000],
+                [5, 2000, 2, 1001, -850, -4920],
+                [null, 2010, 3, 1002, 1200, 3400]
+            ],
+            "attitude": [
+                [null, 0, 4, 1001, (-1.25f32).to_bits(), (-0.0f32).to_bits(), (0.5f32).to_bits(), -1, (-0.125f32).to_bits(), 1],
+                [2, 2000, 5, 1001, (1.25f32).to_bits(), (0.0f32).to_bits(), (0.5f32).to_bits(), null, null, 0]
+            ],
+            "motion": [
+                [null, 0, 6, 1001, 0.0, 0.1, 0, 30.5, 32.0],
+                [4, 2000, 7, 1001, 12.25, 0.1, 1, 0, null]
+            ],
+            "health": [[null, 0, 8, 1001, 50000.0, 1]]
+        },
+        "combat_events": {}
+    });
+    let obs = crate::research::encode_observations(trace).unwrap();
+    let research_val = json!({
+        "battle_meta": {"schema_version": 1},
+        "time_deltas": true,
+        "quality": {},
+        "observations": obs
+    });
+    let head_str = format!(r#"{{"battle":{{"map":"spaces/ocean"}},"seats":{{}},"research":{research_val}}}"#);
+    let log = format!("{head_str}\n{{\"clock\":1.5,\"live\":{{\"p\":0.5,\"sec\":1}}}}\n");
+    let packed = pack(log.as_bytes()).unwrap();
+    assert_eq!(&packed[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+    assert!(inflate(&packed).unwrap().starts_with(MAGIC_V2));
+
+    assert_eq!(head(packed.as_slice()).unwrap(), head_str.as_bytes());
+    let listed = listing_head(packed.as_slice()).unwrap();
+    assert_eq!(listed, json!({"battle": {"map": "spaces/ocean"}, "seats": {}}));
+
+    let unpacked = unpack(&packed).unwrap();
+    same(log.as_bytes(), &unpacked).unwrap();
+    assert!(crate::research::read(&unpacked).is_some());
+
+    let reduced_head = json!({
+        "battle": {"map": "spaces/ocean"},
+        "seats": {},
+        "research": {
+            "battle_meta": {"schema_version": 1},
+            "time_deltas": true,
+            "quality": {"truncated": true},
+            "observations": "{\"ship_state\":{\"positions\":[[null,0,1,1001,-800,-5000]]},\"combat_events\":{}}"
+        }
+    })
+    .to_string();
+    let repacked = with_head(&packed, head_str.as_bytes(), reduced_head.as_bytes()).unwrap();
+    assert_eq!(head(repacked.as_slice()).unwrap(), reduced_head.as_bytes());
+    assert!(unpack(&repacked).is_ok());
+}
+
+#[test]
+fn legacy_gzip_prlog1_remains_readable_and_upgradable_via_with_head() {
+    let head_str = r#"{"battle":{"map":"x"},"seats":{}}"#;
+    let frame = r#"{"clock":1.5,"live":{"p":0.5,"sec":1}}"#;
+    let mut raw = MAGIC.to_vec();
+    let meta = serde_json::to_vec(&json!({"frames": 1, "paths": [["clock"]], "scales": [100], "words": []})).unwrap();
+    for chunk in [head_str.as_bytes(), meta.as_slice(), &[SCALED, 0]] {
+        raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        raw.extend_from_slice(chunk);
+    }
+    raw.extend_from_slice(&[0xac, 0x02]); // 150 zigzag = 300
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&raw).unwrap();
+    let legacy = gz.finish().unwrap();
+
+    assert_eq!(head(legacy.as_slice()).unwrap(), head_str.as_bytes());
+    assert_eq!(listing_head(legacy.as_slice()).unwrap(), json!({"battle":{"map":"x"},"seats":{}}));
+    let unpacked = String::from_utf8(unpack(&legacy).unwrap()).unwrap();
+    assert!(unpacked.starts_with(head_str));
+    assert!(unpacked.contains("\"clock\":1.5"));
+
+    let smaller = r#"{"battle":{"map":"y"}}"#;
+    let upgraded = with_head(&legacy, head_str.as_bytes(), smaller.as_bytes()).unwrap();
+    assert_eq!(head(upgraded.as_slice()).unwrap(), smaller.as_bytes());
+    let _ = frame;
+}
+
+#[test]
+fn zstd_bomb_and_malicious_obs_cols_are_refused() {
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    let chunk = vec![b'x'; 1 << 20];
+    for _ in 0..(MAX_RAW >> 20) + 1 {
+        enc.write_all(&chunk).unwrap();
+    }
+    let err = unpack(&enc.finish().unwrap()).unwrap_err();
+    assert!(err.to_string().contains("太大"), "expected size cap error, got: {err:#}");
+
+    let head_stripped = br#"{"research":{"observations":"{\"ship_state\":{\"positions\":[]}}"}}"#;
+    // Huge rows/ship_count
+    assert!(obs_cols::reconstruct(head_stripped, &[1, 1, 0, 0, 0, 0, 10, 0xff, 0xff, 0x0f, 1]).is_err());
+    // Invalid splice offset
+    assert!(obs_cols::reconstruct(head_stripped, &[1, 1, 0, 0, 0, 0, 1, 0]).is_err());
+    // Unknown channel
+    let pos = head_stripped.windows(2).position(|w| w == b"[]").unwrap() as u32;
+    let mut bad = vec![1, 99];
+    bad.extend_from_slice(&pos.to_le_bytes());
+    bad.extend_from_slice(&[1, 0]);
+    assert!(obs_cols::reconstruct(head_stripped, &bad).is_err());
+}
+
+#[test]
+fn obs_cols_falls_back_cleanly_when_channel_has_unexpected_type() {
+    let first = json!({
+        "battle": {"map": "x"},
+        "seats": {},
+        "research": {
+            "observations": "{\"ship_state\":{\"motion\":[[0,0,1,1001,\"unexpected\",0,0,0,0]],\"positions\":[[0,0,1,1001,10,20]]},\"combat_events\":{}}"
+        }
+    })
+    .to_string();
+    let log = format!("{first}\n{{\"clock\":1}}\n");
+    let packed = pack(log.as_bytes()).unwrap();
+    assert_eq!(head(packed.as_slice()).unwrap(), first.as_bytes());
+    same(log.as_bytes(), &unpack(&packed).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "reads RADAR_BENCH_PACKS dir for byte-exact & size benchmark"]
+fn benchmark_local_real_packs() {
+    let dir = std::path::PathBuf::from(std::env::var("RADAR_BENCH_PACKS").expect("set RADAR_BENCH_PACKS"));
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "pack"))
+        .collect();
+    paths.sort();
+    let mut total_old = 0usize;
+    let mut total_new = 0usize;
+    let mut pack_ms = 0u128;
+    let mut unpack_ms = 0u128;
+    let mut v2_count = 0usize;
+    for p in &paths {
+        let orig = std::fs::read(p).unwrap();
+        let jsonl = unpack(&orig).unwrap();
+        let t0 = std::time::Instant::now();
+        let repacked = pack(&jsonl).unwrap();
+        pack_ms += t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
+        let round = unpack(&repacked).unwrap();
+        unpack_ms += t1.elapsed().as_millis();
+        assert_eq!(jsonl, round, "byte-exact mismatch on {}", p.display());
+        if inflate(&repacked).unwrap().starts_with(MAGIC_V2) {
+            v2_count += 1;
+        }
+        total_old += orig.len();
+        total_new += repacked.len();
+        if p.file_name().is_some_and(|n| n == "20261220_051125.pack") {
+            println!("SAMPLE 20261220_051125.pack: {} -> {} ({:.1}%)", orig.len(), repacked.len(), 100.0 * (1.0 - repacked.len() as f64 / orig.len() as f64));
+        }
+    }
+    println!(
+        "CORPUS n={} v2={} total_old={} total_new={} saved={:.1}% pack_ms={} unpack_ms={}",
+        paths.len(),
+        v2_count,
+        total_old,
+        total_new,
+        100.0 * (1.0 - total_new as f64 / total_old as f64),
+        pack_ms,
+        unpack_ms
+    );
 }

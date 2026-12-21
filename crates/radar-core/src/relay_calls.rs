@@ -42,7 +42,7 @@ pub(crate) fn outcome_of(e: &anyhow::Error) -> Outcome {
             Outcome::Failed
         };
     }
-    if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>() || c.to_string() == "deadline elapsed") {
+    if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>() || matches!(c.to_string().as_str(), "deadline elapsed" | "pack upload deadline elapsed")) {
         return Outcome::TimedOut;
     }
     Outcome::Failed
@@ -162,5 +162,11 @@ mod tests {
         }
         let (t, _) = hour();
         assert_eq!((t[0].calls as usize, t[0].p50_ms), (MOST_KEPT, (10 + MOST_KEPT / 2 - 1) as u32));
+    }
+
+    #[test]
+    fn pack_upload_deadline_elapsed_counts_as_timed_out() {
+        assert_eq!(outcome_of(&anyhow::anyhow!("pack upload deadline elapsed")), Outcome::TimedOut);
+        assert_eq!(outcome_of(&anyhow::anyhow!("deadline elapsed")), Outcome::TimedOut);
     }
 }

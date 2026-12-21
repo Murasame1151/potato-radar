@@ -289,24 +289,36 @@ pub(super) fn mode_switch(
         (widths, total) = seg_metrics(pen, segments, pad_x, label_sz, count_sz);
     }
     pen.fill(x, top, total, SEG_TRACK_H, 8.0, SEG_TRACK);
+    let mut rects = Vec::with_capacity(segments.len());
     let mut sx = x + SEG_TRACK_PAD;
-    for ((m, count), seg_w) in segments.iter().copied().zip(widths) {
-        let r = Rect::new(sx, top + SEG_TRACK_PAD, seg_w, SEG_H);
+    for &seg_w in &widths {
+        rects.push(Rect::new(sx, top + SEG_TRACK_PAD, seg_w, SEG_H));
+        sx += seg_w + SEG_GAP;
+    }
+    if let Some(active_idx) = segments.iter().position(|(m, _)| *m == active) {
+        let to = rects[active_idx];
+        let from = rects.get(v.fx.mode_from).copied().unwrap_or(to);
+        let t = anim::ease_at(&anim::INDICATOR, v.fx.mode, anim::INDICATOR_D);
+        let pill = Rect::new(
+            from.x + (to.x - from.x) * t,
+            to.y,
+            from.w + (to.w - from.w) * t,
+            to.h,
+        );
+        pen.fill(pill.x, pill.y, pill.w, pill.h, 6.0, WHITE);
+        pen.item(Kind::Border { rect: pill, radius: 6.0, color: RULE, width: 1.0 });
+    }
+    for ((m, count), r) in segments.iter().copied().zip(rects) {
         let on = m == active;
         let hover = v.hover == Some(Hit::Mode(m));
-        if on {
-            pen.fill(r.x, r.y, r.w, r.h, 6.0, WHITE);
-            pen.item(Kind::Border { rect: r, radius: 6.0, color: RULE, width: 1.0 });
-        }
         let label_ink = (label_sz, if on { 600 } else { 500 }, if on || hover { INK } else { SEG_LABEL_OFF });
         let count_ink = (count_sz, 500, NOLOG);
         let line = r.y + base(SEG_H, label_sz);
         let lw = pen.width(m.label(), label_ink);
-        pen.text(m.label(), sx + pad_x, line, Align::Left, label_ink);
-        pen.text(&format!("{count} 场"), sx + pad_x + lw + SEG_INNER_GAP, line, Align::Left, count_ink);
+        pen.text(m.label(), r.x + pad_x, line, Align::Left, label_ink);
+        pen.text(&format!("{count} 场"), r.x + pad_x + lw + SEG_INNER_GAP, line, Align::Left, count_ink);
         pen.hit(r, Hit::Mode(m));
         pen.tip(r, "mode_switch");
-        sx += seg_w + SEG_GAP;
     }
     top + SEG_TRACK_H
 }
@@ -378,8 +390,8 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
         }
         pen.hit(row, hit);
     }
-    if v.stats.flash == Some(id) && v.fx.flash < 0.8 {
-        pen.fill(row.x, row.y, row.w, row.h, 0.0, Color { a: 1.0 - ease("power2.out", v.fx.flash - 0.2, 0.6), ..FLASH });
+    if v.stats.flash == Some(id) && v.fx.flash < 0.75 {
+        pen.fill(row.x, row.y, row.w, row.h, 0.0, Color { a: 1.0 - anim::ease_at(&anim::PAGE_FADE, v.fx.flash - 0.15, 0.6), ..FLASH });
     }
     pen.hairline(row.x, row.y, row.w);
     let c = row.y + row.h / 2.0 + pen.hair / 2.0;

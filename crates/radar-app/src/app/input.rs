@@ -50,12 +50,16 @@ thread_local! {
     static OLD: Cell<isize> = const { Cell::new(0) };
 }
 
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn read_edit_text(edit: HWND) -> String {
     // SAFETY: edit is a valid EDIT HWND on this thread.
     unsafe {
         let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
         let n = GetWindowTextW(edit, &mut buf);
-        String::from_utf16_lossy(&buf[..n as usize]).replace("\r\n", "\n")
+        normalize_newlines(&String::from_utf16_lossy(&buf[..n as usize]))
     }
 }
 
@@ -70,7 +74,7 @@ fn read_edit_or_live(edit: HWND, live: &Mutex<Option<String>>) -> String {
 /// The box over `at` (DIPs of `owner`'s client area, `scale` pixels to one), holding `text`, taking at most `max`
 /// characters. What it holds once Enter is pressed or a click lands elsewhere; None after Esc. Blocks until then, so
 /// it runs on a thread of its own, as the dialogs do (`dialog::pick`).
-pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize) -> Option<String> {
+pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hwnd_slot: Arc<AtomicIsize>) -> Option<String> {
     let owner = HWND(owner as _);
     let px = |v: f32| (v * scale).round() as i32;
     DONE.set(None);
@@ -80,7 +84,15 @@ pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize) ->
         let mut p = POINT { x: px(at.x), y: px(at.y) };
         let _ = ClientToScreen(owner, &mut p);
         let style = WINDOW_STYLE(WS_POPUP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32);
-        let edit = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EDIT"), &HSTRING::from(text), style, p.x, p.y, px(at.w), px(at.h), Some(owner), None, None, None).ok()?;
+        let Ok(edit) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EDIT"), &HSTRING::from(text), style, p.x, p.y, px(at.w), px(at.h), Some(owner), None, None, None) else {
+            clear_multiline(&hwnd_slot);
+            return None;
+        };
+        if !publish_multiline(&hwnd_slot, edit.0 as isize) {
+            let _ = DestroyWindow(edit);
+            clear_multiline(&hwnd_slot);
+            return None;
+        }
         let font = CreateFontW(-px(14.0), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, w!("Microsoft YaHei UI"));
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(max)), None);
@@ -99,6 +111,7 @@ pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize) ->
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        clear_multiline(&hwnd_slot);
         let typed = (DONE.get() == Some(true)).then(|| read_edit_text(edit));
         let _ = DestroyWindow(edit);
         if shared {
@@ -175,8 +188,8 @@ pub(super) fn ask_multiline(
     MULTI_DONE.set(None);
     MULTI_LIVE.with_borrow_mut(|slot| *slot = Some(live.clone()));
     MULTI_ON_CHANGE.with_borrow_mut(|slot| *slot = Some(Box::new(on_change)));
-    MULTI_LAST.with_borrow_mut(|last| *last = text.replace("\r\n", "\n"));
-    let initial = text.replace('\n', "\r\n");
+    MULTI_LAST.with_borrow_mut(|last| *last = normalize_newlines(text));
+    let initial = normalize_newlines(text).replace('\n', "\r\n");
     let utf16_len = initial.encode_utf16().count() as isize;
     // SAFETY: box, font and subclass proc stay on this thread for the duration of this modal loop.
     unsafe {
@@ -267,6 +280,10 @@ unsafe extern "system" fn keys(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         // the box beeps at both
         WM_CHAR if wp.0 == 0x0d || wp.0 == 0x1b => return LRESULT(0),
+        WM_FEEDBACK_DISMISS | WM_CLOSE => {
+            done(false);
+            return LRESULT(0);
+        }
         WM_KILLFOCUS => done(true),
         _ => {}
     }
@@ -423,5 +440,12 @@ mod tests {
         MULTI_LIVE.with_borrow_mut(|slot| *slot = None);
         MULTI_ON_CHANGE.with_borrow_mut(|slot| *slot = None);
         MULTI_LAST.with_borrow_mut(|last| last.clear());
+    }
+
+    #[test]
+    fn normalize_newlines_handles_mixed_line_endings_and_roundtrips() {
+        assert_eq!(normalize_newlines("a\rb\nc\r\nd\r\r\ne"), "a\nb\nc\nd\n\ne");
+        let roundtrip = |s: &str| normalize_newlines(&normalize_newlines(s).replace('\n', "\r\n"));
+        assert_eq!(roundtrip("line1\rline2\nline3\r\nline4\r\r\nline5"), "line1\nline2\nline3\nline4\n\nline5");
     }
 }

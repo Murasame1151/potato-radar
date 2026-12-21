@@ -11,6 +11,7 @@ pub(crate) struct Capture {
     previous: Vec<Value>,
     stats: Vec<Value>,
     bytes: usize,
+    seat_names: Vec<Vec<String>>,
 }
 
 fn changes(previous: &[Value], next: &[Value]) -> Vec<Value> {
@@ -175,6 +176,10 @@ impl Capture {
             return self.input_gap("reserve_revisions", sec, before, branch);
         }
         // Existing seats.session is immutable for the battle. No second copy of names or other accounts.
+        let names: Vec<String> = players
+            .iter()
+            .map(|p| p.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
         for p in &mut players {
             if let Some(o) = p.as_object_mut() {
                 o.remove("name");
@@ -227,7 +232,52 @@ impl Capture {
         }
         if let Some(rows) = self.data["inputs"].as_array_mut() {
             rows.push(row);
+            self.seat_names.push(names);
         }
+    }
+
+    /// Non-consuming cursor export of `(input_revision_row, seat_names)` with `before_frame <= frame_idx`.
+    pub fn inputs_with_names_until(&self, cursor: &mut usize, frame_idx: usize) -> Vec<(Value, Vec<String>)> {
+        let Some(rows) = self.data.get("inputs").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.get(*cursor) {
+            let Some(before) = row.get("before_frame").and_then(Value::as_u64) else {
+                break;
+            };
+            if before > frame_idx as u64 {
+                break;
+            }
+            let names = self.seat_names.get(*cursor).cloned().unwrap_or_default();
+            out.push((row.clone(), names));
+            *cursor += 1;
+        }
+        out
+    }
+
+    pub fn has_prediction_gap(&self) -> bool {
+        self.data
+            .get("quality")
+            .and_then(|q| q.get("prediction_gap"))
+            .is_some_and(|v| !v.is_null())
+    }
+
+    #[cfg(test)]
+    pub fn inputs_until(&self, cursor: &mut usize, frame_idx: usize) -> Vec<Value> {
+        self.inputs_with_names_until(cursor, frame_idx)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn input_gaps(&self) -> u64 {
+        self.data
+            .get("quality")
+            .and_then(|q| q.get("inputs_dropped"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
     }
 
     pub fn finish(&mut self, feed: &mut crate::feed::LiveFeed, catalog: &Catalog, interrupted: bool) {

@@ -65,29 +65,28 @@ fn parse_owner_block(block: &[u8]) -> Option<i64> {
     acc.parse::<i64>().ok().filter(|&id| id > 0)
 }
 
-/// Reads only the replay header blocks from `path` (no decryption) and returns `(owner_account_id, arena.playerName)`.
-pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
-    let mut f = std::fs::File::open(path).ok()?;
+fn try_header_info(path: &Path) -> std::io::Result<Option<(Option<i64>, Option<String>)>> {
+    let mut f = std::fs::File::open(path)?;
     let mut head = [0u8; 8];
-    f.read_exact(&mut head).ok()?;
+    f.read_exact(&mut head)?;
     if head[..4] != MAGIC {
-        return None;
+        return Ok(None);
     }
     let n = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
     if !(1..=64).contains(&n) {
-        return None;
+        return Ok(None);
     }
     let mut arena_name = None;
     let mut account = None;
     for i in 0..n {
         let mut len_buf = [0u8; 4];
-        f.read_exact(&mut len_buf).ok()?;
+        f.read_exact(&mut len_buf)?;
         let len = u32::from_le_bytes(len_buf) as usize;
         if len > (4 << 20) {
-            return None;
+            return Ok(None);
         }
         let mut block = vec![0u8; len];
-        f.read_exact(&mut block).ok()?;
+        f.read_exact(&mut block)?;
         if i == 0 {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&block) {
                 arena_name = v["playerName"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -96,7 +95,12 @@ pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
         // WG's last block; Lesta's third, before a hash of its own
         account = account.or(parse_owner_block(&block).filter(|_| i > 0));
     }
-    Some((account, arena_name))
+    Ok(Some((account, arena_name)))
+}
+
+/// Reads only the replay header blocks from `path` (no decryption) and returns `(owner_account_id, arena.playerName)`.
+pub fn header_info(path: &Path) -> Option<(Option<i64>, Option<String>)> {
+    try_header_info(path).ok().flatten()
 }
 
 /// Block 0 (the arena JSON) of a replay, without reading or decrypting the packet stream: the mode its header says.
@@ -119,6 +123,10 @@ pub fn header_arena(path: &Path) -> Option<serde_json::Value> {
 /// Recording player's account id from the replay header's last block (`"<account id>.<number>"`), without decrypting.
 pub fn owner_account(path: &Path) -> Option<i64> {
     header_info(path)?.0
+}
+
+pub(crate) fn try_owner_account(path: &Path) -> std::io::Result<Option<i64>> {
+    Ok(try_header_info(path)?.and_then(|(acc, _)| acc))
 }
 
 /// (arena JSON, packet stream) of a finished replay. Once over, the arena's `matchGroup` is the mode its results say
@@ -273,7 +281,7 @@ pub fn outcome(results: &serde_json::Value) -> Option<(&'static str, u64)> {
 /// How a replay without results ended for the recording player, as the game itself kept it (`Decoder::ended`; it was the
 /// is on, or for a client with no definitions in `defs` (`Defs::load`).
 pub fn decoded_outcome(defs: &Path, arena: &serde_json::Value, stream: &[u8]) -> Option<(&'static str, u64)> {
-    let mut f = Follower::new(Decoder::new(super::Defs::load(defs, arena["clientVersionFromXml"].as_str()?).ok()?));
+    let mut f = Follower::new(Decoder::new_shared(super::Defs::load_cached(defs, arena["clientVersionFromXml"].as_str()?).ok()?));
     f.feed(stream);
     let (winner, seconds) = f.decoder.ended()?;
     let mine = f.decoder.me()?.team?;
@@ -375,24 +383,65 @@ pub struct RosterAccount {
 /// written of temp.wowsreplay so far (empty until the roster is in). Bots are kept separate from human ids; observers
 /// (`list == 2`) are left out.
 pub fn accounts(defs: super::Defs, stream: &[u8]) -> HashMap<String, RosterAccount> {
-    let (mut decoder, mut pos) = (Decoder::new(defs), 0);
-    // entries may come before their ids (a China server replay of 15.11): read on until every combatant has one and a
-    // human is among them (a bots-only packet may come first)
+    accounts_shared(std::sync::Arc::new(defs), stream)
+}
+
+pub fn accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8]) -> HashMap<String, RosterAccount> {
+    accounts_of(roster_decoder(defs, stream).players())
+}
+
+/// Like `accounts`, keyed by each seat's name in `vehicles` when its unique entity `id` matches `Player::id` in the
+/// replay roster (falling back to the roster's own `name`). Survives client-side renaming mods such as StreamerMode
+/// that overwrite `tempArenaInfo.json` nicknames with `Player_000` while leaving `vehicles[].id` and `accountDBID`
+/// intact.
+pub fn accounts_for(defs: super::Defs, stream: &[u8], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+    accounts_for_shared(std::sync::Arc::new(defs), stream, vehicles)
+}
+
+pub fn accounts_for_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+    accounts_of_for(roster_decoder_for(defs, stream, vehicles.len(), false).players(), vehicles)
+}
+
+fn roster_decoder(defs: std::sync::Arc<super::Defs>, stream: &[u8]) -> Decoder {
+    roster_decoder_for(defs, stream, 0, false)
+}
+
+fn roster_decoder_for(defs: std::sync::Arc<super::Defs>, stream: &[u8], min_combatants: usize, need_me: bool) -> Decoder {
+    let (mut decoder, mut pos) = (Decoder::new_shared(defs), 0);
+    // entries may come before their ids (a China server replay of 15.11): read on until every combatant has one,
+    // all expected seats are present (an early partial CN packet may only list 2), BasePlayerCreate has set `me`
+    // when required, and a human is among them (a bots-only packet may come first)
     let done = |d: &Decoder| {
         let combatants = || d.players().iter().filter(|p| p.list != 2);
-        combatants().any(|p| p.list == 0 && p.account.is_some_and(|a| a > 0)) && combatants().all(|p| p.account.is_some())
+        combatants().count() >= min_combatants
+            && (!need_me || d.me().is_some())
+            && combatants().any(|p| p.list == 0 && p.account.is_some_and(|a| a > 0))
+            && combatants().all(|p| p.account.is_some())
     };
     while let Some(p) = next_packet(stream, &mut pos).filter(|_| !done(&decoder)) {
         let _ = decoder.packet(p.kind, p.data);
     }
-    accounts_of(decoder.players())
+    decoder
 }
 
+use crate::arena::is_streamer_alias;
+
 fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAccount> {
+    accounts_of_for(players, &[])
+}
+
+fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+    let mut id_counts: HashMap<i64, usize> = HashMap::new();
+    for v in vehicles {
+        *id_counts.entry(v.id).or_default() += 1;
+    }
+    let by_id: HashMap<i64, &str> = vehicles.iter().filter(|v| id_counts.get(&v.id) == Some(&1)).map(|v| (v.id, v.name.as_str())).collect();
+    let owned_names: std::collections::HashSet<&str> = by_id.values().copied().collect();
     let mut out: HashMap<String, RosterAccount> = HashMap::new();
     for p in players.iter().filter(|p| p.list != 2) {
-        let (Some(name), Some(id)) = (p.name.as_ref(), p.account) else { continue };
-        let e = out.entry(name.clone()).or_default();
+        let Some(id) = p.account else { continue };
+        let Some(key) = by_id.get(&p.id).copied().or_else(|| p.name.as_deref().filter(|n| !owned_names.contains(n))) else { continue };
+        let e = out.entry(key.to_string()).or_default();
         if p.list == 0 && id > 0 {
             e.human = Some(id);
         } else {
@@ -400,6 +449,95 @@ fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAcco
         }
     }
     out
+}
+
+/// Same check on opening packets as on the roster a live decoder has received since.
+pub fn matched_cn_accounts_from_stream(defs: super::Defs, stream: &[u8], arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matched_cn_accounts_shared(std::sync::Arc::new(defs), stream, arena)
+}
+
+pub fn matched_cn_accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matched_cn_accounts(&roster_decoder_for(defs, stream, arena.vehicles.len(), true), arena)
+}
+
+/// Same full-roster verification for cross-server WG clan battles (mixed Asia/EU/NA allowed).
+pub fn matched_wg_clan_accounts_from_stream(defs: super::Defs, stream: &[u8], arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matched_wg_clan_accounts_shared(std::sync::Arc::new(defs), stream, arena)
+}
+
+pub fn matched_wg_clan_accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matched_wg_clan_accounts(&roster_decoder_for(defs, stream, arena.vehicles.len(), true), arena)
+}
+
+fn matched_wg_clan_accounts(decoder: &Decoder, arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    if !arena.clan() || arena.lesta() {
+        return None;
+    }
+    matching_seats(decoder.players(), decoder.me()?, arena, crate::game::Region::is_wg)
+}
+
+/// Before the realm is known, CN votes and WG CW rosters require the same battle proof as a known lookup.
+pub fn voted_accounts(defs: super::Defs, stream: &[u8], arena: &crate::arena::Arena) -> HashMap<String, RosterAccount> {
+    voted_accounts_shared(std::sync::Arc::new(defs), stream, arena)
+}
+
+pub fn voted_accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8], arena: &crate::arena::Arena) -> HashMap<String, RosterAccount> {
+    use crate::game::Region;
+    let decoder = roster_decoder_for(defs, stream, arena.vehicles.len(), true);
+    if decoder.players().iter().any(|p| p.list == 0 && p.account.and_then(Region::from_account) == Some(Region::Cn)) {
+        matched_cn_accounts(&decoder, arena).unwrap_or_default()
+    } else if arena.clan() && !arena.lesta() {
+        matched_wg_clan_accounts(&decoder, arena).unwrap_or_default()
+    } else {
+        accounts_of_for(decoder.players(), &arena.vehicles)
+    }
+}
+
+/// A stale timestamp can belong to a growing CN replay. Require the entire lineup, including
+/// the recording Avatar, to agree before taking any accounts from that stream.
+pub fn matched_cn_accounts(decoder: &Decoder, arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matching_cn_seats(decoder.players(), decoder.me()?, arena)
+}
+
+fn matching_cn_seats(players: &[super::decoder::Player], me: &super::decoder::Player, arena: &crate::arena::Arena) -> Option<HashMap<String, RosterAccount>> {
+    matching_seats(players, me, arena, |r| r == crate::game::Region::Cn)
+}
+
+fn matching_seats(players: &[super::decoder::Player], me: &super::decoder::Player, arena: &crate::arena::Arena, allow_region: impl Fn(crate::game::Region) -> bool) -> Option<HashMap<String, RosterAccount>> {
+    use crate::game::Region;
+    use std::collections::HashSet;
+
+    let seats = &arena.vehicles;
+    if me.list == 2 || players.iter().filter(|p| p.list != 2).count() != seats.len() || seats.iter().filter(|v| v.relation == 0).count() != 1 {
+        return None;
+    }
+    let accounts = accounts_of_for(players, seats);
+    let mut seen = HashSet::new();
+    let mut ids = HashSet::new();
+    for v in seats {
+        // Arena vehicle.id is the roster's id, not its shipId (the in-world entity).
+        let p = players.iter().find(|p| p.list != 2 && p.id == v.id)?;
+        let relation = if p.id == me.id { 0 } else if p.team? == me.team? { 1 } else { 2 };
+        let name = p.name.as_ref()?;
+        let alias = is_streamer_alias(&v.name);
+        if !seen.insert(v.id) || (name != &v.name && !alias) || p.ship? != v.ship_id.parse::<i64>().ok()? || v.relation != relation {
+            return None;
+        }
+        if v.relation == 0 && arena.player_name.as_ref().is_some_and(|n| n != &v.name && !(alias && n == name)) {
+            return None;
+        }
+        let id = p.account?;
+        // As in Plan::know, an event key can be a human unless a bot shares its name.
+        if arena.bot_vehicle(v) && (v.is_bot() || accounts.get(&v.name)?.has_bot) {
+            if p.list != 1 && id > 0 {
+                return None;
+            }
+        } else if p.list != 0 || !Region::from_account(id).is_some_and(&allow_region) || !ids.insert(id) {
+            return None;
+        }
+    }
+    // Two humans with one name would collapse into a single lookup row.
+    (accounts.values().filter(|r| r.human.is_some()).count() == ids.len()).then_some(accounts)
 }
 
 /// Feeds a `Decoder` from a stream that arrives in pieces (the temp file while a battle runs).
@@ -445,7 +583,7 @@ impl Follower {
                 self.next = p.time as f64 + STEP;
                 self.snaps.extend(self.decoder.snapshot());
             }
-            if ok && p.time as f64 >= self.due {
+            if self.decoder.track_deeds && ok && p.time as f64 >= self.due {
                 self.due = p.time as f64 + SIGHT;
                 self.sights.extend(self.decoder.sight());
             }
@@ -460,6 +598,87 @@ impl Follower {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn matching_cn_roster_requires_every_seat_and_the_recording_player() {
+        use super::super::decoder::Player;
+        let arena = crate::arena::parse_arena_bytes(br#"{"playerName":"me","vehicles":[
+            {"id":1,"name":"me","shipId":100,"relation":0},
+            {"id":2,"name":"ally","shipId":200,"relation":1},
+            {"id":3,"name":"other","shipId":200,"relation":2}
+        ]}"#).unwrap();
+        let players = vec![
+            Player { id: 1, name: Some("me".into()), team: Some(1), ship: Some(100), account: Some(7_000_000_001), ..Default::default() },
+            Player { id: 2, name: Some("ally".into()), team: Some(1), ship: Some(200), account: Some(7_000_000_002), ..Default::default() },
+            Player { id: 3, name: Some("other".into()), team: Some(0), ship: Some(200), account: Some(7_000_000_003), ..Default::default() },
+            Player { id: 4, list: 2, ..Default::default() },
+        ];
+        let check = |players: &[Player]| matching_cn_seats(players, &players[0], &arena);
+        assert_eq!(check(&players).unwrap().len(), 3);
+        assert!(check(&players[..2]).is_none());
+        assert!(matching_cn_seats(&players, &players[1], &arena).is_none());
+        let other = &players[2];
+        for mismatch in [
+            Player { id: 9, ..other.clone() },
+            Player { name: Some("previous".into()), ..other.clone() },
+            Player { ship: Some(100), ..other.clone() },
+            Player { team: Some(1), ..other.clone() },
+            Player { account: None, ..other.clone() },
+            Player { account: Some(2_000_000_001), ..other.clone() },
+            Player { account: players[0].account, ..other.clone() },
+            Player { list: 1, ..other.clone() },
+        ] {
+            let mut bad = players.clone();
+            bad[2] = mismatch;
+            assert!(check(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn matching_cn_roster_event_key_human() {
+        use super::super::decoder::Player;
+        let mut arena = crate::arena::parse_arena_bytes(br#"{"matchGroup":"event","vehicles":[
+            {"id":1,"name":"me","shipId":100,"relation":0},
+            {"id":2,"name":"IDS_SNIPER","shipId":200,"relation":2}
+        ]}"#).unwrap();
+        let mut rows = vec![
+            Player { id: 1, name: Some("me".into()), team: Some(0), ship: Some(100), account: Some(7_000_000_001), ..Default::default() },
+            Player { id: 2, name: Some("IDS_SNIPER".into()), team: Some(1), ship: Some(200), account: Some(7_000_000_002), ..Default::default() },
+        ];
+        assert_eq!(matching_cn_seats(&rows, &rows[0], &arena).unwrap()["IDS_SNIPER"].human, rows[1].account);
+        rows[1].account = Some(2_000_000_001);
+        assert!(matching_cn_seats(&rows, &rows[0], &arena).is_none());
+        rows[1].account = Some(7_000_000_002);
+        arena.vehicles[1].name = ":Bot:".into();
+        rows[1].name = Some(":Bot:".into());
+        assert!(matching_cn_seats(&rows, &rows[0], &arena).is_none());
+        arena.vehicles[1].name = "IDS_SNIPER".into();
+        rows[1].name = Some("IDS_SNIPER".into());
+        arena.vehicles.push(crate::arena::Vehicle { id: 3, ..arena.vehicles[1].clone() });
+        rows.push(Player { id: 3, list: 1, account: Some(0), ..rows[1].clone() });
+        assert!(matching_cn_seats(&rows, &rows[0], &arena).is_none());
+    }
+
+    #[test]
+    #[ignore = "RADAR_MATCH_DIR: two CN 15.11 random battles as arena0/raw0, arena1/raw1; RADAR_MATCH_DEFS: definitions directory"]
+    fn matching_cn_roster_real() {
+        let dir = std::path::PathBuf::from(std::env::var_os("RADAR_MATCH_DIR").unwrap());
+        let defs = std::path::PathBuf::from(std::env::var_os("RADAR_MATCH_DEFS").unwrap());
+        for i in 0..2 {
+            let arena = crate::arena::parse_arena_bytes(&std::fs::read(dir.join(format!("arena{i}"))).unwrap()).unwrap();
+            let load = || super::super::Defs::load(&defs, arena.client_version_from_xml.as_deref().unwrap()).unwrap();
+            let raw = std::fs::read(dir.join(format!("raw{i}"))).unwrap();
+            let raw = &raw[..61_440];
+            let mut follower = Follower::new(Decoder::new(load()));
+            follower.feed(raw);
+            assert_eq!(matched_cn_accounts(&follower.decoder, &arena).unwrap().len(), 24);
+            assert_eq!(matched_cn_accounts_from_stream(load(), raw, &arena).unwrap().len(), 24);
+            assert_eq!(voted_accounts(load(), raw, &arena).len(), 24);
+            let other = std::fs::read(dir.join(format!("raw{}", 1 - i))).unwrap();
+            assert!(matched_cn_accounts_from_stream(load(), &other, &arena).is_none());
+            assert!(voted_accounts(load(), &other, &arena).is_empty());
+        }
+    }
 
     #[test]
     fn outcome_from_the_results_packet() {
@@ -739,6 +958,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn accounts_of_for_matches_anonymized_seats_by_entity_id() {
+        let vehicles = vec![
+            crate::arena::Vehicle { id: 671951361, name: "Player_002".into(), relation: 1, ship_id: "1".into() },
+            crate::arena::Vehicle { id: 537999365, name: "SelfName".into(), relation: 0, ship_id: "2".into() },
+            crate::arena::Vehicle { id: 538032522, name: ":Bot:".into(), relation: 2, ship_id: "3".into() },
+        ];
+        let players = vec![
+            super::super::decoder::Player { id: 671951361, name: Some("RealAlly".into()), account: Some(7_001_234_567), list: 0, ..Default::default() },
+            super::super::decoder::Player { id: 537999365, name: Some("SelfName".into()), account: Some(7_009_876_543), list: 0, ..Default::default() },
+            super::super::decoder::Player { id: 538032522, name: Some(":Bot:".into()), account: Some(0), list: 1, ..Default::default() },
+            // Stale/unmatched id falls back to its own roster name instead of hijacking any seat
+            super::super::decoder::Player { id: 999999999, name: Some("OtherBattle".into()), account: Some(7_005_555_555), list: 0, ..Default::default() },
+        ];
+        let got = accounts_of_for(&players, &vehicles);
+        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), has_bot: false }));
+        assert_eq!(got.get("SelfName"), Some(&RosterAccount { human: Some(7_009_876_543), has_bot: false }));
+        assert_eq!(got.get(":Bot:"), Some(&RosterAccount { human: None, has_bot: true }));
+        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), has_bot: false }));
+
+        // Duplicate vehicle ids (e.g. synthetic fixtures with id=0) safely fall back to name matching
+        let dup_vehicles = vec![
+            crate::arena::Vehicle { id: 0, name: "Player_000".into(), relation: 1, ship_id: "1".into() },
+            crate::arena::Vehicle { id: 0, name: "Player_001".into(), relation: 2, ship_id: "2".into() },
+        ];
+        let dup_players = vec![super::super::decoder::Player { id: 0, name: Some("RealName".into()), account: Some(7_001_111_111), list: 0, ..Default::default() }];
+        let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
+        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), has_bot: false }));
+        assert!(!dup_got.contains_key("Player_000"));
+    }
+
+    #[test]
+    fn accounts_of_for_blocks_name_fallback_onto_unique_id_seat() {
+        use super::super::decoder::Player;
+        let vehicles = vec![
+            crate::arena::Vehicle { id: 671951361, name: "Player_002".into(), relation: 1, ship_id: "1".into() },
+            crate::arena::Vehicle { id: 671951362, name: "Player_003".into(), relation: 2, ship_id: "2".into() },
+        ];
+        let players = vec![
+            // Unmatched bot with colliding seat name before real owner must not pollute has_bot
+            Player { id: 999999991, name: Some("Player_002".into()), account: Some(0), list: 1, ..Default::default() },
+            // Real owner of Player_002 matched by unique entity id
+            Player { id: 671951361, name: Some("RealAlly".into()), account: Some(7_001_234_567), list: 0, ..Default::default() },
+            // Unmatched human with colliding seat name after real owner must not overwrite human account
+            Player { id: 999999992, name: Some("Player_002".into()), account: Some(7_008_888_888), list: 0, ..Default::default() },
+            // Stale entry colliding with an unmatched unique-id seat must not poison it either
+            Player { id: 999999993, name: Some("Player_003".into()), account: Some(7_009_999_999), list: 0, ..Default::default() },
+            // Non-colliding unmatched player still falls back to its own roster name
+            Player { id: 999999994, name: Some("OtherBattle".into()), account: Some(7_005_555_555), list: 0, ..Default::default() },
+        ];
+        let got = accounts_of_for(&players, &vehicles);
+        assert_eq!(got.get("Player_002"), Some(&RosterAccount { human: Some(7_001_234_567), has_bot: false }));
+        assert!(!got.contains_key("Player_003"));
+        assert_eq!(got.get("OtherBattle"), Some(&RosterAccount { human: Some(7_005_555_555), has_bot: false }));
+
+        // Duplicate vehicle ids do not own names, so name fallback stays active for synthetic fixtures
+        let dup_vehicles = vec![
+            crate::arena::Vehicle { id: 0, name: "Player_000".into(), relation: 1, ship_id: "1".into() },
+            crate::arena::Vehicle { id: 0, name: "Player_001".into(), relation: 2, ship_id: "2".into() },
+        ];
+        let dup_players = vec![
+            Player { id: 0, name: Some("Player_000".into()), account: Some(7_002_222_222), list: 0, ..Default::default() },
+            Player { id: 0, name: Some("RealName".into()), account: Some(7_001_111_111), list: 0, ..Default::default() },
+        ];
+        let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
+        assert_eq!(dup_got.get("Player_000"), Some(&RosterAccount { human: Some(7_002_222_222), has_bot: false }));
+        assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), has_bot: false }));
+    }
+
+    #[test]
     fn accounts_of_never_overwrites_positive_id_with_non_positive() {
         let players = vec![
             super::super::decoder::Player { name: Some("IDS_BER_TR_1".into()), account: Some(123), ..Default::default() },
@@ -973,5 +1261,242 @@ pub(crate) mod tests {
         std::fs::write(&big_path, &big).unwrap();
         assert!(decode_file(&big_path, 512, MAX_STREAM).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn full_roster_defs() -> std::sync::Arc<super::super::Defs> {
+        std::sync::Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "version": "15_11_0",
+                "types": [{"k": "blob"}],
+                "entities": [{
+                    "name": "Avatar",
+                    "client": [],
+                    "internal": [],
+                    "base": [],
+                    "methods": [{
+                        "name": "onArenaStateReceived",
+                        "header": 0,
+                        "args": [[null, 0], [null, 0], [null, 0]]
+                    }]
+                }],
+                "hooks": {"onArenaStateReceived": [0, 1, 2]},
+                "players": {
+                    "player": {"0": "id", "1": "name", "2": "accountDBID", "3": "teamId", "4": "avatarId", "5": "shipParamsId"},
+                    "bot": {"0": "id", "1": "name", "2": "accountDBID", "3": "teamId", "4": "avatarId", "5": "shipParamsId"},
+                    "observer": {"0": "id", "1": "name", "2": "accountDBID"}
+                }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn push_pkt(out: &mut Vec<u8>, kind: u32, payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    fn push_roster_packet(out: &mut Vec<u8>, avatar_id: u32, entries: &[(i64, &str, i64, i64, i64, i64)]) {
+        let mut pkl = vec![b'('];
+        for &(id, name, acc, team, ava, ship) in entries {
+            pkl.push(b'(');
+            for (k, v) in [(0, id), (2, acc), (3, team), (4, ava), (5, ship)] {
+                pkl.extend_from_slice(format!("I{k}\nI{v}\n").as_bytes());
+                pkl.push(0x86);
+            }
+            pkl.extend_from_slice(b"I1\nU");
+            pkl.push(name.len() as u8);
+            pkl.extend_from_slice(name.as_bytes());
+            pkl.push(0x86);
+            pkl.push(b'l');
+        }
+        pkl.extend_from_slice(b"l.");
+        let empty = b"(l.";
+        let mut args = Vec::new();
+        for blob in [pkl.as_slice(), empty.as_slice(), empty.as_slice()] {
+            if blob.len() < 0xff {
+                args.push(blob.len() as u8);
+            } else {
+                args.push(0xff);
+                let n = blob.len();
+                args.extend_from_slice(&[n as u8, (n >> 8) as u8, (n >> 16) as u8]);
+            }
+            args.extend_from_slice(blob);
+        }
+        let mut call = Vec::new();
+        call.extend_from_slice(&avatar_id.to_le_bytes());
+        call.extend_from_slice(&0u32.to_le_bytes());
+        call.extend_from_slice(&(args.len() as u32).to_le_bytes());
+        call.extend_from_slice(&args);
+        push_pkt(out, 0x8, &call);
+    }
+
+    fn push_avatar_create(out: &mut Vec<u8>, avatar_id: i32) {
+        let mut create = Vec::new();
+        create.extend_from_slice(&avatar_id.to_le_bytes());
+        create.extend_from_slice(&1i16.to_le_bytes());
+        create.extend_from_slice(&[0u8; 32]);
+        create.extend_from_slice(&1u32.to_le_bytes());
+        create.push(0u8);
+        push_pkt(out, 0x5, &create);
+    }
+
+    fn push_base_player(out: &mut Vec<u8>, avatar_id: i32) {
+        let mut base = Vec::new();
+        base.extend_from_slice(&avatar_id.to_le_bytes());
+        base.extend_from_slice(&1i16.to_le_bytes());
+        base.extend_from_slice(&0u32.to_le_bytes());
+        push_pkt(out, 0x0, &base);
+    }
+
+    #[test]
+    fn streamer_mode_aliases_match_cn_wg_cw_and_voted_accounts() {
+        use super::super::decoder::Player;
+        let defs = full_roster_defs();
+
+        // 1. CN matching_seats under StreamerMode: preserves entity/ship/relation/me/region/uniqueness proofs
+        let cn_arena = crate::arena::parse_arena_bytes(br#"{"playerName":"me","vehicles":[
+            {"id":1,"name":"me","shipId":100,"relation":0},
+            {"id":2,"name":"Player_001","shipId":200,"relation":1},
+            {"id":3,"name":"Player_002","shipId":300,"relation":2}
+        ]}"#).unwrap();
+        let cn_players = vec![
+            Player { id: 1, name: Some("me".into()), team: Some(1), ship: Some(100), account: Some(7_000_000_001), ..Default::default() },
+            Player { id: 2, name: Some("RealAlly".into()), team: Some(1), ship: Some(200), account: Some(7_000_000_002), ..Default::default() },
+            Player { id: 3, name: Some("RealEnemy".into()), team: Some(0), ship: Some(300), account: Some(7_000_000_003), ..Default::default() },
+        ];
+        let got = matching_cn_seats(&cn_players, &cn_players[0], &cn_arena).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got["me"].human, Some(7_000_000_001));
+        assert_eq!(got["Player_001"].human, Some(7_000_000_002));
+        assert_eq!(got["Player_002"].human, Some(7_000_000_003));
+        assert!(!got.contains_key("RealAlly") && !got.contains_key("RealEnemy"));
+
+        // Self anonymized (exclude.ownName = false): playerName matching raw roster name still passes; wrong playerName fails
+        let mut self_anon = cn_arena.clone();
+        self_anon.vehicles[0].name = "Player_000".into();
+        let got_self = matching_cn_seats(&cn_players, &cn_players[0], &self_anon).unwrap();
+        assert_eq!(got_self["Player_000"].human, Some(7_000_000_001));
+        self_anon.player_name = Some("WrongSelf".into());
+        assert!(matching_cn_seats(&cn_players, &cn_players[0], &self_anon).is_none());
+
+        // Proofs remain strict: wrong id/ship/team/region/dup account/missing name/dup alias/non-alias mismatch all fail
+        let enemy = &cn_players[2];
+        for bad_enemy in [
+            Player { id: 99, ..enemy.clone() },
+            Player { ship: Some(999), ..enemy.clone() },
+            Player { team: Some(1), ..enemy.clone() },
+            Player { account: Some(2_000_000_003), ..enemy.clone() },
+            Player { account: cn_players[0].account, ..enemy.clone() },
+            Player { name: None, ..enemy.clone() },
+            Player { list: 1, ..enemy.clone() },
+        ] {
+            let mut bad = cn_players.clone();
+            bad[2] = bad_enemy;
+            assert!(matching_cn_seats(&bad, &bad[0], &cn_arena).is_none());
+        }
+        let mut dup_alias = cn_arena.clone();
+        dup_alias.vehicles[2].name = "Player_001".into();
+        assert!(matching_cn_seats(&cn_players, &cn_players[0], &dup_alias).is_none());
+        let mut non_alias = cn_arena.clone();
+        non_alias.vehicles[2].name = "Player_02".into();
+        assert!(matching_cn_seats(&cn_players, &cn_players[0], &non_alias).is_none());
+
+        // 2. WG CW (mixed Asia/EU/NA) under StreamerMode
+        let cw_arena = crate::arena::parse_arena_bytes(br#"{"matchGroup":"clan","playerName":"me","vehicles":[
+            {"id":1,"name":"me","shipId":100,"relation":0},
+            {"id":2,"name":"Player_001","shipId":200,"relation":1},
+            {"id":3,"name":"Player_002","shipId":300,"relation":2}
+        ]}"#).unwrap();
+        let mut cw_stream = Vec::new();
+        push_base_player(&mut cw_stream, 10);
+        push_avatar_create(&mut cw_stream, 10);
+        push_roster_packet(&mut cw_stream, 10, &[
+            (1, "me", 2_000_000_001, 0, 10, 100),
+            (2, "EuMate", 500_000_002, 0, 11, 200),
+            (3, "NaFoe", 1_000_000_003, 1, 12, 300),
+        ]);
+        let cw_got = matched_wg_clan_accounts_shared(defs.clone(), &cw_stream, &cw_arena).unwrap();
+        assert_eq!(cw_got["me"].human, Some(2_000_000_001));
+        assert_eq!(cw_got["Player_001"].human, Some(500_000_002));
+        assert_eq!(cw_got["Player_002"].human, Some(1_000_000_003));
+        assert_eq!(voted_accounts_shared(defs.clone(), &cw_stream, &cw_arena), cw_got);
+
+        // 3. WG non-CW voted_accounts_shared keys anonymized seats by v.name (not real name)
+        let wg_arena = crate::arena::parse_arena_bytes(br#"{"matchGroup":"pvp","playerName":"me","vehicles":[
+            {"id":1,"name":"me","shipId":100,"relation":0},
+            {"id":2,"name":"Player_001","shipId":200,"relation":1},
+            {"id":3,"name":"Player_002","shipId":300,"relation":2}
+        ]}"#).unwrap();
+        let mut wg_stream = Vec::new();
+        push_base_player(&mut wg_stream, 10);
+        push_avatar_create(&mut wg_stream, 10);
+        push_roster_packet(&mut wg_stream, 10, &[
+            (1, "me", 2_000_000_001, 0, 10, 100),
+            (2, "RealAsiaAlly", 2_000_000_002, 0, 11, 200),
+            (3, "RealAsiaFoe", 2_000_000_003, 1, 12, 300),
+        ]);
+        let voted = voted_accounts_shared(defs, &wg_stream, &wg_arena);
+        assert_eq!(voted["me"].human, Some(2_000_000_001));
+        assert_eq!(voted["Player_001"].human, Some(2_000_000_002));
+        assert_eq!(voted["Player_002"].human, Some(2_000_000_003));
+        assert!(!voted.contains_key("RealAsiaAlly") && !voted.contains_key("RealAsiaFoe"));
+    }
+
+    #[test]
+    fn roster_decoder_survives_early_partial_cn_packet_and_late_base_player_create() {
+        let defs = full_roster_defs();
+        let vehicles: Vec<String> = (1..=24)
+            .map(|i| {
+                let rel = if i == 1 { 0 } else if i <= 12 { 1 } else { 2 };
+                let name = if i == 1 { "me".to_string() } else { format!("Player_{:03}", i - 1) };
+                format!(r#"{{"id":{i},"name":"{name}","shipId":{},"relation":{rel}}}"#, 1000 + i)
+            })
+            .collect();
+        let arena = crate::arena::parse_arena_bytes(format!(r#"{{"playerName":"me","vehicles":[{}]}}"#, vehicles.join(",")).as_bytes()).unwrap();
+        let real_names: Vec<String> = (1..=24).map(|i| if i == 1 { "me".into() } else { format!("CnUser{i}") }).collect();
+        let all_rows: Vec<(i64, &str, i64, i64, i64, i64)> = (1..=24)
+            .map(|i| (i as i64, real_names[i - 1].as_str(), 7_000_000_000 + i as i64, i64::from(i > 12), 100 + i as i64, 1000 + i as i64))
+            .collect();
+
+        // 1. Early 2-player partial CN packet (already with positive CN accountDBIDs) before the full 24-player packet
+        let mut partial_first = Vec::new();
+        push_base_player(&mut partial_first, 101);
+        push_avatar_create(&mut partial_first, 101);
+        push_roster_packet(&mut partial_first, 101, &all_rows[..2]);
+        push_roster_packet(&mut partial_first, 101, &all_rows);
+        let cn = matched_cn_accounts_shared(defs.clone(), &partial_first, &arena).unwrap();
+        assert_eq!(cn.len(), 24);
+        assert_eq!(cn["me"].human, Some(7_000_000_001));
+        assert_eq!(cn["Player_023"].human, Some(7_000_000_024));
+        assert_eq!(voted_accounts_shared(defs.clone(), &partial_first, &arena).len(), 24);
+        assert_eq!(accounts_for_shared(defs.clone(), &partial_first, &arena.vehicles).len(), 24);
+
+        // 2. Full roster arrives BEFORE 0x0 BasePlayerCreate sets decoder.me()
+        let mut late_base = Vec::new();
+        push_avatar_create(&mut late_base, 101);
+        push_roster_packet(&mut late_base, 101, &all_rows);
+        push_base_player(&mut late_base, 101);
+        let cn_late = matched_cn_accounts_shared(defs.clone(), &late_base, &arena).unwrap();
+        assert_eq!(cn_late.len(), 24);
+        assert_eq!(voted_accounts_shared(defs.clone(), &late_base, &arena).len(), 24);
+
+        // 3. WG CW roster arriving BEFORE 0x0 BasePlayerCreate
+        let cw_arena = crate::arena::parse_arena_bytes(br#"{"matchGroup":"clan","playerName":"me","vehicles":[
+            {"id":1,"name":"me","shipId":101,"relation":0},
+            {"id":2,"name":"Player_001","shipId":102,"relation":1},
+            {"id":3,"name":"Player_002","shipId":103,"relation":2}
+        ]}"#).unwrap();
+        let mut cw_late = Vec::new();
+        push_avatar_create(&mut cw_late, 101);
+        push_roster_packet(&mut cw_late, 101, &[
+            (1, "me", 2_000_000_001, 0, 101, 101),
+            (2, "AllyReal", 2_000_000_002, 0, 102, 102),
+            (3, "EuFoe", 500_000_003, 1, 103, 103),
+        ]);
+        push_base_player(&mut cw_late, 101);
+        let cw = matched_wg_clan_accounts_shared(defs, &cw_late, &cw_arena).unwrap();
+        assert_eq!(cw["Player_002"].human, Some(500_000_003));
     }
 }

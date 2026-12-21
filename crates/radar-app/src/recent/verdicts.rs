@@ -94,8 +94,9 @@ pub fn day_tip(key: &str) -> String {
 pub fn reason(b: &Brief) -> String {
     let x = |v: Option<f64>| format!("{:.1}", v.unwrap_or(0.0));
     let at = |s: Option<f64>| s.map_or("–".into(), mmss);
-    // without the team size (older answers) nobody is in the last four
-    let last = b.team_n.is_some_and(|n| b.rank as i64 >= n as i64 - 3);
+    // without the team size (older answers) nobody is in the last ranks
+    let last = b.team_n.is_some_and(|n| radar_core::recent::verdict::is_bottom(&b.mode, b.rank as usize, n as usize));
+    let bottom_n = b.team_n.map_or(4, |n| radar_core::recent::verdict::bottom_count(&b.mode, n as usize));
     let pair = |p: Option<[u32; 2]>, i: usize| p.map_or("–".into(), |p| p[i].to_string());
     let (rank, life) = (b.rank, mmss(b.life));
     match b.v.as_str() {
@@ -109,7 +110,11 @@ pub fn reason(b: &Brief) -> String {
         "feast" if rank <= 3 => format!("赢了，队内经验打到第 {rank}。"),
         "feast" if b.dr.is_some_and(|d| d >= 1.5) => format!("赢了，伤害打到同船平均 {} 倍。", x(b.dr)),
         "feast" => format!("赢了，带走 {} 条船。", b.kills),
-        "carried" if last => format!("赢了，裸经验排第 {rank}（倒数四名），躺赢。"),
+        "carried" if last => match bottom_n {
+            2 => format!("赢了，裸经验排第 {rank}（倒数两名），躺赢。"),
+            4 => format!("赢了，裸经验排第 {rank}（倒数四名），躺赢。"),
+            n => format!("赢了，裸经验排第 {rank}（倒数 {n} 名），躺赢。"),
+        },
         "carried" if b.dr.is_some() => format!("赢了，但伤害才同船平均 {} 倍。", x(b.dr)),
         "carried" => "赢了，躺赢。".into(),
         "easy" if b.wo.is_some_and(|w| w >= 0.7) => format!("赢了，分房优劣 {}，开局就顺风。", lean(b.wo)),
@@ -123,7 +128,11 @@ pub fn reason(b: &Brief) -> String {
         "blame" => "输了，这局背了战犯，比同水平沉得早很多、没打出作用。".into(),
         "steamrolled" => format!("输了，{} 速崩，剩 {} 比 {}。", at(b.duration), pair(b.left, 0), pair(b.left, 1)),
         "collapse" => format!("输了，前 7 分钟我方沉了 {} 条，敌方只沉 {} 条。", pair(b.lost7, 0), pair(b.lost7, 1)),
-        "fed" if last => format!("输了，队内经验排第 {rank}，掉到倒数四名了。"),
+        "fed" if last => match bottom_n {
+            2 => format!("输了，队内经验排第 {rank}，掉到倒数两名了。"),
+            4 => format!("输了，队内经验排第 {rank}，掉到倒数四名了。"),
+            n => format!("输了，队内经验排第 {rank}，掉到倒数 {n} 名了。"),
+        },
         "fed" if b.dr.is_some() => format!("输了，伤害才打到同船平均 {} 倍。", x(b.dr)),
         "fed" => "输了，没打出作用。".into(),
         "rigged" => format!("输了，开局分房优劣才 {}。", lean(b.wo)),

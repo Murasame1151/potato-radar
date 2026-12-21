@@ -162,6 +162,7 @@ pub fn sound(stats: &Stats) -> bool {
             && d.div2_wins <= d.div2_battles
             && d.div3_wins <= d.div3_battles
             && d.rank_wins <= d.rank_battles
+            && d.rank_damage.is_none_or(|dmg| dmg <= d.rank_battles.saturating_mul(MOST_DAMAGE))
             && d.club_wins <= d.club_battles
     });
     sums_fit(&sum, &a.pvp)
@@ -274,7 +275,16 @@ pub fn compare(old: &Account, new: &Account, secs: u64) -> Verdict {
                     && n.div2_wins - o.div2_wins <= n.div2_battles - o.div2_battles
                     && n.div3_wins - o.div3_wins <= n.div3_battles - o.div3_battles
             };
-            o.has_pvp == n.has_pvp && o.created_at == n.created_at && pvp && others_grew(&oo, &no)
+            let d_rank = n.rank_battles.saturating_sub(o.rank_battles);
+            let rank_dmg_ok = match (o.rank_damage, n.rank_damage) {
+                (Some(od), Some(nd)) => nd >= od && nd - od <= d_rank.saturating_mul(MOST_DAMAGE),
+                // Like base_xp: only before the first ranked battle is a missing rank_damage known to be zero.
+                (None, Some(nd)) if o.rank_battles == 0 => nd <= n.rank_battles.saturating_mul(MOST_DAMAGE),
+                (Some(0), None) if o.rank_battles == 0 && n.rank_battles == 0 => true,
+                (None, None) => true,
+                _ => false,
+            };
+            o.has_pvp == n.has_pvp && o.created_at == n.created_at && pvp && others_grew(&oo, &no) && rank_dmg_ok
         }
         (None, None) => true,
         _ => false,
@@ -975,5 +985,71 @@ mod tests {
         assert!(last_battle_sound(None, now));
         assert!(last_battle_sound(Some(now + LAST_BATTLE_SLACK), now));
         assert!(!last_battle_sound(Some(now + LAST_BATTLE_SLACK + 1), now));
+    }
+
+    #[test]
+    fn rank_damage_increase_is_bounded_by_rank_battles_played() {
+        let mut old = account(100, 50, 5_000_000);
+        old.deep.as_mut().unwrap().rank_battles = 10;
+        old.deep.as_mut().unwrap().rank_damage = Some(500_000);
+
+        // 0 ranked battles played -> >0 rank_damage increase contradicts
+        let mut zero_battles_dmg = old.clone();
+        zero_battles_dmg.deep.as_mut().unwrap().rank_damage = Some(500_001);
+        assert_eq!(compare(&old, &zero_battles_dmg, 600), Verdict::Contradicts);
+
+        // 1 ranked battle played -> >700_000 rank_damage increase contradicts even if secs allows 3+ battles
+        let mut one_battle_huge = old.clone();
+        one_battle_huge.deep.as_mut().unwrap().rank_battles = 11;
+        one_battle_huge.deep.as_mut().unwrap().rank_damage = Some(500_000 + MOST_DAMAGE + 1);
+        assert_eq!(compare(&old, &one_battle_huge, 600), Verdict::Contradicts);
+
+        // 1 ranked battle played -> <=700_000 rank_damage increase is accepted
+        let mut one_battle_ok = old.clone();
+        one_battle_ok.deep.as_mut().unwrap().rank_battles = 11;
+        one_battle_ok.deep.as_mut().unwrap().rank_damage = Some(500_000 + 250_000);
+        assert_eq!(compare(&old, &one_battle_ok, 600), Verdict::Same);
+    }
+
+    #[test]
+    fn only_a_zero_ranked_baseline_can_gain_missing_rank_damage() {
+        let with_rank = |pvp_battles: u64, rank_battles: u64, rank_damage: Option<u64>| {
+            let mut a = account(pvp_battles, pvp_battles / 2, pvp_battles * 50_000);
+            let d = a.deep.as_mut().unwrap();
+            d.rank_battles = rank_battles;
+            d.rank_damage = rank_damage;
+            a
+        };
+
+        // (None, Some) with o.rank_battles == 0: allowed up to n.rank_battles * MOST_DAMAGE
+        let zero_none = with_rank(100, 0, None);
+        assert_eq!(compare(&zero_none, &with_rank(100, 0, Some(0)), 600), Verdict::Same);
+        assert_eq!(compare(&zero_none, &with_rank(100, 0, Some(1)), 600), Verdict::Contradicts);
+        assert_eq!(compare(&zero_none, &with_rank(100, 1, Some(120_000)), 600), Verdict::Same);
+        assert_eq!(compare(&zero_none, &with_rank(100, 1, Some(MOST_DAMAGE)), 600), Verdict::Same);
+        assert_eq!(compare(&zero_none, &with_rank(100, 1, Some(MOST_DAMAGE + 1)), 600), Verdict::Contradicts);
+
+        // (None, Some) with o.rank_battles > 0: contradicts (prevents forging against pre-v0.1.16 None)
+        let old_none = with_rank(100, 10, None);
+        assert_eq!(compare(&old_none, &with_rank(100, 10, Some(500_000)), 600), Verdict::Contradicts);
+        assert_eq!(compare(&old_none, &with_rank(100, 11, Some(11 * MOST_DAMAGE)), 600), Verdict::Contradicts);
+        assert_eq!(compare(&old_none, &with_rank(100, 10, Some(0)), 600), Verdict::Contradicts);
+
+        // (Some, None): allowed only when both readings have 0 ranked battles and 0 damage (symmetric with (None, Some(0)))
+        let old_some = with_rank(100, 10, Some(500_000));
+        assert_eq!(compare(&old_some, &with_rank(100, 10, None), 600), Verdict::Contradicts);
+        assert_eq!(compare(&old_some, &with_rank(100, 11, None), 600), Verdict::Contradicts);
+        assert_eq!(compare(&with_rank(100, 0, Some(0)), &zero_none, 600), Verdict::Same);
+        assert_eq!(compare(&with_rank(100, 0, Some(0)), &with_rank(100, 1, None), 600), Verdict::Contradicts);
+        assert_eq!(compare(&with_rank(100, 0, Some(1)), &zero_none, 600), Verdict::Contradicts);
+
+        // (None, None): accepted across zero and non-zero ranked baselines
+        assert_eq!(compare(&zero_none, &with_rank(100, 0, None), 600), Verdict::Same);
+        assert_eq!(compare(&old_none, &with_rank(100, 11, None), 600), Verdict::Same);
+        assert_eq!(compare(&old_none, &with_rank(101, 11, None), 600), Verdict::Later);
+
+        // compare_at rejects both directions when one side omits rank_damage on a non-zero ranked account
+        assert_eq!(compare_at(&old_some, 1_000, &old_none, 1_060), Verdict::Contradicts);
+        assert_eq!(compare_at(&old_none, 1_000, &old_some, 1_060), Verdict::Contradicts);
     }
 }

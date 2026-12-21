@@ -89,6 +89,8 @@ pub struct Brief {
     pub pmin: Option<f64>,
     pub pmax: Option<f64>,
     pub v: &'static str,
+    #[serde(skip_serializing_if = "is_pvp")]
+    pub mode: String,
     pub div: u8,
     pub alive: bool,
     pub life: f64,
@@ -105,6 +107,10 @@ pub struct Brief {
     pub xpw: f64,
     /// Damage over the ship's expected damage; `None` without expected values.
     pub dr: Option<f64>,
+}
+
+fn is_pvp(mode: &str) -> bool {
+    mode.is_empty() || mode == "pvp"
 }
 
 /// Days since 1970-01-01 of a civil date (Howard Hinnant's `days_from_civil`).
@@ -314,6 +320,7 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         pmin: b.log.pmin,
         pmax: b.log.pmax,
         v: if clan { "" } else { v },
+        mode: b.mode.clone(),
         div: b.div,
         alive: b.alive,
         life: b.life,

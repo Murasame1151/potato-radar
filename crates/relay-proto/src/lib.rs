@@ -41,6 +41,16 @@ pub fn region_code(region: &str) -> Option<u8> {
     REGIONS.iter().position(|r| *r == region).map(|i| i as u8)
 }
 
+/// WG realms which can face each other in clan battles.
+pub fn wg_realm(id: u64) -> Option<&'static str> {
+    match id {
+        500_000_000..=999_999_999 => Some("eu"),
+        1_000_000_000..=1_999_999_999 => Some("na"),
+        2_000_000_000..=6_999_999_999 => Some("asia"),
+        _ => None,
+    }
+}
+
 /// One player's stats: vortex `/{id}/` and `/{id}/ships/pvp/` (no ships when hidden).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
@@ -73,6 +83,12 @@ pub const HEARD_MS: u64 = 3_000;
 pub const TASK_GAP: u64 = 60;
 /// Minimum interval between urgent requests from the same key: 15 minutes (4 an hour at most).
 pub const URGENT_WINDOW: u64 = 15 * 60;
+/// Shorter urgent window for Lesta (`ru`), where Singapore proxies initial fetches (`ru_assist`).
+pub const URGENT_WINDOW_RU: u64 = 2 * 60;
+
+pub fn urgent_window(region: &str) -> u64 {
+    if region == "ru" { URGENT_WINDOW_RU } else { URGENT_WINDOW }
+}
 /// How long `POST /v1/urgent` waits for a worker (or the server itself) to answer before returning what arrived.
 pub const URGENT_WAIT_SECS: u64 = 20;
 

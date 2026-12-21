@@ -572,7 +572,28 @@ fn render_help_and_feedback() {
             shoot_exact(&format!("help-{tag}-{w:.0}-sent"), &sent_d, base);
             let quota_d = Lists { feedback: Some(FeedbackView { open: true, draft: sample_draft, remaining: 0, status: &quota }), ..Lists::default() };
             shoot_exact(&format!("help-{tag}-{w:.0}-quota"), &quota_d, base);
+            shoot_exact(&format!("help-{tag}-{w:.0}-sponsor"), &Lists::default(), View { help_tab: HelpTab::Sponsor, ..base });
         }
+    }
+    let max_faq = super::help::FAQ.len().saturating_sub(1);
+    for (name, w, h, idx) in [
+        ("help-zh-720-faq0", 720.0, 1800.0, 0),
+        ("help-zh-1060-faq0", 1060.0, 1800.0, 0),
+        ("help-zh-1060-faq1", 1060.0, 1200.0, 1),
+        ("help-zh-720-faq4", 720.0, 1600.0, 4),
+        ("help-zh-720-faq5", 720.0, 1400.0, 5),
+    ] {
+        let target = idx.min(max_faq);
+        let faq_v = View {
+            size: (w, h),
+            scale: 1.0,
+            tab: Tab::Help,
+            help_cat: super::help::cat_of(target),
+            help: Some(target),
+            prefs: Prefs { lang: Lang::Zh, share_asked: true, ..Prefs::default() },
+            ..Default::default()
+        };
+        shoot_exact(name, &Lists::default(), faq_v);
     }
     crate::lang::set(Lang::Zh);
 }

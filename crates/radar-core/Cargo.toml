@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+hyper-util = { version = "0.1", features = ["client-proxy"] }
 regex.workspace = true
 futures = "0.3"
 winreg = "0.55"
@@ -24,6 +25,7 @@ gamecenter-locate = "=0.1.0"
 # a finished replay is the live packet stream under Blowfish and zlib (live/replay.rs)
 blowfish = "0.9"
 flate2 = "1"
+zstd = "0.13"
 # seal.rs: what a stake takes of a logged line
 sha2 = "0.10"
 radar-seal-sys = { path = "../radar-seal-sys" }

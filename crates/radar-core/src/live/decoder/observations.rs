@@ -104,7 +104,11 @@ pub(super) struct Trace {
 
 impl Decoder {
     /// Enable before feeding any packets, only for battles being logged.
+    /// Idempotent when already active so live inference and logging share one trace.
     pub fn enable_research(&mut self) {
+        if self.research.is_some() {
+            return;
+        }
         self.research = Some(Box::new(Trace {
             channels: quality::Channels::infer(&self.defs),
             lesta26: self.defs.version == "26_12_0",
@@ -162,9 +166,11 @@ macro_rules! row {
     };
 }
 
+mod joint_export;
 mod ordnance;
 mod properties;
 mod quality;
+pub use joint_export::{JointCursor, JointWatermark};
 use properties::Buff;
 
 impl Trace {

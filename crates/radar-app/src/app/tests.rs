@@ -2,6 +2,87 @@ use super::*;
 use crate::view::tests::{Flat, answer, logged, replayed};
 use std::time::Duration;
 
+/// Run alone with an isolated LOCALAPPDATA and RADAR_TEST_APP pointing at a built radar-app.
+#[test]
+#[ignore = "starts two real serve processes in succession"]
+fn auto_port_follows_the_live_child_and_forgets_the_stopped_one() {
+    use std::time::Instant;
+    let source = std::env::var_os("RADAR_TEST_APP").expect("RADAR_TEST_APP");
+    let game = std::env::temp_dir().join(format!("radar-auto-port-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+    std::fs::create_dir(&game).unwrap();
+    let app = game.join("radar-app.exe");
+    std::fs::copy(source, &app).unwrap();
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crate::stop();
+        }
+    }
+    let _stop = Stop;
+    for explicit_zero in [false, true] {
+        let mut cmd = std::process::Command::new(&app);
+        cmd.env("LOCALAPPDATA", &game).arg("serve").arg("--game").arg(&game).args(["--region", "ASIA"]);
+        if explicit_zero {
+            cmd.args(["--port", "0"]);
+        }
+        let child = crate::launch(&mut cmd).unwrap();
+        *crate::SERVER.lock().unwrap() = Some(crate::Server {
+            child: Some(child), port: 0, game: Some(game.clone()), prefs: Prefs::default(), since: Instant::now(), fails: 0, due: None,
+        });
+        let since = Instant::now();
+        while crate::server_port(0).is_none() {
+            assert!(since.elapsed() < Duration::from_secs(15) && crate::running(), "no port from child");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let port = crate::server_port(0).unwrap();
+        assert_ne!(port, 0);
+        assert_eq!(crate::server_port(port), Some(port));
+        // Hold the report back until the single history request is already in flight.
+        let delayed = Arc::new(std::sync::OnceLock::new());
+        crate::SERVER.lock().unwrap().as_mut().unwrap().child.as_mut().unwrap().bound = delayed.clone();
+        let mut r = radar(800.0);
+        r.click(Hit::Figs);
+        r.click(Hit::Figs);
+        assert!(r.take_layout_port().is_none());
+        assert_eq!(crate::port_with_wait(0, Duration::from_millis(1)), None);
+        let (sent, history) = channel();
+        std::thread::spawn(move || sent.send(ask(0, "GET /history")).unwrap());
+        assert!(matches!(history.recv_timeout(Duration::from_millis(150)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "history click was lost before the port report");
+        crate::report_port(&delayed, port);
+        assert!(history.recv_timeout(Duration::from_secs(5)).unwrap().is_some());
+        assert_eq!(r.take_layout_port(), Some(port));
+        assert_eq!(r.take_layout_port(), None);
+        assert!(ask(0, "GET /layout").is_some_and(|page| page.contains("<html")));
+        assert!(ask(0, "GET /history").is_some());
+        if !explicit_zero {
+            // An abruptly closed parent does not get to call stop(). Its pipe still closes.
+            drop(crate::SERVER.lock().unwrap().as_mut().unwrap().child.as_mut().unwrap().process.stdin.take());
+            let since = Instant::now();
+            while crate::running() && since.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert!(!crate::running(), "orphaned backend would keep the data directory locked");
+            assert_eq!(crate::server_port(0), None);
+        }
+        crate::stop();
+        assert_eq!(crate::server_port(0), None);
+    }
+}
+
+#[test]
+fn auto_port_layout_click_expires_and_is_cancelled_on_navigation() {
+    let mut r = radar(800.0);
+    let launch = crate::STARTS.load(Ordering::Acquire);
+    r.port = 12345;
+    r.layout_pending = Some((launch, r.now));
+    assert!(r.take_layout_port().is_none() && r.layout_pending.is_none());
+    r.layout_pending = Some((launch.wrapping_add(1), r.now + 1.0));
+    assert!(r.take_layout_port().is_none() && r.layout_pending.is_none());
+    r.layout_pending = Some((launch, r.now + 1.0));
+    r.go(Tab::History);
+    assert!(r.layout_pending.is_none());
+}
+
 #[test]
 fn the_friends_mod_goes_to_the_install_found_as_well_as_one_picked() {
     // the install found, none picked by hand (2026-12-17: the test exe skipped it, `chosen` being none)
@@ -56,6 +137,35 @@ fn the_friends_mod_goes_to_the_install_found_as_well_as_one_picked() {
     drop(held);
     r.press(Hit::DropMod);
     assert!(!ours.exists() && !r.view.prefs.streamer && !r.lists().mod_in && !r.lists().drop_failed && r.found.is_empty());
+}
+
+#[test]
+fn lesta_install_disables_streamer_mode_and_contacts_import() {
+    use radar_core::streamer::Link;
+    let game = std::env::temp_dir().join(format!("potato-radar-lesta-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&game);
+    std::fs::create_dir_all(game.join("bin").join("8873943")).unwrap();
+    std::fs::create_dir_all(game.join("replays")).unwrap();
+    std::fs::write(game.join("replays").join("temp.korablireplay"), b"").unwrap();
+    let ours = game.join(r"bin\8873943\res_mods\PnFMods\PotatoRadarFriends");
+    let mut r = radar(1600.0);
+    r.games = vec![Found { path: game.clone(), source: Source::Manual, played: None }];
+    r.word_games();
+    // Previously enabled streamer mode turns off automatically on switching to a Lesta install
+    r.view.prefs.streamer = true;
+    r.friends_mod();
+    assert!(!r.view.prefs.streamer && !ours.exists() && r.lists().friends == Some(Link::Unsupported));
+    // Ticking 主播模式 stays off without opening the install dialog
+    r.go(Tab::Settings);
+    r.settle();
+    r.press(Hit::Toggle(Toggle::Streamer));
+    assert!(!r.view.prefs.streamer && r.view.mod_ask.is_none() && !ours.exists() && r.lists().friends == Some(Link::Unsupported));
+    // 小本本 导入好友分组 says unsupported without opening the install dialog
+    r.go(Tab::Notebook);
+    r.settle();
+    r.press(Hit::Contacts);
+    assert!(r.view.mod_ask.is_none() && r.contacts.contains("莱服") && !ours.exists());
+    let _ = std::fs::remove_dir_all(&game);
 }
 
 #[test]
@@ -783,22 +893,29 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.click(Hit::Player(true, 0)); // closed and opened again: still on its way, not asked twice
     r.click(Hit::Player(true, 0));
     assert_eq!(r.asking.len(), 1);
-    let recent = crate::battle::Recent { battles: 12.0, win_rate: 58.3, avg_damage: 61_000.0 };
-    tell.send(News::Seven("2001".into(), Some(Some(recent)))).unwrap();
+    let recent = crate::battle::Recent { battles: 12.0, win_rate: 58.3, avg_damage: 61_000.0, ..Default::default() };
+    tell.send(News::Seven("2001".into(), Some(Some(recent)), None, None)).unwrap();
     r.woken();
     assert!(r.asking.is_empty() && !first(&r).waits("seven") && first(&r).recent.as_ref().unwrap().battles == 12.0);
-    tell.send(News::Update(b.clone())).unwrap(); // the server's rows come without it
+    tell.send(News::Update(r.live_starts(), b.clone())).unwrap(); // the server's rows come without it
     r.woken();
     assert_eq!(first(&r).recent.unwrap().battles, 12.0);
     // a failed ask keeps nothing; the next battle asks again
-    tell.send(News::Seven("2002".into(), None)).unwrap();
-    tell.send(News::Battle(b, Vec::new())).unwrap();
+    tell.send(News::Seven("2002".into(), None, None, None)).unwrap();
+    tell.send(News::Battle(r.live_starts(), b.clone(), Vec::new())).unwrap();
     r.woken();
     assert!(r.sevens.is_empty() && first(&r).recent.is_none());
-    // 近7天 off: nothing is asked
+    // 近7天 off: nothing is asked for recent, and ship-only response never poisons sevens
     r.view.prefs.yuyuko = false;
     r.click(Hit::Player(true, 0));
     assert!(r.asking.is_empty());
+    tell.send(News::Seven("2001".into(), None, Some(b.enemies.players[0].ship.id.clone()), Some(crate::battle::ShipModes::default()))).unwrap();
+    r.woken();
+    assert!(!r.sevens.contains_key("2001"), "ship-only response must not insert None into sevens");
+    r.view.prefs.yuyuko = true;
+    r.click(Hit::Player(true, 0)); // closes
+    r.click(Hit::Player(true, 0)); // re-opens
+    assert!(r.asking.contains("2001"));
 }
 
 /// 玩家备注: a chip of the opened player ticks and unticks its tag, and what the box sends back is kept, by account.
@@ -929,6 +1046,58 @@ fn the_personal_correction_is_ticked_once_for_a_file_from_before() {
     assert!(!read(&serde_json::to_string(&off).unwrap()).prefs.personal);
     // a first start: on
     assert!(Saved::default().upgraded().prefs.personal);
+}
+
+#[test]
+fn ape_default_migration_runs_once_and_preserves_custom_layout() {
+    use crate::view::{Band, Fig};
+    // fresh install defaults to 海猴式 with divisions grouped (`ape: true, group: None`, `together() == true`)
+    let fresh = Saved::default();
+    assert!(fresh.ape_default_v1 && fresh.prefs.ape && fresh.prefs.group.is_none() && fresh.prefs.together());
+    let fresh_layout = Layout::default();
+    assert!(fresh_layout.ape && fresh_layout.group.is_none());
+
+    // existing user (`ape_default_v1` absent -> false) with custom layout (`ape: false, group: Some(true)`)
+    let old: Saved = serde_json::from_str(r#"{"prefs": {"personal": true}}"#).unwrap();
+    assert!(!old.ape_default_v1);
+    let mut r = radar(900.0);
+    r.saved = old.upgraded();
+    r.view.prefs.ape = false;
+    r.view.prefs.group = Some(true);
+    r.view.prefs.figs = [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None];
+    r.view.prefs.figs_live = Some([Some(Fig::Hp), None, None, None, None, None]);
+    r.view.prefs.mini = [Some(Band::Goal), None, None, None, None, None];
+    r.migrate_ape_default();
+    assert!(r.saved.ape_default_v1);
+    assert!(r.view.prefs.ape);
+    assert_eq!(r.view.prefs.group, Some(true));
+    assert!(r.view.prefs.together());
+    assert_eq!(r.view.prefs.figs, [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None]);
+    assert_eq!(r.view.prefs.figs_live, Some([Some(Fig::Hp), None, None, None, None, None]));
+    assert_eq!(r.view.prefs.mini, [Some(Band::Goal), None, None, None, None, None]);
+
+    // existing user with `ape: false, group: None` gets `ape: true, group: None, together() == true`
+    let mut r_none = radar(900.0);
+    r_none.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
+    r_none.view.prefs.ape = false;
+    r_none.view.prefs.group = None;
+    r_none.migrate_ape_default();
+    assert!(r_none.view.prefs.ape && r_none.view.prefs.group.is_none() && r_none.view.prefs.together());
+
+    // existing user who explicitly unticked grouping (`ape: false, group: Some(false)`) keeps it ungrouped
+    let mut r_apart = radar(900.0);
+    r_apart.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
+    r_apart.view.prefs.ape = false;
+    r_apart.view.prefs.group = Some(false);
+    r_apart.migrate_ape_default();
+    assert!(r_apart.view.prefs.ape && r_apart.view.prefs.group == Some(false) && !r_apart.view.prefs.together());
+
+    // user switches back to 自定义 (`ape: false`): subsequent restart keeps it
+    r.view.prefs.ape = false;
+    r.view.prefs.group = Some(true);
+    r.migrate_ape_default();
+    assert!(!r.view.prefs.ape);
+    assert_eq!(r.view.prefs.group, Some(true));
 }
 
 #[test]
@@ -1341,18 +1510,15 @@ fn review2_tab_transition_leaves_mod_ask_open_with_empty_drop_tag() {
     r.settle();
     r.press(Hit::BookFold(0));
 
-    // Click Stats to start the 160ms leave transition, then click 删掉这组 before arrive fires.
-    let tab = r.at(Hit::Tab(Tab::Stats)).expect("Stats tab hit");
-    r.pointer(Pointer::Down, tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
-    r.pointer(Pointer::Up, tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
-    r.frame();
-
-    let drop = r.at(Hit::BookDropTag(0)).expect("BookDropTag hit during leave fade");
+    // Click 删掉这组 to open the delete modal, then switch directly to Stats (0ms immediate tab switch).
+    let drop = r.at(Hit::BookDropTag(0)).expect("BookDropTag hit");
     r.pointer(Pointer::Down, drop.x + drop.w / 2.0, drop.y + drop.h / 2.0);
     r.pointer(Pointer::Up, drop.x + drop.w / 2.0, drop.y + drop.h / 2.0);
     assert_eq!((r.view.mod_ask, r.drop_tag.as_deref()), (Some(Ask::DropTag), Some("黑名单")));
 
-    // Let leave finish -> arrive(Go::Tab(Tab::Stats)) -> go(Tab::Stats).
+    let tab = r.at(Hit::Tab(Tab::Stats)).expect("Stats tab hit");
+    r.pointer(Pointer::Down, tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
+    r.pointer(Pointer::Up, tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
     r.settle();
     let scene = r.scene();
     let modal_texts: Vec<&str> = scene
@@ -1467,11 +1633,12 @@ fn feedback_r1_5_click_send_and_cancel_while_editing_not_swallowed() {
 fn feedback_r1_6_dismisses_floating_input_on_scroll_resize_tab_and_modal() {
     let (_tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
-    r.view.size = (1060.0, 900.0);
+    r.view.size = (1060.0, 500.0);
     r.view.prefs.share_asked = true;
     r.go(Tab::Help);
     r.settle();
     r.press(Hit::Feedback);
+    r.settle();
 
     // 1. Wheel scroll over the help pane clears the tracked HWND handle.
     r.feedback_hwnd.store(0x1234, Ordering::Release);
@@ -1501,6 +1668,67 @@ fn feedback_r1_6_dismisses_floating_input_on_scroll_resize_tab_and_modal() {
     r.feedback_hwnd.store(0x1234, Ordering::Release);
     r.go(Tab::Focus);
     assert_eq!(r.feedback_hwnd.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn help_sponsor_subpage_switches_dismisses_feedback_and_resets_on_tab_reentry() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 900.0);
+    r.view.prefs.share_asked = true;
+    r.go(Tab::Help);
+    r.settle();
+    assert_eq!(r.view.help_tab, view::HelpTab::Help);
+
+    r.press(Hit::Feedback);
+    r.feedback_hwnd.store(0x1234, Ordering::Release);
+    r.view.pane.jump(42.0);
+
+    r.press(Hit::HelpTab(view::HelpTab::Sponsor));
+    assert_eq!(r.view.help_tab, view::HelpTab::Sponsor);
+    assert_eq!(r.view.pane.offset(), 0.0);
+    assert_eq!(r.feedback_hwnd.load(Ordering::Acquire), 0);
+    assert!(r.at(Hit::SponsorAfdian).is_some());
+    assert!(r.at(Hit::SponsorBmc).is_none());
+    r.view.prefs.lang = crate::lang::Lang::Tw;
+    r.press(Hit::HelpTab(view::HelpTab::Sponsor));
+    assert!(r.at(Hit::SponsorAfdian).is_some() && r.at(Hit::SponsorBmc).is_some());
+    r.view.prefs.lang = crate::lang::Lang::Zh;
+    r.press(Hit::HelpTab(view::HelpTab::Sponsor));
+
+    r.press(Hit::HelpTab(view::HelpTab::Help));
+    assert_eq!(r.view.help_tab, view::HelpTab::Help);
+
+    r.press(Hit::HelpTab(view::HelpTab::Sponsor));
+    assert_eq!(r.view.help_tab, view::HelpTab::Sponsor);
+    r.go(Tab::Settings);
+    r.go(Tab::Help);
+    assert_eq!(r.view.help_tab, view::HelpTab::Help);
+}
+
+#[test]
+fn help_category_switch_clears_opened_item_and_resets_on_tab_reentry() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 900.0);
+    r.go(Tab::Help);
+    r.settle();
+    assert_eq!(r.view.help_cat, 0);
+
+    r.press(Hit::Help(0));
+    assert_eq!(r.view.help, Some(0));
+    r.view.pane.jump(36.0);
+
+    r.press(Hit::HelpCat(2));
+    assert_eq!(r.view.help_cat, 2);
+    assert_eq!(r.view.help, None);
+    assert_eq!(r.view.pane.offset(), 0.0);
+    assert!(r.at(Hit::Help(8)).is_some());
+
+    r.go(Tab::Settings);
+    r.go(Tab::Help);
+    assert_eq!(r.view.help_cat, 0);
+    assert_eq!(r.view.help, None);
 }
 
 #[test]
@@ -1740,11 +1968,12 @@ fn feedback_r3_2_stale_edit_completion_keeps_active_session_and_noting_lock() {
 fn feedback_r4_3_dismiss_before_hwnd_creation_aborts_popup() {
     let (_tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
-    r.view.size = (1060.0, 900.0);
+    r.view.size = (1060.0, 500.0);
     r.view.prefs.share_asked = true;
     r.go(Tab::Help);
     r.settle();
     r.press(Hit::Feedback);
+    r.settle();
 
     // 1. Dismissing while idle leaves slot at 0 and does not poison the next edit session.
     r.dismiss_feedback_input();
@@ -2358,5 +2587,781 @@ fn audit_s20_c1_manual_update_open_during_battle_clears_owed() {
     r.press(Hit::UpdateLater);
     assert_eq!(r.view.update, Update::Failed(update::DOWN));
     assert!(!r.owed);
+}
+
+#[test]
+fn feature14_scale_and_height_persistence() {
+    let saved = Saved::default();
+    assert_eq!(saved.ui_scale, 1.0);
+    assert!(saved.height.is_none());
+
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.take_ops();
+    r.tick(1.0, (900.0, 560.0), 1.0);
+    assert_eq!(r.saved.width, 900.0);
+    assert_eq!(r.saved.height, Some(560.0));
+
+    r.go(Tab::Settings);
+    r.frame();
+    r.press(Hit::UiScale(80));
+    assert!((r.saved.ui_scale - 0.8).abs() < 0.001);
+    assert!((r.view.ui_scale - 0.8).abs() < 0.001);
+    let ops = r.take_ops();
+    assert!(ops.iter().any(|op| matches!(op, Op::Scale(s) if (*s - 0.8).abs() < 0.001)));
+
+    let json = serde_json::to_string(&r.saved).unwrap();
+    let restored: Saved = serde_json::from_str(&json).unwrap();
+    assert!((restored.ui_scale - 0.8).abs() < 0.001);
+    assert_eq!(restored.height, Some(560.0));
+}
+
+#[test]
+fn feature15_hotkey_state_machine_capture_and_conflict() {
+    let saved = Saved::default();
+    assert!(saved.hotkey_toggle.is_none() && saved.hotkey_switch.is_none());
+
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.take_ops();
+    r.frame();
+
+    // Capture toggle hotkey (slot 0) via Settings UI + key_down
+    r.view.size = (1060.0, 1800.0);
+    r.go(Tab::Settings);
+    r.frame();
+    r.press(Hit::HotkeyRecord(0));
+    assert_eq!(r.view.capturing_hotkey, Some(0));
+    assert!(r.key_down(0x52, 0x0002 | 0x0004)); // Ctrl+Shift+R
+    assert_eq!(r.view.capturing_hotkey, None);
+    assert_eq!(r.saved.hotkey_toggle, Some(HotkeyBind { modifiers: 0x0006, vk: 0x52 }));
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::RegisterHotKey { id: HK_TOGGLE, modifiers: 0x0006, vk: 0x52 })));
+
+    // Conflict warning reported back from Win32
+    r.hotkey_registered(HK_TOGGLE, false);
+    assert!(r.view.hotkey_conflict[0]);
+    r.hotkey_registered(HK_TOGGLE, true);
+    assert!(!r.view.hotkey_conflict[0]);
+
+    // Switch Focus <-> Roster via HK_SWITCH, and remember last battle tab when expanding from Settings
+    r.go(Tab::Roster);
+    assert_eq!(r.last_battle_tab, Tab::Roster);
+    r.go(Tab::Settings);
+    r.hotkey(HK_TOGGLE);
+    assert!(r.overlay_open);
+    assert_eq!(r.view.tab, Tab::Roster);
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayExpand { from_mini: false, .. })));
+
+    // HK_SWITCH toggles Roster -> Focus
+    r.hotkey(HK_SWITCH);
+    assert_eq!(r.view.tab, Tab::Focus);
+    assert_eq!(r.last_battle_tab, Tab::Focus);
+
+    // Pressing HK_TOGGLE again collapses
+    r.hotkey(HK_TOGGLE);
+    assert!(!r.overlay_open);
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayCollapse { to_mini: false, .. })));
+
+    // Clear hotkey
+    r.view.size = (1060.0, 1800.0);
+    r.go(Tab::Settings);
+    r.frame();
+    r.press(Hit::HotkeyClear(0));
+    assert!(r.saved.hotkey_toggle.is_none());
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::UnregisterHotKey(HK_TOGGLE))));
+
+    // M7 & M8: hotkey() clears capturing_hotkey and pending page transition
+    r.press(Hit::HotkeyRecord(1));
+    assert_eq!(r.view.capturing_hotkey, Some(1));
+    r.pending = Some(Go::Tab(Tab::Stats));
+    r.hotkey(HK_SWITCH);
+    assert_eq!(r.view.capturing_hotkey, None);
+    assert_eq!(r.pending, None);
+}
+
+#[test]
+fn h1_overflow_menu_click_does_not_pass_through() {
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (480.0, view::PAGE_H);
+    r.view.prefs.lang = Lang::En;
+    r.go(Tab::Settings);
+    r.frame();
+    r.press(Hit::NavMore);
+    assert!(r.view.nav_menu);
+    r.frame();
+    let help_rect = r.hits.borrow().iter().find(|h| h.1 == Hit::Tab(Tab::Help)).expect("Help in overflow").0;
+    let cx = help_rect.x + help_rect.w / 2.0;
+    let cy = help_rect.y + help_rect.h / 2.0;
+    assert_eq!(r.hit(cx, cy), Some(Hit::Tab(Tab::Help)));
+    r.pointer(Pointer::Down, cx, cy);
+    r.pointer(Pointer::Up, cx, cy);
+    assert_eq!(r.view.tab, Tab::Help);
+    assert!(!r.view.nav_menu);
+}
+
+#[test]
+fn r2_m2_hotkey_resets_stale_page_state_via_go() {
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.take_ops();
+    r.view.tab = Tab::Focus;
+    r.view.capturing_hotkey = Some(0);
+    r.pending = Some(Go::Tab(Tab::Stats));
+    r.layout_pending = Some((1, 99.0));
+    r.hotkey(HK_SWITCH);
+    assert_eq!(r.view.tab, Tab::Roster);
+    assert_eq!(r.view.capturing_hotkey, None);
+    assert_eq!(r.pending, None);
+    assert!(r.layout_pending.is_none());
+}
+
+#[test]
+fn all_tabs_animate_directionally_and_settle_cleanly() {
+    let mut r = radar(720.0);
+    r.go(Tab::Focus);
+    r.settle();
+    let seq = [
+        (Tab::Roster, 1.0),
+        (Tab::Numbers, 1.0),
+        (Tab::Help, 1.0),
+        (Tab::Notebook, 1.0),
+        (Tab::Stats, 1.0),
+        (Tab::History, 1.0),
+        (Tab::Settings, 1.0),
+        (Tab::Focus, -1.0),
+    ];
+    for (tab, dir) in seq {
+        let hit = r.at(Hit::Tab(tab)).unwrap_or_else(|| panic!("missing {tab:?}"));
+        r.pointer(Pointer::Down, hit.x + hit.w / 2.0, hit.y + hit.h / 2.0);
+        r.pointer(Pointer::Up, hit.x + hit.w / 2.0, hit.y + hit.h / 2.0);
+        r.frame();
+        assert_eq!(r.view.tab, tab, "immediate 0ms switch for {tab:?}");
+        assert_eq!(r.view.fx.dir, dir, "direction for {tab:?}");
+        assert!(r.animating(), "expected animation after switching to {tab:?}");
+        r.settle();
+        assert!(!r.animating());
+    }
+}
+
+#[test]
+fn mid_flight_tab_day_and_mode_overwrite_never_sticks() {
+    let mut r = radar(720.0);
+    r.settle();
+    // Mid-flight tab overwrite: Stats -> History -> Settings
+    r.click(Hit::Tab(Tab::History));
+    r.frame();
+    r.click(Hit::Tab(Tab::Settings));
+    r.settle();
+    assert_eq!(r.view.tab, Tab::Settings);
+    assert!(!r.animating());
+
+    // Mid-flight day & mode overwrite on Stats
+    r.click(Hit::Tab(Tab::Stats));
+    r.settle();
+    let days: Vec<Day> = r.recent.as_ref().unwrap().answer.summary.days.keys().map(|k| Day::of(k)).collect();
+    if days.len() >= 2 {
+        r.click(Hit::Day(Some(days[0])));
+        r.frame();
+        r.click(Hit::Day(Some(days[1])));
+        r.settle();
+        assert_eq!((r.view.stats.day, r.view.stats.shown), (Some(days[1]), Some(days[1])));
+    }
+    r.click(Hit::Mode(recent::BattleMode::Ranked));
+    r.frame();
+    r.click(Hit::Mode(recent::BattleMode::Pvp));
+    r.settle();
+    assert_eq!(r.view.mode, recent::BattleMode::Pvp);
+    assert!(!r.animating());
+}
+
+#[test]
+fn hover_wait_uses_next_wake_without_spinning() {
+    let mut r = radar(720.0);
+    r.go(Tab::Settings);
+    r.settle();
+    let rect = r.tips.borrow().first().unwrap().0;
+    r.pointer(Pointer::Move, rect.x + 10.0, rect.y + 10.0);
+    r.frame();
+    assert!(r.view.tip.is_none());
+    assert!(!r.animating(), "hover wait must not spin at 60fps");
+    let wake = r.next_wake().expect("hover wait should schedule next_wake");
+    assert!(wake > 0.0 && wake <= REST);
+}
+
+#[test]
+fn bar_hint_single_pass_matches_cold_layout() {
+    let mut r = radar(500.0);
+    r.go(Tab::Settings);
+    r.settle();
+    let cold_view = View { bar_hint: false, ..r.view };
+    let warm_view = View { bar_hint: true, ..r.view };
+    let lists = r.lists();
+    let cold = view::page(r.model(), &lists, &cold_view, &Flat);
+    let warm = view::page(r.model(), &lists, &warm_view, &Flat);
+    assert_eq!(cold.pane, warm.pane);
+    assert_eq!(cold.scene, warm.scene);
+}
+
+#[test]
+fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
+    let nav_underline = |r: &Radar| -> Rect {
+        let ink = kit::scene::Color::hex(0x14171a, 1.0);
+        let scene = r.scene();
+        scene
+            .items
+            .iter()
+            .find_map(|i| match i.kind {
+                kit::scene::Kind::Fill { rect, color, .. } if color == ink && (rect.y - 51.0).abs() < 0.5 && (rect.h - 2.0).abs() < 0.1 => Some(rect),
+                _ => None,
+            })
+            .expect("nav underline")
+    };
+    let mut r = radar(720.0);
+    r.view.size = (1060.0, 720.0);
+    r.view.prefs.lang = Lang::En;
+    r.go(Tab::Focus);
+    r.settle();
+
+    let focus = r.at(Hit::Tab(Tab::Focus)).unwrap();
+    let roster = r.at(Hit::Tab(Tab::Roster)).unwrap();
+    let numbers = r.at(Hit::Tab(Tab::Numbers)).unwrap();
+    assert!(focus.x < roster.x && roster.x < numbers.x);
+    assert!(numbers.w < focus.w && focus.w < roster.w);
+
+    let at_focus = nav_underline(&r);
+    assert!((at_focus.x - focus.x).abs() < 0.01 && (at_focus.w - focus.w).abs() < 0.01);
+
+    // Switching Focus -> Roster must glide on the very first frame instead of pinning at Focus for 220ms.
+    r.click(Hit::Tab(Tab::Roster));
+    r.frame();
+    let mid = nav_underline(&r);
+    assert!(mid.x > focus.x + 1.0 && mid.x < roster.x, "expected x between {} and {}, got {}", focus.x, roster.x, mid.x);
+    assert!(mid.w > focus.w + 0.5 && mid.w < roster.w, "expected w between {} and {}, got {}", focus.w, roster.w, mid.w);
+    assert!(r.view.fx.nav_from.is_some());
+    assert!(r.animating());
+
+    // Mid-flight switch Roster -> Numbers glides from current drawn position and settles onto Numbers.
+    r.click(Hit::Tab(Tab::Numbers));
+    r.frame();
+    let mid2 = nav_underline(&r);
+    assert!(mid2.x > mid.x && mid2.x < numbers.x, "expected mid-flight redirect from {} toward {}, got {}", mid.x, numbers.x, mid2.x);
+    assert!(mid2.w < mid.w && mid2.w > numbers.w, "expected width shrinking from {} toward {}, got {}", mid.w, numbers.w, mid2.w);
+    r.settle();
+    let at_numbers = nav_underline(&r);
+    assert!((at_numbers.x - numbers.x).abs() < 0.01 && (at_numbers.w - numbers.w).abs() < 0.01);
+    assert!(r.view.fx.nav_from.is_none());
+
+    // Resizing window mid-glide clears the tween immediately and draws at the new layout's live coordinates.
+    r.click(Hit::Tab(Tab::Focus));
+    r.frame();
+    assert!(r.view.fx.nav_from.is_some());
+    let now = r.now + 1.0 / 60.0;
+    r.tick(now, (500.0, 720.0), 1.0);
+    let compact_bar = nav_underline(&r);
+    let compact_focus = r.at(Hit::Tab(Tab::Focus)).unwrap();
+    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none());
+    assert!(compact_focus.x < 100.0, "expected compact layout x, got {}", compact_focus.x);
+    assert!((compact_bar.x - compact_focus.x).abs() < 0.01 && (compact_bar.w - compact_focus.w).abs() < 0.01);
+
+    // Changing layout mode (layout.json, mini panel, overlay toggle) clears an active nav glide.
+    let now = r.now + 1.0 / 60.0;
+    r.tick(now, (1060.0, 720.0), 1.0);
+    r.settle();
+    r.click(Hit::Tab(Tab::Roster));
+    r.frame();
+    assert!(r.view.fx.nav_from.is_some());
+    r.apply_layout(None, Some(Layout { ape: !r.view.prefs.ape, ..Layout::default() }));
+    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
+    r.frame();
+    let snapped = nav_underline(&r);
+    assert!((snapped.x - roster.x).abs() < 0.01 && (snapped.w - roster.w).abs() < 0.01);
+
+    r.click(Hit::Tab(Tab::Focus));
+    r.frame();
+    assert!(r.view.fx.nav_from.is_some());
+    r.mini(true);
+    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
+
+    r.mini(false);
+    r.settle();
+    r.click(Hit::Tab(Tab::Roster));
+    r.frame();
+    assert!(r.view.fx.nav_from.is_some());
+    r.hotkey(HK_TOGGLE);
+    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
+
+    // Settled framed-mode HK_TOGGLE must invalidate scene_cache so nav_bar repopulates and subsequent switches glide.
+    r.settle();
+    assert!(r.scene_cache.borrow().is_some() && !r.saved.mini && r.overlay_open);
+    r.hotkey(HK_TOGGLE);
+    assert!(r.nav_bar.get().is_none());
+    r.frame();
+    assert!(r.nav_bar.get().is_some(), "scene_cache must not leave nav_bar stuck at None");
+    r.settle();
+    assert!(r.scene_cache.borrow().is_some() && !r.overlay_open);
+    r.hotkey(HK_TOGGLE);
+    assert!(r.nav_bar.get().is_none());
+    r.frame();
+    assert!(r.nav_bar.get().is_some());
+    r.click(Hit::Tab(Tab::Focus));
+    r.frame();
+    let after_toggle = nav_underline(&r);
+    assert!(r.view.fx.nav_from.is_some());
+    assert!(after_toggle.x < roster.x - 1.0 && after_toggle.x > focus.x, "expected glide after HK_TOGGLE, got {}", after_toggle.x);
+}
+
+#[test]
+fn m5_zoomed_tick_and_mini_preserve_last_framed_size() {
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.take_ops();
+
+    // Normal resize updates last_framed_size and saved dimensions.
+    r.tick(1.0, (920.0, 580.0), 1.0);
+    assert_eq!(r.last_framed_size, (920.0, 580.0));
+    assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
+    r.tick(1.5, (920.0, 580.0), 1.0);
+    assert!(r.dirty_save_at.is_none());
+
+    // Maximized window (even unfocused) must not overwrite saved or last_framed_size.
+    r.zoomed_override = Some(true);
+    r.tick(2.0, (1920.0, 1040.0), 1.0);
+    assert_eq!(r.view.size, (1920.0, 1040.0));
+    assert_eq!(r.last_framed_size, (920.0, 580.0));
+    assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
+    assert!(r.dirty_save_at.is_none());
+
+    // Switching to mini mode while maximized must persist last_framed_size instead of maximized size.
+    r.mini(true);
+    assert!(r.saved.mini);
+    assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Panel(..))));
+
+    // Restoring from mini returns to the saved framed size.
+    r.mini(false);
+    assert!(!r.saved.mini);
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Framed(w, h) if (w - 920.0).abs() < 0.01 && (h - 580.0).abs() < 0.01)));
+
+    // Unzoomed framed resize followed by mini(true) persists the new normal size.
+    r.zoomed_override = Some(false);
+    r.tick(3.0, (1000.0, 640.0), 1.0);
+    r.mini(true);
+    assert_eq!((r.saved.width, r.saved.height), (1000.0, Some(640.0)));
+}
+
+#[test]
+fn m6_hotkey_capture_ignores_ime_keys_and_suspends_registered_hotkeys() {
+    let bind_toggle = HotkeyBind { modifiers: 0x0006, vk: 0x52 }; // Ctrl+Shift+R
+    let bind_switch = HotkeyBind { modifiers: 0x0006, vk: 0x53 }; // Ctrl+Shift+S
+    let saved = Saved { hotkey_toggle: Some(bind_toggle), hotkey_switch: Some(bind_switch), ..Saved::default() };
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.take_ops();
+    r.view.size = (1060.0, 1800.0);
+    r.go(Tab::Settings);
+    r.frame();
+    r.take_ops();
+
+    // Starting capture unregisters both active hotkeys so WM_HOTKEY cannot hijack capture.
+    r.press(Hit::HotkeyRecord(0));
+    assert_eq!(r.view.capturing_hotkey, Some(0));
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::UnregisterHotKey(HK_TOGGLE)));
+    assert!(ops.contains(&Op::UnregisterHotKey(HK_SWITCH)));
+
+    // Path A: 0, VK_PROCESSKEY (0xE5), and VK_PACKET (0xE7) are ignored while capturing.
+    for vk in [0x00, 0xE5, 0xE7] {
+        assert!(r.key_down(vk, 0));
+        assert_eq!(r.view.capturing_hotkey, Some(0));
+        assert_eq!(r.saved.hotkey_toggle, Some(bind_toggle));
+        assert!(r.take_ops().is_empty());
+    }
+
+    // Switching capture to the other slot keeps hotkeys suspended without churn.
+    r.press(Hit::HotkeyRecord(1));
+    assert_eq!(r.view.capturing_hotkey, Some(1));
+    assert!(r.take_ops().is_empty());
+
+    // Esc cancels capture and re-registers both hotkeys.
+    assert!(r.key_down(0x1B, 0));
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_TOGGLE, modifiers: bind_toggle.modifiers, vk: bind_toggle.vk }));
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk }));
+
+    // Leaving Settings while capturing cancels capture and re-registers hotkeys.
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    r.click(Hit::Tab(Tab::Focus));
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_TOGGLE, modifiers: bind_toggle.modifiers, vk: bind_toggle.vk }));
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk }));
+
+    // Clicking empty background while capturing cancels capture and re-registers hotkeys.
+    r.go(Tab::Settings);
+    r.frame();
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    r.pointer(Pointer::Down, 1.0, 1.0);
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_TOGGLE, modifiers: bind_toggle.modifiers, vk: bind_toggle.vk }));
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk }));
+
+    // Completing capture binds the new key and re-registers the untouched slot first, then the captured slot.
+    let bind_new = HotkeyBind { modifiers: 0x0006, vk: 0x54 }; // Ctrl+Shift+T
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    assert!(r.key_down(bind_new.vk, bind_new.modifiers));
+    assert_eq!(r.view.capturing_hotkey, None);
+    assert_eq!(r.saved.hotkey_toggle, Some(bind_new));
+    let ops = r.take_ops();
+    assert_eq!(
+        ops,
+        vec![
+            Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk },
+            Op::RegisterHotKey { id: HK_TOGGLE, modifiers: bind_new.modifiers, vk: bind_new.vk },
+        ]
+    );
+
+    // Clearing slot 0 while capturing does not re-register the cleared slot, and re-registers slot 1.
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    r.press(Hit::HotkeyClear(0));
+    assert_eq!(r.view.capturing_hotkey, None);
+    assert!(r.saved.hotkey_toggle.is_none());
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk }));
+    assert!(ops.contains(&Op::UnregisterHotKey(HK_TOGGLE)));
+    assert!(!ops.iter().any(|op| matches!(op, Op::RegisterHotKey { id: HK_TOGGLE, .. })));
+}
+
+#[test]
+fn m6_focus_lost_cancels_hotkey_capture_and_reregisters_hotkeys() {
+    let bind_toggle = HotkeyBind { modifiers: 0x0006, vk: 0x52 };
+    let bind_switch = HotkeyBind { modifiers: 0x0006, vk: 0x53 };
+    let saved = Saved { hotkey_toggle: Some(bind_toggle), hotkey_switch: Some(bind_switch), ..Saved::default() };
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.take_ops();
+    r.view.size = (1060.0, 1800.0);
+    r.go(Tab::Settings);
+    r.frame();
+    r.take_ops();
+
+    // No-op when not capturing.
+    r.focus_lost();
+    assert!(r.take_ops().is_empty());
+
+    // Losing focus while capturing cancels capture and re-registers both bound hotkeys.
+    r.press(Hit::HotkeyRecord(0));
+    assert_eq!(r.view.capturing_hotkey, Some(0));
+    let ops = r.take_ops();
+    assert!(ops.contains(&Op::UnregisterHotKey(HK_TOGGLE)));
+    assert!(ops.contains(&Op::UnregisterHotKey(HK_SWITCH)));
+
+    r.focus_lost();
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert_eq!(
+        ops,
+        vec![
+            Op::RegisterHotKey { id: HK_TOGGLE, modifiers: bind_toggle.modifiers, vk: bind_toggle.vk },
+            Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk },
+        ]
+    );
+}
+
+#[test]
+fn m6_cancel_capture_preserves_shared_binding_ownership_and_conflict() {
+    let shared = HotkeyBind { modifiers: 0x0006, vk: 0x52 }; // Ctrl+Shift+R
+    let saved = Saved { hotkey_toggle: Some(shared), hotkey_switch: Some(shared), ..Saved::default() };
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.take_ops();
+    r.view.size = (1060.0, 1800.0);
+    r.go(Tab::Settings);
+    r.frame();
+    r.take_ops();
+
+    // Case A: slot 0 owns the shared binding (conflict = [false, true]).
+    r.hotkey_registered(HK_TOGGLE, true);
+    r.hotkey_registered(HK_SWITCH, false);
+    assert_eq!(r.view.hotkey_conflict, [false, true]);
+
+    // Canceling capture on slot 0 with Esc must re-register HK_TOGGLE before HK_SWITCH so ownership does not flip.
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    assert!(r.key_down(0x1B, 0));
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert_eq!(
+        ops,
+        vec![
+            Op::RegisterHotKey { id: HK_TOGGLE, modifiers: shared.modifiers, vk: shared.vk },
+            Op::RegisterHotKey { id: HK_SWITCH, modifiers: shared.modifiers, vk: shared.vk },
+        ]
+    );
+    // Simulate Win32 results for that registration order (first wins, duplicate second conflicts).
+    r.hotkey_registered(HK_TOGGLE, true);
+    r.hotkey_registered(HK_SWITCH, false);
+    assert_eq!(r.view.hotkey_conflict, [false, true]);
+
+    // focus_lost on slot 0 also preserves [HK_TOGGLE, HK_SWITCH] priority.
+    r.press(Hit::HotkeyRecord(0));
+    r.take_ops();
+    r.focus_lost();
+    assert_eq!(
+        r.take_ops(),
+        vec![
+            Op::RegisterHotKey { id: HK_TOGGLE, modifiers: shared.modifiers, vk: shared.vk },
+            Op::RegisterHotKey { id: HK_SWITCH, modifiers: shared.modifiers, vk: shared.vk },
+        ]
+    );
+
+    // Case B: slot 1 owns the shared binding (conflict = [true, false]).
+    r.hotkey_registered(HK_SWITCH, true);
+    r.hotkey_registered(HK_TOGGLE, false);
+    assert_eq!(r.view.hotkey_conflict, [true, false]);
+
+    // Canceling capture on slot 1 with Esc must re-register HK_SWITCH before HK_TOGGLE so ownership does not flip.
+    r.press(Hit::HotkeyRecord(1));
+    r.take_ops();
+    assert!(r.key_down(0x1B, 0));
+    assert_eq!(r.view.capturing_hotkey, None);
+    let ops = r.take_ops();
+    assert_eq!(
+        ops,
+        vec![
+            Op::RegisterHotKey { id: HK_SWITCH, modifiers: shared.modifiers, vk: shared.vk },
+            Op::RegisterHotKey { id: HK_TOGGLE, modifiers: shared.modifiers, vk: shared.vk },
+        ]
+    );
+    r.hotkey_registered(HK_SWITCH, true);
+    r.hotkey_registered(HK_TOGGLE, false);
+    assert_eq!(r.view.hotkey_conflict, [true, false]);
+}
+
+#[test]
+fn m8_lesta_poll_friends_and_news_preserve_unsupported_link() {
+    use radar_core::streamer::Link;
+    let game = std::env::temp_dir().join(format!("potato-radar-m8-lesta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&game);
+    let ours = game.join(r"bin\8873943\res_mods\PnFMods\PotatoRadarFriends");
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::write(ours.join("Main.py"), "# leftover mod").unwrap();
+    std::fs::create_dir_all(game.join("replays")).unwrap();
+    std::fs::write(game.join("replays").join("temp.korablireplay"), b"").unwrap();
+
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.games = vec![Found { path: game.clone(), source: Source::Manual, played: None }];
+    r.word_games();
+    r.look_at_friends();
+    assert!(!r.view.prefs.streamer);
+    assert!(r.mod_in);
+    assert_eq!(r.friends.0, Some(Link::Unsupported));
+    assert_eq!(r.lists().friends, Some(Link::Unsupported));
+
+    // Background poll_friends worker must not report a bogus change erasing Link::Unsupported when streamer == false.
+    assert!(check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, false).is_none());
+    r.drop_failed = true;
+    assert!(check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, true).is_none());
+
+    // When the leftover mod is removed, News::Friends updates mod_in/drop_failed while preserving Link::Unsupported.
+    std::fs::remove_dir_all(&ours).unwrap();
+    let msg = check_friends_change(Some(game.clone()), false, r.friends_epoch, r.friends.0, r.mod_in, r.drop_failed)
+        .expect("removing leftover mod must emit News::Friends");
+    tell.send(msg).unwrap();
+    r.woken();
+    assert_eq!(r.friends.0, Some(Link::Unsupported));
+    assert_eq!(r.lists().friends, Some(Link::Unsupported));
+    assert!(!r.mod_in);
+    assert!(!r.drop_failed);
+
+    // Synchronous tick() poll fallback on Settings after 3s with drop_failed also preserves Link::Unsupported.
+    r.go(Tab::Settings);
+    r.drop_failed = true;
+    let later = r.now + 5.0;
+    r.tick(later, r.view.size, 1.0);
+    assert_eq!(r.friends.0, Some(Link::Unsupported));
+    assert_eq!(r.lists().friends, Some(Link::Unsupported));
+
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+#[test]
+fn wr_pre_woken_drops_stale_generation_live_news_and_keeps_current_and_past_swings() {
+    use crate::battle::{Frame, JointDisplay, Swing};
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.starts_override = Some(1);
+    r.opened = Some(("past-1".into(), Model::default()));
+
+    let stale_battle = crate::view::tests::fixture();
+    let mut current_battle = stale_battle.clone();
+    current_battle.map = "fresh_map".into();
+    let frame: Frame = serde_json::from_str(
+        include_str!("../../../../ui/fixtures/live-watch-sample.jsonl").lines().next().unwrap(),
+    )
+    .unwrap();
+    let mk_joint = |rev| JointDisplay {
+        rev,
+        active: true,
+        lib_id: "m".into(),
+        p: Some(0.6),
+        opening: Some(0.55),
+        five: Some(0.58),
+        has_credit: false,
+        curve: Vec::new(),
+        damage_est: Vec::new(),
+        d19_stop: None,
+    };
+    let mk_swing = |to| Swing { to, p0: 0.5, p1: 0.65, causes: Vec::new(), score: Vec::new() };
+
+    // Enqueue gen-1 live messages (plus a non-live past swings message), then restart to gen 2.
+    tell.send(News::Battle(1, stale_battle.clone(), vec![frame.clone()])).unwrap();
+    tell.send(News::Update(1, stale_battle)).unwrap();
+    tell.send(News::Frame(1, frame.clone())).unwrap();
+    tell.send(News::Joint(1, mk_joint(1))).unwrap();
+    tell.send(News::Swings(None, 1, vec![mk_swing(90.0)])).unwrap();
+    tell.send(News::Swings(Some("past-1".into()), 0, vec![mk_swing(120.0)])).unwrap();
+
+    r.starts_override = Some(2);
+    r.live = Model::default();
+    r.woken();
+
+    assert!(r.live.battle.is_none(), "stale Battle/Update must be dropped after restart");
+    assert!(r.live.frame.is_none(), "stale Frame must be dropped after restart");
+    assert!(r.live.joint.is_none(), "stale Joint must be dropped after restart");
+    assert!(r.live.swings.is_empty(), "stale live Swings must be dropped after restart");
+    let past_swings = &r.opened.as_ref().unwrap().1.swings;
+    assert_eq!(past_swings.len(), 1, "non-live Swings(Some(id), ..) must not be dropped");
+    assert_eq!(past_swings[0].to, 120.0);
+
+    // Current-generation (gen 2) live messages must all be accepted.
+    tell.send(News::Battle(2, crate::view::tests::fixture(), Vec::new())).unwrap();
+    tell.send(News::Update(2, current_battle)).unwrap();
+    tell.send(News::Frame(2, frame)).unwrap();
+    tell.send(News::Joint(2, mk_joint(7))).unwrap();
+    tell.send(News::Swings(None, 2, vec![mk_swing(240.0)])).unwrap();
+    r.woken();
+
+    assert_eq!(r.live.battle.as_ref().unwrap().map, "fresh_map");
+    assert!(r.live.frame.is_some());
+    assert_eq!(r.live.joint.as_ref().unwrap().rev, 7);
+    assert_eq!(r.live.swings.len(), 1);
+    assert_eq!(r.live.swings[0].to, 240.0);
+}
+
+#[test]
+fn l2_collapsing_drawers_resets_bar_hint() {
+    let mut r = radar(600.0);
+    let set_hint = |r: &mut Radar| {
+        r.bar_hint.set(true);
+        r.view.bar_hint = true;
+    };
+    let assert_cleared = |r: &Radar, label: &str| {
+        assert!(!r.bar_hint.get() && !r.view.bar_hint, "{label} must reset bar_hint to false");
+    };
+
+    // 1. Hit::Player collapse
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    r.click(Hit::Player(true, 0));
+    assert_eq!(r.view.open, Some((true, 0)));
+    set_hint(&mut r);
+    r.click(Hit::Player(true, 0));
+    assert_eq!(r.view.open, None);
+    assert_cleared(&r, "Hit::Player");
+
+    // 2. Hit::Help collapse
+    r.click(Hit::Help(0));
+    assert_eq!(r.view.help, Some(0));
+    set_hint(&mut r);
+    r.click(Hit::Help(0));
+    assert_eq!(r.view.help, None);
+    assert_cleared(&r, "Hit::Help");
+
+    // 3. Hit::Feedback and Hit::FeedbackCancel collapse
+    r.view.prefs.share_asked = true;
+    r.click(Hit::Feedback);
+    assert!(r.feedback_open);
+    set_hint(&mut r);
+    r.click(Hit::Feedback);
+    assert!(!r.feedback_open);
+    assert_cleared(&r, "Hit::Feedback");
+    r.click(Hit::Feedback);
+    assert!(r.feedback_open);
+    set_hint(&mut r);
+    r.click(Hit::FeedbackCancel);
+    assert!(!r.feedback_open);
+    assert_cleared(&r, "Hit::FeedbackCancel");
+
+    // 4. Hit::BookFold collapse (and Hit::Book)
+    r.notes.make("2001", "Alice", "朋友", 1);
+    r.click(Hit::BookFold(0));
+    assert!(!r.book_open.is_empty());
+    set_hint(&mut r);
+    r.click(Hit::BookFold(0));
+    assert!(r.book_open.is_empty());
+    assert_cleared(&r, "Hit::BookFold");
+
+    // 5. Hit::Day collapse + swap_day after fade-out
+    let latest = Day::of(r.recent.as_ref().unwrap().answer.summary.days.keys().last().unwrap());
+    r.press(Hit::Day(Some(latest)));
+    set_hint(&mut r);
+    r.click(Hit::Day(None));
+    assert_cleared(&r, "Hit::Day");
+    // Even if an intermediate fade frame re-sets bar_hint before swap_day, swap_day clears it.
+    set_hint(&mut r);
+    let after_fade = r.now + FADE + 0.01;
+    r.tick(after_fade, r.view.size, 1.0);
+    assert_eq!(r.view.stats.shown, None);
+    assert_cleared(&r, "swap_day after Hit::Day fade");
+
+    // 6. Hit::Pick collapse
+    let id = Id::of("battle-1");
+    r.click(Hit::Pick(id));
+    assert_eq!(r.view.stats.pick, Some(id));
+    set_hint(&mut r);
+    r.click(Hit::Pick(id));
+    assert_eq!(r.view.stats.pick, None);
+    assert_cleared(&r, "Hit::Pick");
+
+    // 7. Hit::Fold collapse (both immediately and when close animation settles)
+    r.click(Hit::Fold(Table::Rows));
+    assert!(r.view.stats.open[0]);
+    set_hint(&mut r);
+    r.click(Hit::Fold(Table::Rows));
+    assert!(!r.view.stats.open[0]);
+    assert_cleared(&r, "Hit::Fold");
+    // Even if an intermediate closing frame sets bar_hint = true, the settling tick clears it.
+    set_hint(&mut r);
+    let after_close = r.now + f64::from(view::anim::DRAWER_CLOSE_D) + 0.01;
+    r.tick(after_close, r.view.size, 1.0);
+    assert_cleared(&r, "Hit::Fold close animation settle");
+}
+
+#[test]
+fn toggle_new_win_model_updates_pref_without_restarting_server() {
+    let mut r = radar(1600.0);
+    r.own = true;
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    let starts_before = crate::STARTS.load(std::sync::atomic::Ordering::Acquire);
+    assert!(r.view.prefs.new_win_model);
+    if radar_cli::linked_external() {
+        r.go(Tab::Settings);
+        r.settle();
+        r.press(Hit::Toggle(Toggle::NewModel));
+    } else {
+        r.click(Hit::Toggle(Toggle::NewModel));
+    }
+    assert!(!r.view.prefs.new_win_model);
+    assert!(r.live.battle.is_some(), "toggling NewModel must not clear live battle state");
+    assert_eq!(crate::STARTS.load(std::sync::atomic::Ordering::Acquire), starts_before, "toggling NewModel must not restart serve");
+    r.click(Hit::Toggle(Toggle::NewModel));
+    assert!(r.view.prefs.new_win_model);
 }
 

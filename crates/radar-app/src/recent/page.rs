@@ -60,6 +60,9 @@ pub fn hand_ends(line: &[Brief], first: bool, last: bool) -> (String, String) {
 
 /// Under the day list while old replays are still being read; the period line then ends in `STILL_READING`.
 pub fn sync_line(s: Sync) -> String {
+    if s.total == 0 {
+        return "正在整理历史…".into();
+    }
     format!("正在读旧录像（{} / {}），更早的还要等会。", sp(Some(s.done.into())), sp(Some(s.total.into())))
 }
 /// In 设置 while an import is running.

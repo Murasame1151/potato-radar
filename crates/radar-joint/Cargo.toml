@@ -1,0 +1,9 @@
+[package]
+name = "radar-joint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+radar-model-sys = {path = "../radar-model-sys", features = ["host"]}
+serde_json = {version = "1", features = ["float_roundtrip"]}

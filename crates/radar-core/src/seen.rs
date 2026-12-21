@@ -6,7 +6,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// The table's name in the data folder.
 pub const FILE: &str = "seen.jsonl";
@@ -131,6 +132,31 @@ pub fn battle(arena: &Value, results: &Value, id: &str) -> Option<Battle> {
     Some(Battle { id: id.into(), win: (winner != -1).then_some(Some(winner) == team), players, uncounted: false })
 }
 
+static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, ((u64, Option<SystemTime>), Arc<Vec<Battle>>)>>> = OnceLock::new();
+
+fn invalidate_read_cache(path: &Path) {
+    if let Some(cache) = READ_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+    }
+}
+
+fn read_cached(path: &Path) -> Arc<Vec<Battle>> {
+    let stamp = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    if let Some(stamp) = stamp {
+        let cache = READ_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((old, battles)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned() {
+            if old == stamp {
+                return battles;
+            }
+        }
+        let battles = Arc::new(read(path));
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (stamp, Arc::clone(&battles)));
+        return battles;
+    }
+    invalidate_read_cache(path);
+    Arc::new(Vec::new())
+}
+
 /// The battles in `path`, each id once as its last line has it (`Table::redo`); lines that do not parse are skipped,
 /// no file is no battles.
 pub fn read(path: &Path) -> Vec<Battle> {
@@ -236,6 +262,7 @@ impl Table {
         let added = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
         match added {
             Ok(()) => {
+                invalidate_read_cache(&self.path);
                 let mut bots = self.bots.lock().unwrap();
                 if b.players.iter().any(|p| p.account <= 0) {
                     bots.insert(id.into());
@@ -301,6 +328,7 @@ fn merge_file_inner(path: &Path, theirs: &[u8], mem: Option<(&mut HashMap<String
         add.push(b'\n');
     }
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&add)?;
+    invalidate_read_cache(path);
     if let Some((ids, bots_lock)) = mem {
         let mut bots = bots_lock.lock().unwrap_or_else(|e| e.into_inner());
         for (b, _) in &chosen {
@@ -505,7 +533,8 @@ fn inputs(facts: &[Fact], ship: &impl Fn(u64) -> ShipFacts) -> HashMap<&'static 
 
 /// `summary` of the table in the data folder `data` and the built-in one.
 pub fn before(data: &Path, id: &str) -> HashMap<i64, Seen> {
-    summary(&read(&data.join(FILE)), seed(), id)
+    let battles = read_cached(&data.join(FILE));
+    summary(&battles, seed(), id)
 }
 
 #[cfg(test)]

@@ -34,6 +34,10 @@ impl Region {
             _ => None,
         }
     }
+    pub fn is_wg(self) -> bool {
+        matches!(self, Self::Asia | Self::Eu | Self::Na)
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Region::Asia => "asia",
@@ -48,9 +52,7 @@ impl Region {
     pub fn from_account(id: i64) -> Option<Region> {
         match id {
             1..=499_999_999 => Some(Region::Ru),
-            500_000_000..=999_999_999 => Some(Region::Eu),
-            1_000_000_000..=1_999_999_999 => Some(Region::Na),
-            2_000_000_000..=6_999_999_999 => Some(Region::Asia),
+            500_000_000..=6_999_999_999 => Self::parse(relay_proto::wg_realm(id as u64)?),
             7_000_000_000..=i64::MAX => Some(Region::Cn),
             _ => None,
         }
@@ -258,6 +260,18 @@ pub fn live_replay(arena: &Path) -> PathBuf {
     let replays = arena.parent().and_then(Path::parent).map(|game| game.join("replays"));
     let newest = replays.and_then(|dir| TEMP_REPLAYS.iter().filter_map(|n| newest(&dir, n)).max_by_key(|(_, time)| *time));
     newest.map_or_else(|| arena.with_file_name(TEMP_REPLAYS[0]), |(file, _)| file)
+}
+
+/// The newest file can be a leftover, especially when the client writes the arena in profile.
+/// Try its neighbour first, then other WG streams in this installation, in modification order.
+pub fn wg_streams(arena: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let beside = arena.with_file_name(TEMP_REPLAYS[0]);
+    std::iter::once(beside.clone()).chain(std::iter::once_with(move || {
+        let mut files = arena.parent().and_then(Path::parent)
+            .map(|root| files(&root.join("replays"), TEMP_REPLAYS[0])).unwrap_or_default();
+        files.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+        files.into_iter().map(|(path, _)| path).filter(move |path| path != &beside)
+    }).flatten())
 }
 
 /// The newest file called `name` in `dir` and below.

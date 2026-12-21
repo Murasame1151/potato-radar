@@ -126,6 +126,9 @@ pub(crate) fn ensure_loader(res: &Path) -> io::Result<()> {
 
 /// is none. Nothing else is touched.
 pub fn install(game: &Path) -> std::io::Result<PathBuf> {
+    if crate::streamer::is_lesta(game) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "莱服不支持好友 mod"));
+    }
     let dir = dir(game).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no bin/<build> in the game folder, or its res_mods reached by a link"))?;
     fs::create_dir_all(&dir)?;
     crate::cache::replace(&dir.join("Main.py"), SOURCE)?;

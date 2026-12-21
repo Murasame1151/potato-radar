@@ -364,6 +364,8 @@ fn measure(scenario: Scenario) {
             full: None,
             missed: None,
             past: None,
+            outcome: None,
+            loaded: None,
             extra_past: vec![],
         };
         let timer = Instant::now();

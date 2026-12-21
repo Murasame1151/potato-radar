@@ -12,10 +12,11 @@ pub use evidence::{DeepRefresh, Evidence};
 pub(crate) use evidence::CacheHint;
 pub use full::{fetch_clan_infos, fetch_full_inputs, FullFetch, FULL_TRIES};
 pub use parse::{parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_wg_clan_account, parse_wg_ships};
-pub use progressive::fetch_progressive;
+pub use progressive::{fetch_opening, fetch_progressive};
 pub use requests::{clan_info, YUYUKO_URL};
 
 use crate::api::{ApiConfig, Http};
+use crate::game::Region;
 use crate::plan_a::Mode;
 use anyhow::Result;
 use parse::{is_hidden, karma_of};
@@ -36,14 +37,79 @@ pub enum Status {
     Unavailable,
 }
 
-/// Yuyuko seven-day PVP totals; `days` = days with records.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One mode's recent totals (Random, Solo, Ranked, Clan, Div2, Div3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentMode {
+    pub battles: u64,
+    pub win_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_damage: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_xp: Option<f64>,
+}
+
+/// One time window (e.g. 7-day or 30-day, or partial span `>= 2` days) of recent stats.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentWindow {
+    pub days: u32,
+    pub pvp: RecentMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div2: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub div3: Option<RecentMode>,
+}
+
+/// Per-ship 7-day stats from Relay snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentShip {
+    pub battles: u64,
+    pub win_rate: f64,
+    pub avg_damage: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<f64>,
+}
+
+/// On-demand per-ship division-mode career totals from Vortex `/{id}/ships/{ship_id}/` (or `/{id}/ships/`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShipModes {
+    pub solo: Combat,
+    pub div2: Combat,
+    pub div3: Combat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<Combat>,
+}
+
+/// Yuyuko / Relay recent totals; `days` = days with records (or snapshot span).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Recent {
     pub days: u32,
     pub battles: u64,
     pub win_rate: f64,
     pub avg_damage: f64,
     pub pr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<RecentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<RecentWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month: Option<RecentWindow>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub ships: HashMap<String, RecentShip>,
 }
 
 /// One account's Yuyuko seven-day stats, asked for when the user opens his row (`cache::seven_days`), with Yuyuko's
@@ -51,6 +117,21 @@ pub struct Recent {
 pub async fn seven_days(region: crate::game::Region, id: &str) -> Result<(Option<Recent>, Value)> {
     let v = requests::yuyuko_answer(&Http::new(ApiConfig::default())?, region, id).await?;
     Ok((parse::parse_recent(&v), v))
+}
+
+/// Shared Vortex/Lesta HTTP client with concurrency limits (`ApiConfig::vortex()`).
+pub fn vortex_http() -> Result<Http> {
+    Http::new(ApiConfig::vortex())
+}
+
+/// On-demand per-ship division modes (`pvp_solo`/`pvp_div2`/`pvp_div3`/`rank_solo`), with Lesta `/{id}/ships/` fallback.
+pub async fn ship_modes_with(http: &Http, region: crate::game::Region, id: &str, ship_id: &str) -> Result<ShipModes> {
+    requests::ship_modes(http, region, id, ship_id).await
+}
+
+/// On-demand per-ship division modes using a fresh Vortex HTTP client.
+pub async fn ship_modes(region: crate::game::Region, id: &str, ship_id: &str) -> Result<ShipModes> {
+    requests::ship_modes(&Http::new(ApiConfig::vortex())?, region, id, ship_id).await
 }
 
 pub use radar_model_sys::{ClanInfo, DeepStats, PlayerClan};
@@ -116,9 +197,18 @@ pub enum Update {
         deep_refresh: Option<DeepRefresh>,
         clan: Option<PlayerClan>,
     },
+    /// Decoupled clan membership arriving independently of stats and seven-day extras.
+    Clan {
+        account_id: String,
+        clan: PlayerClan,
+    },
 }
 
 impl RawPlayer {
+    pub fn wg_region(&self) -> Option<crate::game::Region> {
+        crate::game::Region::from_account(self.account_id.as_deref()?.parse().ok()?).filter(|r| r.is_wg())
+    }
+
     /// Nothing fetched yet: a name, and whether it is one of the game's bots.
     pub fn new(name: &str) -> Self {
         let status = if crate::arena::is_bot_name(name) { Status::Bot } else { Status::Unavailable };
@@ -159,6 +249,11 @@ impl RawPlayer {
                 self.clan = clan.or(self.clan.take());
                 self.pending.retain(|p| p != "extras");
             }
+            Update::Clan { account_id, clan } => {
+                if matches!(self.status, Status::Ready | Status::Hidden) && self.account_id.as_deref() == Some(account_id.as_str()) {
+                    self.clan = Some(clan);
+                }
+            }
         }
     }
 
@@ -169,6 +264,7 @@ impl RawPlayer {
             Update::Stats(fresh) => matches!(fresh.status, Status::Ready | Status::Hidden),
             Update::Extras(karma, recent) => karma.is_some() || recent.is_some(),
             Update::ExtrasFull { karma, recent, deep, clan, .. } => karma.is_some() || recent.is_some() || deep.is_some() || clan.is_some(),
+            Update::Clan { account_id, .. } => matches!(self.status, Status::Ready | Status::Hidden) && self.account_id.as_deref() == Some(account_id.as_str()),
         };
         if taken {
             self.apply(update);
@@ -279,9 +375,20 @@ impl Plan {
             .enumerate()
         {
             let Some(entry) = ids.get(&v.name) else { continue };
+            let set_human = |p: &mut RawPlayer, need_stats: &mut bool, need_extras: &mut bool, id: i64| {
+                let id = id.to_string();
+                // Cached under an anonymized/reused nickname (e.g. Player_002 from StreamerMode): another account's
+                // stats must not stick to this seat.
+                if p.account_id.as_deref().is_some_and(|old| old != id) {
+                    *p = RawPlayer::new(&p.name);
+                    *need_stats = true;
+                    *need_extras = true;
+                }
+                p.account_id = Some(id);
+            };
             if v.relation == 0 {
                 if let Some(id) = entry.human.filter(|&id| id > 0) {
-                    p.account_id = Some(id.to_string());
+                    set_human(p, need_stats, need_extras, id);
                     self.roster_human[i] = true;
                 }
             } else if arena.bot_vehicle(v) {
@@ -289,11 +396,11 @@ impl Plan {
                     mark_as_bot(p, need_stats, need_extras);
                     self.roster_human[i] = false;
                 } else if let Some(id) = entry.human.filter(|&id| id > 0) {
-                    p.account_id = Some(id.to_string());
+                    set_human(p, need_stats, need_extras, id);
                     self.roster_human[i] = true;
                 }
             } else if let Some(id) = entry.human.filter(|&id| id > 0) {
-                p.account_id = Some(id.to_string());
+                set_human(p, need_stats, need_extras, id);
                 self.roster_human[i] = true;
             } else if entry.has_bot {
                 mark_as_bot(p, need_stats, need_extras);
@@ -366,6 +473,18 @@ pub struct Refetch {
 }
 
 impl Refetch {
+    /// New CN ids get one immediate attempt without spending a timed retry or repeating other failed lookups.
+    pub fn recovered(players: &[RawPlayer], opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>, manual: bool) -> Option<Plan> {
+        let id = |p: &RawPlayer| ids.get(&p.name)?.human.filter(|&n| n > 0);
+        let mut plan = Self::plan(players, opts, |p| (manual || p.account_id.is_none()) && id(p).is_some())?;
+        for (p, need) in plan.players.iter_mut().zip(&plan.need_stats) {
+            if *need {
+                p.account_id = id(p).map(|n| n.to_string());
+            }
+        }
+        Some(plan)
+    }
+
     /// Call it regularly. Returns the next round when it is time for one; its players are `players` with
     /// `pending` set for those asked again. `asked` = the user wants it now: no delay, every kind of failure,
     /// and it does not use up an automatic round.
@@ -402,6 +521,33 @@ impl Refetch {
     }
 }
 
+/// Max concurrent Vortex clan lookups across all overlapping progressive phases of one battle.
+pub(crate) const MAX_VORTEX_CLANS: usize = 2;
+
+/// Same-battle ephemeral account lookup state and shared clan budget, never persisted or shared across battles.
+pub(crate) struct BattleLookups {
+    accounts: std::sync::Mutex<HashMap<(Region, String), std::sync::Arc<tokio::sync::OnceCell<(std::sync::Arc<Value>, Option<u64>)>>>>,
+    refresh_stats: Vec<bool>,
+    pub(crate) clan_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    pub(crate) clan_failures: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+fn extract_vortex_account(mut body: Value, id: &str) -> Result<Value> {
+    let acc = body
+        .get_mut("data")
+        .and_then(|d| d.get_mut(id))
+        .map(Value::take)
+        .filter(|v| v.is_object())
+        .ok_or_else(|| anyhow::anyhow!("战绩服务返回了未知内容"))?;
+    if acc["deleted"].as_bool() == Some(true) {
+        anyhow::bail!("账号统计暂不可用");
+    }
+    if !is_hidden(&acc) && !acc["statistics"]["pvp"].is_object() && !relay_proto::vortex::is_zero_pvp_account(&acc) {
+        anyhow::bail!("账号统计暂不可用");
+    }
+    Ok(acc)
+}
+
 /// One client per service, so a slow or busy one never takes another's request slots.
 #[derive(Clone)]
 pub struct Clients {
@@ -415,6 +561,8 @@ pub struct Clients {
     /// being played, and a lookup of the slow clients spends most of its time queueing for their two slots.
     pub patience: u32,
     pub sink: Option<std::sync::Arc<std::sync::Mutex<crate::relay::Sink>>>,
+    /// Ephemeral same-battle account reuse & refresh mask; enabled only by `begin_battle`.
+    pub(crate) battle: Option<std::sync::Arc<BattleLookups>>,
 }
 
 /// `Clients::slow`: over all services together at most 2 requests in flight and 2 starts a second.
@@ -426,13 +574,55 @@ const SLOW_PATIENCE: u32 = 6;
 
 impl Clients {
     pub fn new() -> Result<Self> {
-        Ok(Self { vortex: Http::new(ApiConfig::vortex())?, wg: Http::new(ApiConfig::default())?, yuyuko: Http::new(ApiConfig::default())?, clans: Http::new(ApiConfig::default())?, patience: 1, sink: None })
+        Ok(Self { vortex: Http::new(ApiConfig::vortex())?, wg: Http::new(ApiConfig::default())?, yuyuko: Http::new(ApiConfig::default())?, clans: Http::new(ApiConfig::default())?, patience: 1, sink: None, battle: None })
     }
 
     /// Replay import: one shared client (2 in flight, 500 ms spacing) across all services (2026-12-13: "查战绩把rpm放缓，大量访问容易出问题").
     pub fn slow() -> Result<Self> {
         let http = Http::new(slow_config())?;
-        Ok(Self { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: SLOW_PATIENCE, sink: None })
+        Ok(Self { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: SLOW_PATIENCE, sink: None, battle: None })
+    }
+
+    /// Starts fresh same-battle lookup deduplication for live battle flow; clones share it for this battle only.
+    pub fn begin_battle(&mut self, refresh_stats: Vec<bool>) {
+        self.battle = Some(std::sync::Arc::new(BattleLookups {
+            accounts: std::sync::Mutex::new(HashMap::new()),
+            refresh_stats,
+            clan_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_VORTEX_CLANS)),
+            clan_failures: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }));
+    }
+
+    pub fn refresh_stats(&self) -> &[bool] {
+        self.battle.as_deref().map_or(&[], |b| b.refresh_stats.as_slice())
+    }
+
+    /// Fetches Vortex `/{id}/` and returns `data[id]`. Within a live battle (`begin_battle`), concurrent or later
+    /// consumers reuse a single successful lookup; failed or cancelled lookups stay uncached so retries work.
+    pub(crate) async fn vortex_account(&self, region: Region, id: &str) -> Result<std::sync::Arc<Value>> {
+        self.vortex_account_timed(region, id).await.map(|(v, _)| v)
+    }
+
+    /// Like [`vortex_account`], but also returns the upstream response arrival timestamp (`evidence::now()`)
+    /// captured when the account JSON was first received, so same-battle reuse preserves the original fetch time.
+    pub(crate) async fn vortex_account_timed(&self, region: Region, id: &str) -> Result<(std::sync::Arc<Value>, Option<u64>)> {
+        let url = format!("{}{id}/", crate::api::vortex_base(region));
+        let Some(battle) = &self.battle else {
+            let body = self.vortex.wg_json(&url).await?;
+            let at = evidence::now();
+            return extract_vortex_account(body, id).map(|v| (std::sync::Arc::new(v), at));
+        };
+        let cell = {
+            let mut map = battle.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry((region, id.to_owned())).or_insert_with(|| std::sync::Arc::new(tokio::sync::OnceCell::new())).clone()
+        };
+        cell.get_or_try_init(|| async {
+            let body = self.vortex.wg_json(&url).await?;
+            let at = evidence::now();
+            extract_vortex_account(body, id).map(|v| (std::sync::Arc::new(v), at))
+        })
+        .await
+        .cloned()
     }
 }
 
@@ -447,7 +637,7 @@ pub(crate) mod tests {
 
     /// Every service answered by the one test server.
     pub fn clients(http: Http) -> Clients {
-        Clients { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: 1, sink: None }
+        Clients { vortex: http.clone(), wg: http.clone(), yuyuko: http.clone(), clans: http, patience: 1, sink: None, battle: None }
     }
 
     /// tokio's paused clock: no real waiting.
@@ -679,7 +869,7 @@ pub(crate) mod tests {
             solo: Combat { battles: 40, wins: 22, ..Default::default() },
             ships: HashMap::from([("123".into(), Combat { battles: 10, wins: 6, ..Default::default() })]),
             karma: Some(12),
-            recent: Some(Recent { days: 3, battles: 15, win_rate: 60.0, avg_damage: 75000.0, pr: Some(1800.0) }),
+            recent: Some(Recent { days: 3, battles: 15, win_rate: 60.0, avg_damage: 75000.0, pr: Some(1800.0), ..Default::default() }),
             base_xp: Some(1500),
             transient: true,
             ..RawPlayer::new("SharedName")
@@ -878,5 +1068,209 @@ pub(crate) mod tests {
         let mut hidden = RawPlayer::new("Player_1");
         assert!(hidden.read_account(&serde_json::json!({"name": "Player_1", "hidden_profile": true}), opts));
         assert_eq!(hidden.status, Status::Hidden);
+    }
+
+    #[test]
+    fn concurrent_vortex_account_consumers_share_one_request() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(url.ends_with("/1001/"));
+            (
+                Duration::from_millis(200),
+                Some(serde_json::json!({"status": "ok", "data": {"1001": {"statistics": {"pvp": {"battles": 10, "wins": 5}}}}})),
+            )
+        }));
+        let mut c = clients(http);
+        c.begin_battle(Vec::new());
+        let c2 = c.clone();
+        let (a, b) = paused().block_on(async move { tokio::join!(c.vortex_account(Region::Asia, "1001"), c2.vortex_account(Region::Asia, "1001")) });
+        assert_eq!(a.unwrap()["statistics"]["pvp"]["battles"], 10);
+        assert_eq!(b.unwrap()["statistics"]["pvp"]["battles"], 10);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_or_cancelled_vortex_account_allows_retry() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |_| {
+            let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // First call fails.
+                (Duration::ZERO, None)
+            } else if n == 1 {
+                // Second call takes 10s so it gets cancelled by timeout.
+                (Duration::from_secs(10), Some(serde_json::json!({"status": "ok", "data": {"42": {"statistics": {"pvp": {"battles": 1}}}}})))
+            } else {
+                // Third call succeeds.
+                (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"42": {"statistics": {"pvp": {"battles": 99}}}}})))
+            }
+        }));
+        let mut c = clients(http);
+        c.begin_battle(Vec::new());
+        paused().block_on(async {
+            assert!(c.vortex_account(Region::Asia, "42").await.is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(50), c.vortex_account(Region::Asia, "42")).await.is_err());
+            let ok = c.vortex_account(Region::Asia, "42").await.unwrap();
+            assert_eq!(ok["statistics"]["pvp"]["battles"], 99);
+            // Fourth call reuses cached success.
+            let ok2 = c.vortex_account(Region::Asia, "42").await.unwrap();
+            assert_eq!(ok2["statistics"]["pvp"]["battles"], 99);
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn new_battle_resets_account_reuse_state() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |_| {
+            let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"77": {"statistics": {"pvp": {"battles": n}}}}})))
+        }));
+        let mut c = clients(http);
+        c.begin_battle(Vec::new());
+        paused().block_on(async {
+            assert_eq!(c.vortex_account(Region::Asia, "77").await.unwrap()["statistics"]["pvp"]["battles"], 1);
+            assert_eq!(c.vortex_account(Region::Asia, "77").await.unwrap()["statistics"]["pvp"]["battles"], 1);
+            c.begin_battle(Vec::new());
+            assert_eq!(c.vortex_account(Region::Asia, "77").await.unwrap()["statistics"]["pvp"]["battles"], 2);
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cached_row_missing_karma_or_full_fetches_once_via_opening_and_refresh() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let pvp = serde_json::json!({"battles": 50, "wins": 26, "damage_dealt": 2_500_000, "frags": 40, "survived_battles": 20, "premium_exp": 60_000});
+            if url.contains("/clans/") {
+                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"clan_id": 500, "role": "private", "joined_at": "2024-01-01T00:00:00", "clan": {"tag": "CLN"}}})));
+            }
+            if url.contains("/ships/pvp/") {
+                return (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"10": {"statistics": {"99": {"pvp": pvp}}}}})));
+            }
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"10": {"statistics": {"pvp": pvp, "pvp_solo": pvp, "basic": {"karma": 12, "created_at": 1_600_000_000}}}}})))
+        }));
+        let mut cache = crate::cache::PlayerCache::load(None);
+        let noapi = Options { karma: false, yuyuko: false, mode: Mode::NoApi };
+        let initial_plan = cache.plan(Region::Asia, &["Alice".into()], noapi, crate::cache::KEEP_SECS);
+        let cached_row = RawPlayer { status: Status::Ready, account_id: Some("10".into()), overall: Combat { battles: 40, wins: 20, ..Default::default() }, ..RawPlayer::new("Alice") };
+        cache.store(Region::Asia, &initial_plan, &[cached_row], noapi, true);
+
+        // Now upgrade to Full + karma: cached row needs karma/deep/clan, which refresh handles once.
+        let full = Options { karma: true, yuyuko: false, mode: Mode::Full };
+        let plan = cache.plan(Region::Asia, &["Alice".into()], full, crate::cache::KEEP_SECS);
+        let refresh_plan = plan.refresh(full).unwrap();
+        let mut c = clients(http);
+        c.begin_battle(refresh_plan.need_stats.clone());
+
+        let mut rows = plan.players.clone();
+        paused().block_on(async {
+            fetch_opening(&c, Region::Asia, &plan, full, c.refresh_stats(), |i, u| rows[i].apply(u)).await;
+            fetch_progressive(&c, Region::Asia, &refresh_plan, full, |i, u| {
+                rows[i].refresh(u);
+            })
+            .await;
+        });
+
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/10/")).count(), 1, "account must be fetched once: {sent:?}");
+        assert_eq!(sent.iter().filter(|u| u.ends_with("/10/clans/")).count(), 1, "clan must be fetched once: {sent:?}");
+        assert_eq!(rows[0].karma, Some(12));
+        assert!(rows[0].deep.is_some());
+        assert_eq!(rows[0].clan.as_ref().and_then(|c| c.clan_id), Some(500));
+    }
+
+    #[test]
+    fn incomplete_or_deleted_vortex_account_never_poisons_battle_reuse() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |_| {
+            let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                // 1st: deleted account -> must NOT cache
+                0 => (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"55": {"deleted": true, "statistics": {"pvp": {"battles": 10}}}}}))),
+                // 2nd: incomplete (only rank_solo, missing pvp) -> must NOT cache
+                1 => (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"55": {"statistics": {"rank_solo": {"battles": 10}}}}}))),
+                // 3rd: valid zero-battle account (pvp object present) -> cached!
+                _ => (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {"55": {"statistics": {"pvp": {"battles_count": 0}}}}}))),
+            }
+        }));
+        let mut c = clients(http);
+        c.begin_battle(Vec::new());
+        paused().block_on(async {
+            assert!(c.vortex_account(Region::Asia, "55").await.is_err());
+            assert!(c.vortex_account(Region::Asia, "55").await.is_err());
+            let ok = c.vortex_account(Region::Asia, "55").await.unwrap();
+            assert_eq!(ok["statistics"]["pvp"]["battles_count"], 0);
+            let reused = c.vortex_account(Region::Asia, "55").await.unwrap();
+            assert_eq!(reused["statistics"]["pvp"]["battles_count"], 0);
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn zero_battle_vortex_account_without_pvp_is_accepted_and_reused_with_arrival_time() {
+        let mut http = quick_http();
+        http.answer = Some(std::sync::Arc::new(move |_| {
+            (
+                Duration::ZERO,
+                Some(serde_json::json!({"status": "ok", "data": {"77": {"name": "Newbie", "statistics": {"basic": {"karma": 0}}}}})),
+            )
+        }));
+        let mut c = clients(http);
+        c.begin_battle(Vec::new());
+        paused().block_on(async {
+            let (acc1, at1) = c.vortex_account_timed(Region::Asia, "77").await.unwrap();
+            assert_eq!(acc1["name"], "Newbie");
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let (acc2, at2) = c.vortex_account_timed(Region::Asia, "77").await.unwrap();
+            assert_eq!(acc2["name"], "Newbie");
+            assert_eq!(at1, at2, "same-battle reuse must preserve upstream arrival timestamp");
+        });
+    }
+
+    #[test]
+    fn know_invalidates_stale_cache_when_anonymized_name_maps_to_new_account() {
+        let arena = crate::arena::parse_arena_bytes(
+            br#"{"vehicles":[{"id":1,"name":"Self","relation":0,"shipId":1},{"id":2,"name":"Player_002","relation":1,"shipId":2}],"matchGroup":"pvp","playersPerTeam":12}"#,
+        )
+        .unwrap();
+        let mut plan = Plan {
+            players: vec![
+                RawPlayer { account_id: Some("7000000001".into()), status: Status::Ready, ..RawPlayer::new("Self") },
+                // Cached from a previous battle under the same StreamerMode label Player_002
+                RawPlayer { account_id: Some("7001111111".into()), status: Status::Ready, karma: Some(99), ..RawPlayer::new("Player_002") },
+            ],
+            need_stats: vec![false, false],
+            need_extras: vec![false, false],
+            roster_human: vec![false, false],
+            ship_ids: vec![None, None],
+            bases: vec![None, None],
+        };
+        let ids = HashMap::from([
+            ("Self".into(), crate::live::replay::RosterAccount { human: Some(7_000_000_001), has_bot: false }),
+            ("Player_002".into(), crate::live::replay::RosterAccount { human: Some(7_002_222_222), has_bot: false }),
+        ]);
+        plan.know(&arena, &ids);
+        // Same account keeps its cached stats
+        assert_eq!(plan.players[0].status, Status::Ready);
+        assert!(!plan.need_stats[0]);
+        // Different account under Player_002 is reset and scheduled for fresh fetch
+        assert_eq!(plan.players[1].account_id.as_deref(), Some("7002222222"));
+        assert_ne!(plan.players[1].status, Status::Ready);
+        assert!(plan.players[1].karma.is_none());
+        assert!(plan.need_stats[1]);
+        assert!(plan.need_extras[1]);
     }
 }

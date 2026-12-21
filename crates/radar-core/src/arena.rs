@@ -52,6 +52,12 @@ pub fn is_bot_name(name: &str) -> bool {
     name.trim().starts_with(':')
 }
 
+/// An in-game StreamerMode placeholder (`Player_000`..`Player_999`): reused for a different account every battle,
+/// while keeping `vehicles[].id`, `shipId`, `relation`, and the raw replay roster intact.
+pub fn is_streamer_alias(name: &str) -> bool {
+    name.strip_prefix("Player_").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A localisation-key bot name used in operation / event battles (e.g. `IDS_OP_10_EN_0101`, `IDS_BER_TR_1`).
 /// Legal human nicknames can share this shape (e.g. `IDS_SNIPER`), so only apply it in modes that spawn key-named bots.
 pub fn is_key_bot_name(name: &str) -> bool {

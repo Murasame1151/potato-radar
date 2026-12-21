@@ -72,7 +72,9 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
 
     // why it moved at the swing on show
     let line = top + 134.0 + base(24.0, 16.0);
-    pen.text("录像回放 · 实验", x1, line, Align::Right, (13.0, 400, MUTE));
+    let tag_ink = (13.0, 400, MUTE);
+    let tag = "录像回放 · 实验";
+    pen.text(tag, x1, line, Align::Right, tag_ink);
     let Some(s) = current.map(|i| &p.swings[i]) else {
         pen.text("还没有拐点", x0, line, Align::Left, (16.0, 400, MUTE));
         return;
@@ -81,17 +83,22 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     pen.text(&when, x0, line, Align::Left, (16.0, 600, MUTE));
     let mut x = x0 + pen.width(&when, (16.0, 600, MUTE)) + 12.0;
     let why = why(s, b, v.prefs.zh);
-    let room = x1 - 130.0 - x - 150.0;
-    x += pen.ell(&why, x, line, room, Align::Left, (16.0, 600, INK)) + 14.0;
     let change = format!("{} → {}", pct(Some(s.p0 * 100.0), 1), pct(Some(s.p1 * 100.0), 1));
-    pen.text(&change, x, line, Align::Left, (16.0, 600, if s.p1 > s.p0 { US } else { THEM }));
+    let change_ink = (16.0, 600, if s.p1 > s.p0 { US } else { THEM });
+    let tag_w = pen.width(tag, tag_ink) + 12.0;
+    let change_w = pen.width(&change, change_ink);
+    let room = (x1 - tag_w - x - change_w - 14.0).max(0.0);
+    if room > 0.0 {
+        x += pen.cut(&why, x, line, room, Align::Left, (16.0, 600, INK)) + 14.0;
+    }
+    pen.text(&change, x, line, Align::Left, change_ink);
 }
 
 /// Every cause of a swing, in a line: a swing with none was left blank, and causes joined by "，" stayed Chinese in
 /// the other languages, which word a line part by part at " · " (2026-12-18).
 fn why(s: &Swing, b: &Battle, zh: bool) -> String {
     if s.causes.is_empty() {
-        return "原因不明".into();
+        return crate::lang::t("原因不明").into_owned();
     }
     // each worded on its own: the whole line read `{letter}点{}` across the " · " ("Cap A Cap being capped by enemy · B…")
     s.causes.iter().map(|c| crate::lang::t(&focus::cause(c, b, zh)).into_owned()).collect::<Vec<_>>().join(" · ")

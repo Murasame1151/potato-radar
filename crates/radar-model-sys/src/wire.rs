@@ -194,6 +194,16 @@ tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G);
 /// `Wire` for a struct, field by field in the order given (all of them; numbers for a tuple struct).
 #[macro_export]
 macro_rules! wire {
+    ($t:ty { $($f:tt),* ; .. }) => {
+        impl $crate::Wire for $t {
+            fn put(&self, w: &mut $crate::WireVec<u8>) {
+                $($crate::Wire::put(&self.$f, w);)*
+            }
+            fn take(r: &mut &[u8]) -> Option<Self> {
+                Some(Self { $($f: $crate::Wire::take(r)?),*, ..Default::default() })
+            }
+        }
+    };
     ($t:ty { $($f:tt),* $(,)? }) => {
         impl $crate::Wire for $t {
             fn put(&self, w: &mut $crate::WireVec<u8>) {

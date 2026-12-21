@@ -5,11 +5,13 @@ extern crate alloc;
 #[cfg(feature = "host")]
 extern crate std;
 
+mod j04;
 mod types;
 mod wire;
 #[cfg(feature = "host")]
 mod host;
 
+pub use j04::*;
 pub use types::*;
 pub use wire::{from_bytes, to_bytes, Wire};
 #[cfg(feature = "host")]
@@ -41,6 +43,15 @@ pub mod op {
 
 /// `rm_feed` operations on a live feed (one battle).
 pub mod feed_op {
+/// DamageRoster -> (). One session per feed until reset.
+    pub const DAMAGE_BEGIN:u32=0x4400;
+    /// DamageFrame -> DamageSnapshot. One complete game second.
+    pub const DAMAGE_STEP:u32=0x4401;
+    /// () -> Option<DamageSnapshot>. No state changes.
+    pub const DAMAGE_READ:u32=0x4402;
+    /// () -> (). Does not reset the win session.
+    pub const DAMAGE_RESET:u32=0x4403;
+
     /// (Vec<(Option<i64>, Token)>, Vec<(i64, DueSeat)>, Vec<(i64, Who)>) -> ()
     pub const PLAYERS: u32 = 1;
     pub const PLAN_VIEW: u32 = 2;
@@ -64,4 +75,9 @@ pub mod feed_op {
     /// hit)>> per roster entry, Vec<(seconds ago, entry that took it, entry that dealt it, damage, whether
     /// armour-piercing shells)> of the last minute's damage) -> Vec<Alert>.
     pub const CLAN_ALERTS: u32 = 10;
+    /// (FrameIn, J04Frame) -> FrameOut, using the operation-11 payload format.
+    pub const J04_FRAME: u32 = 11;
 }
+pub mod damage;
+
+pub mod joint;

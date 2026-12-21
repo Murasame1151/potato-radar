@@ -17,50 +17,138 @@ use std::time::{Duration, SystemTime};
 
 #[derive(Default)]
 pub(crate) struct Served {
+    /// Increments each time a new battle replaces the served state.
+    pub(crate) generation: u64,
     pub(crate) battle: Option<String>,
     /// Every live line of the current battle, oldest first.
     pub(crate) live: Vec<String>,
     /// What `live::swings` reads of those lines.
     pub(crate) frames: Vec<live::swings::Frame>,
+    /// Bumps whenever `frames` changes in place; paired with `(generation, frames.len())` to cache serialized swings.
+    pub(crate) frames_gen: u64,
+    /// Cached JSON array for `live::swings::swings(&frames)`.
+    pub(crate) swings_cache: Option<((u64, u64, usize), Arc<str>)>,
     /// Set by POST /refresh until `one_battle` has seen it.
     pub(crate) refresh: bool,
     /// The battle on show is still looking players up and writing them to the cache: the replay import waits.
     pub(crate) fetching: bool,
     /// The server of the battle on show, for POST /recent7.
     pub(crate) region: Option<game::Region>,
+    /// A guessed realm for which the opening roster never supplied enough voters.
+    pub(crate) pending_vote: bool,
+    /// Display-only J04 + D19 state, isolated from `live`, `frames`, and battle logs.
+    pub(crate) joint: crate::joint::JointDisplay,
 }
 
-/// POST /recent7's answer for one account: `{"recent": …}` (null: no battles in seven days), or `{"error": …}`. The
-/// shared cache first; Yuyuko where it has no week of the account, its answer handed back to the cache when it asks
-fn seven_days(file: &Path, region: game::Region, id: &str, cached: Option<Arc<relay::Relay>>, expected: &Path, rt: &tokio::runtime::Handle) -> String {
-    let ask = || {
-        rt.block_on(async {
-            let mut back = None;
-            if let (Some(r), Ok(n)) = (cached, id.parse::<u64>()) {
-                let table = radar_core::expected::cached(expected).ok();
-                // the user waits on this: a slow cache is passed over for Yuyuko
-                let heard = r.recent_within(region, n, Duration::from_secs(3)).await.unwrap_or_default();
-                if let Some(week) = heard.recent.as_ref().and_then(|x| relay::week(x, table.as_ref())) {
-                    return Ok(week);
-                }
-                if heard.empty {
-                    return Ok(None);
-                }
-                back = heard.ticket.map(|t| (r, n, t));
-            }
-            let (recent, answer) = fetch::seven_days(region, id).await?;
-            if let Some((r, n, t)) = back {
-                // handed back on the serve runtime: the user does not wait and pooled H2 connections stay alive
-                rt.spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(20), r.upload_yuyuko(&t, n, &answer)).await;
-                });
-            }
-            Ok(recent)
-        })
+/// POST /recent7's answer for one account: `{"recent": …, "ship_modes": …}`, or `{"error": …}`.
+/// Accepts either plain `"<id>"` or JSON `{"id": "...", "ship_id": "...", "yuyuko": true}`.
+/// Shared cache first; Yuyuko where it has no week of the account, its answer handed back to the cache when it asks
+fn seven_days(
+    file: &Path,
+    region: game::Region,
+    body: &str,
+    cached: Option<Arc<relay::Relay>>,
+    expected: &Path,
+    vortex: &Arc<radar_core::api::Http>,
+    rt: &tokio::runtime::Handle,
+) -> String {
+    let trimmed = body.trim();
+    let (id, ship_id, want_yuyuko) = if trimmed.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(trimmed).unwrap_or_default();
+        let id = v["id"].as_str().unwrap_or_default().trim().to_string();
+        let ship_id = v["ship_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let want_yuyuko = v["yuyuko"].as_bool().unwrap_or(true);
+        (id, ship_id, want_yuyuko)
+    } else {
+        (trimmed.to_string(), None, true)
     };
-    match radar_core::cache::seven_days(file, region, id, ask) {
-        Ok(recent) => serde_json::json!({ "recent": recent }),
-        Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+    let modes_file = file.with_file_name("ship_modes.json");
+    let fetch_modes = || async {
+        let sid = ship_id.as_deref()?;
+        let (modes_file, id_owned, sid_owned, vortex_http, rt_inner) = (modes_file.clone(), id.clone(), sid.to_string(), vortex.clone(), rt.clone());
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio::task::spawn_blocking(move || {
+                radar_core::cache::ship_modes(&modes_file, region, &id_owned, &sid_owned, || {
+                    rt_inner.block_on(fetch::ship_modes_with(&vortex_http, region, &id_owned, &sid_owned))
+                })
+                .ok()
+            }),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+    };
+    if !want_yuyuko {
+        let ship_modes = rt.block_on(fetch_modes());
+        return serde_json::json!({ "ship_modes": ship_modes }).to_string();
+    }
+    let fetch_recent = || {
+        let (file, id, cached, expected, rt_inner) = (file.to_path_buf(), id.clone(), cached.clone(), expected.to_path_buf(), rt.clone());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                radar_core::cache::seven_days(&file, region, &id, || {
+                    rt_inner.block_on(async {
+                        let mut back = None;
+                        let mut fallback = None;
+                        if let (Some(r), Ok(n)) = (cached, id.parse::<u64>()) {
+                            let table = radar_core::expected::cached(&expected).ok();
+                            // the user waits on this: a slow cache is passed over for Yuyuko
+                            let heard = r.recent_within(region, n, Duration::from_secs(3)).await.unwrap_or_default();
+                            let relay_recent = heard.recent.as_ref().and_then(|x| relay::week(x, table.as_ref()));
+                            if heard.ticket.is_none() {
+                                if let Some(week) = relay_recent {
+                                    return Ok(week);
+                                }
+                            }
+                            if heard.empty {
+                                return Ok(relay_recent.flatten());
+                            }
+                            fallback = relay_recent.flatten();
+                            back = heard.ticket.map(|t| (r, n, t));
+                        }
+                        match fetch::seven_days(region, &id).await {
+                            Ok((mut recent, answer)) => {
+                                if let Some((r, n, t)) = back {
+                                    // handed back on the serve runtime: the user does not wait and pooled H2 connections stay alive
+                                    rt_inner.spawn(async move {
+                                        let _ = tokio::time::timeout(Duration::from_secs(20), r.upload_yuyuko(&t, n, &answer)).await;
+                                    });
+                                }
+                                if let (Some(ref mut r), Some(fb)) = (&mut recent, &fallback) {
+                                    r.month = r.month.take().or_else(|| fb.month.clone());
+                                    if r.ships.is_empty() && !fb.ships.is_empty() {
+                                        r.ships = fb.ships.clone();
+                                    }
+                                    if let (Some(rw), Some(fw)) = (&mut r.week, &fb.week) {
+                                        if rw.club.is_none() {
+                                            rw.club = fw.club.clone();
+                                        }
+                                        if rw.div2.is_none() {
+                                            rw.div2 = fw.div2.clone();
+                                        }
+                                        if rw.div3.is_none() {
+                                            rw.div3 = fw.div3.clone();
+                                        }
+                                    }
+                                }
+                                Ok(recent.or(fallback))
+                            }
+                            Err(_) if fallback.is_some() => Ok(fallback),
+                            Err(e) => Err(e),
+                        }
+                    })
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+    };
+    let (recent_res, ship_modes) = rt.block_on(async { tokio::join!(fetch_recent(), fetch_modes()) });
+    match recent_res {
+        Ok(recent) => serde_json::json!({ "recent": recent, "ship_modes": ship_modes }),
+        Err(e) => serde_json::json!({ "error": format!("{e:#}"), "ship_modes": ship_modes }),
     }
     .to_string()
 }
@@ -273,7 +361,7 @@ pub(crate) fn startup_region(game_dir: &Path, rows: &[Row]) -> (game::Region, Op
 }
 
 /// Resolves the startup region and its source. Falls back to the newest battle row that tells a region, else Asia,
-/// as `Guessed` so port 5174 still opens and each battle re-detects.
+/// as `Guessed` so the server still opens and each battle re-detects.
 fn initial_region(game_dir: &Path, forced: Option<game::Region>, rows: &[Row]) -> (game::Region, one_battle::RegionSource) {
     if let Some(r) = forced {
         return (r, one_battle::RegionSource::Forced);
@@ -318,14 +406,30 @@ fn make_log_dir(data: &Path) -> Result<PathBuf> {
     Ok(log_dir)
 }
 
+fn listen(port: u16) -> Result<(TcpListener, u16)> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("端口 {port} 用不了"))?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
 pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool, use_relay: bool, beat: Option<String>, uploads: Vec<String>) -> Result<()> {
+    let preload = crate::preload::start();
     // seven-day stats are asked for one player at a time, when the user opens his row (POST /recent7), never for a roster
     let opts = fetch::Options { yuyuko: false, ..opts };
     let state = Arc::new(Mutex::new(Served::default()));
+    let desktop = std::env::var_os("RADAR_REPORT_PORT").is_some();
+    if desktop {
+        // The window holds the only input writer. A crash must also release this data folder.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            std::process::exit(0);
+        });
+    }
+    let _lock = crate::prune::lock_data(data)?;
+    let (listener, port) = listen(port)?;
     // the shared stats cache
     let beat_version = beat.clone();
     let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten().map(Arc::new);
-    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("端口 {port} 用不了"))?;
     let (log_dir, models, expected) = (make_log_dir(data)?, models_dir(data), data.join("expected.json"));
     // for the app's window, which sends it with every POST (`http::key`)
     write_local_key(data, http::key()).context("写不了本机接口的密钥")?;
@@ -410,14 +514,33 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             lock: feedback_lock,
             app_version: beat_version,
         };
-        let (served, seven_file, cached, table_file, layout) = (state.clone(), data.join("recent7.json"), relay.clone(), data.join("expected.json"), data.clone());
+        let (served, seven_file, cached, table_file, layout, vortex_http) = (
+            state.clone(),
+            data.join("recent7.json"),
+            relay.clone(),
+            data.join("expected.json"),
+            data.clone(),
+            Arc::new(fetch::vortex_http()?),
+        );
         let long = move |path: &str, body: &str| -> Option<http::Job> {
             let import = match path {
                 // the body is the account id; the server is the battle's, or else the one its id belongs to
                 "/recent7" => {
-                    let (file, id, cached, expected, rt) = (seven_file.clone(), body.trim().to_string(), cached.clone(), table_file.clone(), serve_rt.clone());
-                    let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.parse().ok()?))?;
-                    return Some(Box::new(move || seven_days(&file, region, &id, cached, &expected, &rt)));
+                    let (file, body, cached, expected, vortex, rt) = (
+                        seven_file.clone(),
+                        body.to_string(),
+                        cached.clone(),
+                        table_file.clone(),
+                        vortex_http.clone(),
+                        serve_rt.clone(),
+                    );
+                    let id = if body.trim().starts_with('{') {
+                        serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).unwrap_or_default()
+                    } else {
+                        body.trim().to_string()
+                    };
+                    let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.trim().parse().ok()?))?;
+                    return Some(Box::new(move || seven_days(&file, region, &body, cached, &expected, &vortex, &rt)));
                 }
                 "/feedback" => {
                     let (ctx, body) = (fb_ctx.clone(), body.to_string());
@@ -467,6 +590,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 }
                 one => match one.strip_prefix('/')?.split_once('/')? {
                     (id, "curve") => Some(serde_json::json!(history::curve(&logs, id)?).to_string()),
+                    (id, "pulls") => Some(history::pulls(&logs, id)?.to_string()),
                     (id, "players") => Some(match live::due::Ctx::load(&expected) {
                         Some(ctx) => history::players_judged(&logs, id, &ctx, &results),
                         None => history::players(&logs, id),
@@ -475,11 +599,19 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     (id, "review") => {
                         let ctx = live::due::Ctx::load(&expected);
                         let mut rows = store.rows();
-                        if let Some(acc) = history::battle_account(&logs, id) {
-                            let default_id = rows.iter().filter_map(|r| Some((r.id.as_str(), r.account?))).max_by(|a, b| a.0.cmp(b.0)).map(|(_, a)| a);
-                            rows.retain(|r| r.account == Some(acc) || (r.account.is_none() && Some(acc) == default_id));
-                        }
-                        Some(serde_json::json!(history::review(&logs, id, &replays, &results, &rows, ctx.as_ref())?).to_string())
+                        Some(
+                            serde_json::json!(history::review_for(&logs, id, &replays, &results, ctx.as_ref(), &mut rows, |acc, rows| {
+                                if let Some(acc) = acc {
+                                    let default_id = rows
+                                        .iter()
+                                        .filter_map(|r| Some((r.id.as_str(), r.account?)))
+                                        .max_by(|a, b| a.0.cmp(b.0))
+                                        .map(|(_, a)| a);
+                                    rows.retain(|r| r.account == Some(acc) || (r.account.is_none() && Some(acc) == default_id));
+                                }
+                            })?)
+                            .to_string(),
+                        )
                     }
                     _ => None,
                 },
@@ -499,6 +631,11 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             _ = kick.send(());
         };
         std::thread::spawn(move || http::http(listener, &state, history, import, long));
+    }
+    // Only the parent has this pipe. The listener is already serving and the POST key is in place.
+    if desktop {
+        use std::io::Write;
+        writeln!(std::io::stdout(), "{port}")?;
     }
     eprintln!("http://127.0.0.1:{port}/battle 和 /live；游戏目录 {}；等待对局…", game_dir.display());
     // At every start and beside everything else (the user, 2026-12-12: "船强弱和船表可以在每次启动的时候自己去拉取更新"):
@@ -568,6 +705,23 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // the battle being made again from its replay for the server, one at a time
     let mut again: Option<tokio::task::JoinHandle<()>> = None;
     let refresh_importing = importing.clone();
+    match preload.await {
+        Ok(true) => {
+            if let Some(st) = crate::preload::stats() {
+                eprintln!("联合模型预热完成: LIB_ID={} joint_ready=true edition={} ({:.1} ms)", st.lib_id, crate::preload::edition(Some(st)), st.elapsed_ms);
+            }
+        }
+        Ok(false) => {
+            if let Some(st) = crate::preload::stats() {
+                if st.disabled {
+                    eprintln!("联合模型已通过 RADAR_JOINT=0 关闭: LIB_ID={} joint_ready=false edition=disabled，使用原模型", st.lib_id);
+                } else {
+                    eprintln!("联合模型不可用: LIB_ID={} joint_ready=false edition={}，回退原模型", st.lib_id, crate::preload::edition(Some(st)));
+                }
+            }
+        }
+        Err(e) => eprintln!("联合模型预热任务异常 ({e})，回退原模型"),
+    }
     let plans = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型，用原来的赛前模型: {e:#}")).ok();
     let blame = live::model::Blame::load();
     {
@@ -591,11 +745,34 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 region = battle_region;
                 let current = arena.date_time.clone();
                 settle.current = replay_stamp(current.as_deref().unwrap_or_default());
+                let mut unconfirmed = (source == one_battle::RegionSource::Guessed).then(|| arena.clone());
+                let mut vote_due = std::time::Instant::now();
+                let mut voted = None;
                 let next = || {
                     queued = following(game_dir, &mut seen, &current);
+                    // Start the same battle afresh under its confirmed realm instead of combining rows, caches and live
+                    // estimates from different realms. A genuinely new battle always takes priority.
+                    if queued.is_none() && unconfirmed.is_some() && std::time::Instant::now() >= vote_due {
+                        vote_due = std::time::Instant::now() + Duration::from_secs(2);
+                        if !state.lock().unwrap().pending_vote {
+                            unconfirmed = None;
+                        } else if let Some(a) = unconfirmed.take() {
+                            if let Some(actual) = one_battle::late_vote(&a, data, &file, battle_region) {
+                                voted = Some(actual);
+                                queued = Some((file.clone(), a));
+                            } else {
+                                unconfirmed = Some(a);
+                            }
+                        }
+                    }
                     queued.is_some()
                 };
                 match one_battle::one_battle(&file, arena, battle_region, source, data, opts, personal, plans.as_ref(), relay.as_ref(), &uploads, &state, &log_dir, &mut settle, next).await {
+                    Ok(_) if voted.is_some() => {
+                        region = voted.unwrap_or(region);
+                        eprintln!("迟到的名单确认区服 {region:?}，重新读取本局");
+                        continue;
+                    }
                     Ok(used) => region = carry_region(region, source, used),
                     Err(e) => eprintln!("这一局出错: {e:#}"),
                 }
@@ -635,15 +812,17 @@ fn tick_upload(
     if let (Some(u), Some(r)) = (uploader.as_mut(), relay) {
         u.tick(r, "");
         // made on a task of its own: lookups and a replay run take seconds, and a battle may start meanwhile
-        if let Some(w) = again.as_ref().is_none_or(|j| j.is_finished()).then(|| u.take_wanted()).flatten() {
-            let (cfg, r) = (viewing.get().cloned(), r.clone());
-            *again = Some(tokio::spawn(async move {
-                let pack = match cfg {
-                    Some(cfg) => import::again(&cfg, &w.id).await,
-                    None => None,
-                };
-                upload::send_again(&r, w, pack).await;
-            }));
+        if !r.pack_resting() {
+            if let Some(w) = again.as_ref().is_none_or(|j| j.is_finished()).then(|| u.take_wanted()).flatten() {
+                let (cfg, r) = (viewing.get().cloned(), r.clone());
+                *again = Some(tokio::spawn(async move {
+                    let pack = match cfg {
+                        Some(cfg) => import::again(&cfg, &w.id).await,
+                        None => None,
+                    };
+                    upload::send_again(&r, w, pack).await;
+                }));
+            }
         }
     }
 }
@@ -670,6 +849,7 @@ fn tick_refresh(
         refresher.cancel_for_battle();
         return;
     }
+    refresher.set_deferred(uploader.map_or_else(Default::default, upload::Uploader::deferred_ids));
     refresher.tick(relay, cfg);
 }
 
@@ -877,7 +1057,9 @@ impl Settle {
             l.kick();
         }
         if id == self.current {
-            self.state.lock().unwrap().live.push(line);
+            let mut s = self.state.lock().unwrap();
+            s.live.push(line);
+            s.joint.clear_damage();
         }
     }
 }
@@ -960,6 +1142,19 @@ pub(crate) fn replay_stamp(date_time: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_port_reports_the_bound_loopback_even_when_the_previous_port_is_busy() {
+        let (first, old) = listen(crate::DEFAULT_PORT).unwrap();
+        let (second, port) = listen(crate::DEFAULT_PORT).unwrap();
+        assert!(first.local_addr().unwrap().ip().is_loopback());
+        assert_ne!(old, port);
+        assert_ne!(port, 0);
+        assert_eq!(second.local_addr().unwrap(), ([127, 0, 0, 1], port).into());
+        assert!(listen(port).is_err(), "explicit ports must not silently change");
+        let _peer = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(second.accept().is_ok());
+    }
     use std::time::Instant;
 
     #[test]
@@ -2055,7 +2250,8 @@ mod tests {
         let (file, expected) = (dir.join("recent7.json"), dir.join("expected.json"));
         let r_bg = relay.clone();
         let rt = tokio::runtime::Handle::current();
-        let out = std::thread::spawn(move || seven_days(&file, game::Region::Asia, "7", Some(r_bg), &expected, &rt)).join().unwrap();
+        let vortex = Arc::new(fetch::vortex_http().unwrap());
+        let out = std::thread::spawn(move || seven_days(&file, game::Region::Asia, "7", Some(r_bg), &expected, &vortex, &rt)).join().unwrap();
         let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(reply["recent"]["battles"], 10, "{reply}");
 

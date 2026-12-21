@@ -55,6 +55,8 @@ pub struct Lists<'a> {
     pub running: Option<&'a str>,
     /// 帮助和反馈: feedback card state when on the help tab.
     pub feedback: Option<FeedbackView<'a>>,
+    /// Cached `history::hist_rows` so `history` and `mode_segments` don't clone/sort every frame.
+    pub hist_days: Option<&'a [(String, Vec<history::Entry>)]>,
 }
 
 /// Outcome of the last feedback send, shown in place inside the feedback card.
@@ -103,7 +105,6 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let segments = stats_mode_segments(a);
     let mode = super::history::active_mode(v.mode, &segments);
     let clan = mode == recent::BattleMode::Clan;
-    let logged = super::history::logged_map(d);
     let (y, card_gap) = if segments.len() >= 2 {
         (mode_switch(pen, &segments, mode, v, pen.pane.0, y + 6.0, pen.pane.1 - pen.pane.0), 10.0)
     } else {
@@ -125,14 +126,20 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     y = notice(pen, got, y);
     let shown = v.stats.shown.and_then(|k| summary.days.get_key_value(k.as_str()));
     let (day, card) = shown.map_or((None, week), |(k, c)| (Some(k.as_str()), c));
+    let logged = if day.is_some() { super::history::logged_map(d) } else { HashMap::new() };
     // the old day fades, then the new one comes in block by block
     let fx = v.fx;
-    let out = if v.stats.shown != v.stats.day && fx.out < 0.1 { 1.0 - ease("power1.out", fx.out, 0.1) } else { 1.0 };
+    let out = if v.stats.shown != v.stats.day && fx.out < anim::DAY_OUT_D {
+        1.0 - anim::ease_at(&anim::DAY_OUT, fx.out, anim::DAY_OUT_D)
+    } else {
+        1.0
+    };
     let block = |pen: &mut Pen, i: usize, draw: &mut dyn FnMut(&mut Pen) -> f32| {
-        let first = pen.items.len();
-        let bottom = draw(pen);
-        let t = ease("power2.out", fx.enter - 0.02 * i as f32, 0.24);
-        shade(&mut pen.items[first..], out * t, 0.0, 8.0 * (1.0 - t));
+        let mut bottom = 0.0;
+        let t = anim::ease_at(&anim::DATA_CARD, fx.enter - 0.03 * i as f32, anim::DATA_CARD_D);
+        pen.with_group(0.0, 8.0 * (1.0 - t), 1.0, (0.0, 0.0), out * t, |pen| {
+            bottom = draw(pen);
+        });
         bottom
     };
     y = block(pen, 0, &mut |pen| summary_block(pen, a, card, day.is_some(), clan, v, y));
@@ -174,16 +181,16 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     let today = today(a);
     // the marker, under the rows
     let picked = keys.iter().position(|k| k.map(|k| Day::of(k)) == v.stats.day).unwrap_or(0) as f32;
-    let at = v.fx.marker_from + (picked - v.fx.marker_from) * ease("power3.out", v.fx.marker, 0.25);
+    let at = v.fx.marker_from + (picked - v.fx.marker_from) * anim::ease_at(&anim::DAY_MARKER, v.fx.marker, anim::DAY_MARKER_D);
     pen.item(Kind::PushClip { rect: frame, radius: 8.0 });
     pen.fill(left, top + 32.0 + 40.0 * at, frame.w, 40.0, 0.0, MARK);
     pen.fill(left, top + 32.0 + 40.0 * at, 3.0, 40.0, 0.0, INK);
     pen.item(Kind::PopClip);
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
-    let mode_name = mode.label();
-    let me = d.me.map_or_else(|| mode_name.to_string(), |n| format!("{n} · {mode_name}"));
-    mid_ell(pen, &me, col[0].0, c, col[2].1 - col[0].0, head);
+    let mode_name = crate::lang::t(mode.label());
+    let me = d.me.map_or_else(|| mode_name.clone().into_owned(), |n| format!("{n} · {mode_name}"));
+    pen.cut(&me, col[0].0, c - head.0 * 0.75 + base(head.0 * 1.5, head.0), col[2].1 - col[0].0, Align::Left, head);
     mid(pen, "胜率", col[3].1, c, Align::Right, head);
     mid(pen, "伤害", col[4].1, c, Align::Right, head);
     if !clan {
@@ -191,8 +198,15 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     }
     pen.tip(Rect::new(left, top, frame.w, 32.0), "days");
     let size = if narrow { 15.0 } else { 16.5 };
+    let (vis_top, vis_bot) = (pen.clip.y - 40.0, pen.clip.bottom() + 0.5);
     for (i, key) in keys.iter().enumerate() {
         let y = top + 32.0 + 40.0 * i as f32;
+        if y > vis_bot {
+            break;
+        }
+        if y + 40.0 < vis_top {
+            continue;
+        }
         let hit = Hit::Day(key.map(|k| Day::of(k)));
         let on = hit == Hit::Day(v.stats.day);
         if v.hover == Some(hit) && !on {
@@ -229,7 +243,7 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
 /// The numbers before the day changed, counted towards those of `g`.
 fn counted(g: &Group, fx: Fx) -> [f32; 7] {
     let to = [recent::gap(g.pr.unwrap_or(0.0)) as f32, g.pr.unwrap_or(0.0) as f32, g.battles as f32, g.win as f32, g.damage as f32, g.kills as f32, g.xpw as f32];
-    let t = ease("power2.out", fx.enter, 0.4);
+    let t = anim::ease_at(&anim::DATA_COUNT, fx.enter, anim::DATA_COUNT_D);
     std::array::from_fn(|i| fx.from[i] + (to[i] - fx.from[i]) * t)
 }
 /// What the counters start from when the day changes: banner gap, PR, then the five tiles.
@@ -381,8 +395,9 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, logged: &HashMap<&str, &Past>, v
                 pen.fill(column.x, column.y, column.w, column.h, 3.0, Color { a: 0.14, ..INK });
             }
             // the columns come in one after the other, the oldest first
-            let g = ease("power3.out", v.fx.grow - (0.06 + 0.2 * (k * per + i) as f32 / n), 0.3);
-            shade(&mut pen.items[first..], g, 0.0, 4.0 * (1.0 - g));
+            let delay = 0.04 + 0.18 * (k * per + i) as f32 / n.max(1.0);
+            let g = anim::ease_at(&anim::DATA_BAR, v.fx.grow - delay, anim::DATA_BAR_D);
+            shade(&mut pen.items[first..], g.clamp(0.0, 1.0), 0.0, 4.0 * (1.0 - g));
             let area = Rect::new(x, y, slot, column.h + word_h);
             pen.hit(area, Hit::Pick(id));
             let ship = recent::ship_name(&row.ship, &a.ships, pen.zh);
@@ -402,12 +417,12 @@ fn hand(pen: &mut Pen, a: &Answer, card: &Card, logged: &HashMap<&str, &Past>, v
     // the battle picked from the chart, as a row right under it
     if let Some(row) = v.stats.pick.and_then(|p| card.rows.iter().find(|r| Id::of(&r.id) == p)) {
         let y = bottom - 2.0;
-        let first = pen.items.len();
         let cols = recent::picked_cols(f64::from(cq(v)));
         let past = logged.get(row.id.as_str());
-        battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
-        let k = ease("power2.out", v.fx.pick, 0.2);
-        shade(&mut pen.items[first..], k, 0.0, 6.0 * (1.0 - k));
+        let k = anim::ease_at(&anim::DRAWER_OPEN, v.fx.pick, 0.20);
+        pen.with_group(0.0, 6.0 * (1.0 - k), 1.0, (0.0, 0.0), k, |pen| {
+            battle_row(pen, a, row, &cols, Rect::new(left, y, right - left, 36.0), 16.0, Rows::Pick, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
+        });
         bottom = y + 36.0 + 10.0;
     }
     if let Some(l) = card.lean {
@@ -459,7 +474,7 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
         pen.text(&format!("{}%", (p * 100.0).round()), ox + l - 8.0, y(p) + 5.0, Align::Right, quiet);
     }
     // the lines come in from the left
-    let reveal = ease("power2.out", v.fx.grow - 0.06, 0.4);
+    let reveal = anim::ease_at(&anim::DATA_COUNT, v.fx.grow - 0.04, 0.36);
     pen.item(Kind::PushClip { rect: Rect::new(ox, oy, wd * reveal, hh), radius: 0.0 });
     // the columns first, under the lines: against at the bottom, for on top, as tall together as the spread
     for (i, (_, c)) in days.iter().enumerate() {
@@ -503,7 +518,7 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
         pen.hit(hit, Hit::Day(Some(Day::of(key))));
         pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(key, c)), false, 0.0);
     }
-    shade(&mut pen.items[dots..], ease("power1.out", v.fx.grow - 0.3, 0.2), 0.0, 0.0);
+    shade(&mut pen.items[dots..], anim::ease_at(&anim::PAGE_FADE, v.fx.grow - 0.26, 0.20), 0.0, 0.0);
     for (i, (key, c)) in days.iter().enumerate() {
         pen.text(key.get(5..).unwrap_or(key), x(i), oy + hh - 22.0, Align::Center, quiet);
         pen.text(&format!("{} 场", c.total.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
@@ -551,8 +566,10 @@ fn region(pen: &mut Pen, which: Table, top: f32, rows: usize, content: f32, v: &
     let full = content + if open { 34.0 } else { 0.0 };
     let target = if long && !open { recent::folded(which, low(v)) as f32 } else { full };
     let (since, from) = v.fx.fold[i];
-    let h = from + (target - from) * ease("power2.inOut", since, 0.3);
-    let h = if since >= 0.3 { target } else { h };
+    let dur = if open { anim::DRAWER_OPEN_D } else { anim::DRAWER_CLOSE_D };
+    let curve = if open { &anim::DRAWER_OPEN } else { &anim::DRAWER_CLOSE };
+    let h = from + (target - from) * anim::ease_at(curve, since, dur);
+    let h = if since >= dur { target } else { h };
     let area = Rect::new(left, top, right - left, h);
     pen.heights[i] = h;
     let mut at = if which == Table::Rows { v.stats.rows } else { v.stats.ships };
@@ -601,13 +618,28 @@ fn rows_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, mode: r
     let content = 36.0 * rows.len() as f32 + if midnight.is_some() { 24.0 } else { 0.0 };
     let (left, right) = pen.pane;
     let bottom = region(pen, Table::Rows, top + 32.0, rows.len(), content, v, &mut |pen, mut y| {
+        if pen.clip.h <= 0.0 {
+            return;
+        }
+        // 1-row margin above absorbs `fx.enter` downward shift; bottom stays tight so no text emits past `PAGE_H`.
+        let (vis_top, vis_bot) = (pen.clip.y - 36.0, pen.clip.bottom() + 0.5);
         for (i, b) in rows.iter().enumerate() {
-            if midnight == Some(i) {
-                divider(pen, left, right - BAR, y, recent::MIDNIGHT);
-                y += 24.0;
+            if y > vis_bot {
+                break;
             }
-            let past = logged.get(b.id.as_str());
-            battle_row(pen, a, b, &cols, Rect::new(left, y, right - left - BAR, 36.0), 12.0, Rows::Day, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
+            if midnight == Some(i) {
+                if y + 24.0 >= vis_top {
+                    divider(pen, left, right - BAR, y, recent::MIDNIGHT);
+                }
+                y += 24.0;
+                if y > vis_bot {
+                    break;
+                }
+            }
+            if y + 36.0 >= vis_top {
+                let past = logged.get(b.id.as_str());
+                battle_row(pen, a, b, &cols, Rect::new(left, y, right - left - BAR, 36.0), 12.0, Rows::Day, v, past.is_some(), false, past.is_some_and(|p| p.battle.imported));
+            }
             y += 36.0;
         }
     });
@@ -732,27 +764,41 @@ fn ships_table(pen: &mut Pen, a: &Answer, card: &Card, day: Option<&str>, clan: 
     let content = 34.0 * n as f32 + if few_at.is_some() { 24.0 } else { 0.0 };
     let size = if wide(w) { 16.0 } else { 15.0 };
     let bottom = region(pen, Table::Ships, top + 32.0, n, content, v, &mut |pen, mut y| {
+        if pen.clip.h <= 0.0 {
+            return;
+        }
+        let (vis_top, vis_bot) = (pen.clip.y - 34.0, pen.clip.bottom() + 0.5);
         for (i, s) in list.iter().enumerate() {
+            if y > vis_bot {
+                break;
+            }
             if few_at == Some(i) {
-                divider(pen, left, right - BAR, y, recent::FEW_DIVIDER);
+                if y + 24.0 >= vis_top {
+                    divider(pen, left, right - BAR, y, recent::FEW_DIVIDER);
+                }
                 y += 24.0;
+                if y > vis_bot {
+                    break;
+                }
             }
-            let few = few_at.is_some_and(|f| i >= f);
-            let row = Rect::new(left, y, right - left - BAR, 34.0);
-            pen.hairline(row.x, row.y, row.w);
-            let c = y + 17.0 + pen.hair / 2.0;
-            let info = a.ships.get(&s.ship);
-            let tier = info.map_or("", |i| recent::tier(i.tier));
-            let name = recent::ship_name(&s.ship, &a.ships, pen.zh);
-            let mut x = spans[0].0;
-            if !narrow {
-                mid(pen, tier, x, c, Align::Left, quiet);
-                x += pen.width(tier, quiet).max(24.0) + 4.0;
+            if y + 34.0 >= vis_top {
+                let few = few_at.is_some_and(|f| i >= f);
+                let row = Rect::new(left, y, right - left - BAR, 34.0);
+                pen.hairline(row.x, row.y, row.w);
+                let c = y + 17.0 + pen.hair / 2.0;
+                let info = a.ships.get(&s.ship);
+                let tier = info.map_or("", |i| recent::tier(i.tier));
+                let name = recent::ship_name(&s.ship, &a.ships, pen.zh);
+                let mut x = spans[0].0;
+                if !narrow {
+                    mid(pen, tier, x, c, Align::Left, quiet);
+                    x += pen.width(tier, quiet).max(24.0) + 4.0;
+                }
+                mid_ell(pen, &name, x, c, spans[0].1 - x, (size, 600, if few { MUTE } else { INK }));
+                figures(pen, &s.g, &spans, head_indices.len() - 1, size, c, narrow, clan);
+                let title = recent::ship_title(info.map_or(0, |i| i.tier), &name);
+                pen.say(row, "group", Words::Table(recent::group_tip_for(&title, &s.g, clan), false), true, NAV - 17.0);
             }
-            mid_ell(pen, &name, x, c, spans[0].1 - x, (size, 600, if few { MUTE } else { INK }));
-            figures(pen, &s.g, &spans, head_indices.len() - 1, size, c, narrow, clan);
-            let title = recent::ship_title(info.map_or(0, |i| i.tier), &name);
-            pen.say(row, "group", Words::Table(recent::group_tip_for(&title, &s.g, clan), false), true, NAV - 17.0);
             y += 34.0;
         }
     });
@@ -773,8 +819,7 @@ fn head_at(spans: &[(f32, f32)], i: usize, clan: bool) -> (f32, Align) {
 #[allow(clippy::too_many_arguments)]
 fn figures(pen: &mut Pen, g: &Group, spans: &[(f32, f32)], n: usize, size: f32, c: f32, narrow: bool, clan: bool) {
     let all = recent::cells(g, !narrow);
-    let shown: Vec<&(String, Option<u32>)> = all.iter().enumerate().filter(|(j, _)| !(clan && *j == 1)).map(|(_, cell)| cell).take(n).collect();
-    for (j, (text, color)) in shown.into_iter().enumerate() {
+    for (j, (text, color)) in all.iter().enumerate().filter(|&(j, _)| !(clan && j == 1)).map(|(_, cell)| cell).take(n).enumerate() {
         let is_pr = !clan && j == 1;
         let fg = match color {
             Some(c) if !(clan && matches!(j, 2 | 3)) => hex(*c),
@@ -799,5 +844,63 @@ fn figures(pen: &mut Pen, g: &Group, spans: &[(f32, f32)], n: usize, size: f32, 
             continue;
         }
         mid(pen, text, x, c, align, ink);
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::super::tests::{Flat, lists, long_day};
+    use super::*;
+
+    fn scrolled(at: f32) -> Scroll {
+        let mut s = Scroll::default();
+        s.fit(100.0, 1e5);
+        s.jump(at);
+        s
+    }
+
+    #[test]
+    fn viewport_culling_keeps_height_and_skips_offscreen_rows() {
+        let mut got = long_day(36);
+        let (day_key, newest_id, oldest_id) = {
+            let (k, card) = got.answer.summary.days.iter_mut().next_back().unwrap();
+            if let Some(base) = card.ships.first().cloned() {
+                card.ships = (0..30).map(|i| recent::ShipRow { ship: format!("perf_ship_{i}"), ..base.clone() }).collect();
+            }
+            let newest = card.rows.last().unwrap().id.clone();
+            let oldest = card.rows.first().unwrap().id.clone();
+            (k.clone(), newest, oldest)
+        };
+        let day = Some(Day::of(&day_key));
+        let d = lists(&got, &[]);
+        let open_hits = |p: &Page| p.hits.iter().filter(|(_, h)| matches!(h, Hit::Open(_))).count();
+
+        let top_v = View { tab: Tab::Stats, size: (840.0, 3000.0), scale: 1.0, stats: Stats { day, shown: day, ..Default::default() }, ..Default::default() };
+        let top_p = super::super::page(&Model::default(), &d, &top_v, &Flat);
+        let bot_v = View { stats: Stats { rows: scrolled(1e5), ships: scrolled(1e5), ..top_v.stats }, ..top_v };
+        let bot_p = super::super::page(&Model::default(), &d, &bot_v, &Flat);
+
+        // Heights and scrollbar metrics are identical regardless of scroll offset.
+        assert_eq!(top_p.heights, bot_p.heights);
+        assert_eq!(top_p.rows, bot_p.rows);
+        assert_eq!(top_p.ships, bot_p.ships);
+        assert_eq!(top_p.rows.unwrap().content, 36.0 * 36.0);
+        // Culled folded tables emit only visible rows (plus 1-row top margin), never all 36 battles.
+        assert!(open_hits(&top_p) < 16, "expected culled rows at top, got {}", open_hits(&top_p));
+        assert!(open_hits(&bot_p) < 16, "expected culled rows at bottom, got {}", open_hits(&bot_p));
+        assert!(top_p.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of(&newest_id))));
+        assert!(!top_p.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of(&oldest_id))));
+        assert!(!bot_p.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of(&newest_id))));
+        assert!(bot_p.hits.iter().any(|(_, h)| *h == Hit::Open(Id::of(&oldest_id))));
+
+        // Unfolded inside PAGE_H: pane content height matches unclipped layout while offscreen rows are skipped.
+        let tall_v = View { tab: Tab::Stats, size: (840.0, 4000.0), scale: 1.0, stats: Stats { day, shown: day, open: [true; 2], ..Default::default() }, ..Default::default() };
+        let tall_p = super::super::page(&Model::default(), &d, &tall_v, &Flat);
+        let clip_top = super::super::page(&Model::default(), &d, &View { size: (840.0, PAGE_H), ..tall_v }, &Flat);
+        let clip_bot = super::super::page(&Model::default(), &d, &View { size: (840.0, PAGE_H), pane: scrolled(1e5), ..tall_v }, &Flat);
+        assert_eq!(clip_top.heights, tall_p.heights);
+        assert_eq!(clip_top.pane.unwrap().content, clip_bot.pane.unwrap().content);
+        assert!(clip_top.scene.items.len() < tall_p.scene.items.len());
+        assert!(clip_bot.scene.items.len() < tall_p.scene.items.len());
     }
 }

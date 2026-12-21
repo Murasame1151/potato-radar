@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 pub const ROSTER: u32 = 0x1_001d;
 
 const ACCOUNT: i64 = 0;
+const ID: i64 = 15;
 const NAME: i64 = 31;
 const SHIP: i64 = 40;
 const TEAM: i64 = 42;
@@ -98,7 +99,8 @@ fn players(data: &[u8]) -> Option<Vec<Vec<(i64, Obj)>>> {
     Some(list.into_iter().map(pairs).collect())
 }
 
-/// `vehicles` as tempArenaInfo.json has them: account id, name, relation (0 the player, 1 his team, 2 the other) and ship.
+/// `vehicles` as tempArenaInfo.json has them: roster entity id (falling back to account id in minimal fixtures), name,
+/// relation (0 the player, 1 his team, 2 the other) and ship.
 fn vehicles(players: &[Vec<(i64, Obj)>], me: &str) -> Value {
     let get = |p: &[(i64, Obj)], k: i64| p.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
     let name = |p: &[(i64, Obj)]| match get(p, NAME) {
@@ -109,7 +111,7 @@ fn vehicles(players: &[Vec<(i64, Obj)>], me: &str) -> Value {
     let my_team = players.iter().find(|p| name(p) == me).and_then(|p| int(p, TEAM));
     let rows = players.iter().filter_map(|p| {
         let relation = if name(p) == me { 0 } else if int(p, TEAM) == my_team { 1 } else { 2 };
-        Some(json!({ "id": int(p, ACCOUNT)?, "name": name(p), "relation": relation, "shipId": int(p, SHIP)? }))
+        Some(json!({ "id": int(p, ID).or_else(|| int(p, ACCOUNT))?, "name": name(p), "relation": relation, "shipId": int(p, SHIP)? }))
     });
     Value::Array(rows.collect())
 }
@@ -892,6 +894,60 @@ pub(crate) mod tests {
         let kinds: Vec<(u32, f32)> = std::iter::from_fn(|| super::super::replay::next_packet(&stream, &mut pos).map(|p| (p.kind, p.time))).collect();
         assert_eq!(kinds, [(ROSTER, 1.0), (0x23, 2.0), (5, 3.0), (0x1_0036, 0.0), (0x22, 3.0)]);
         assert_eq!(super::super::replay::results(&stream).unwrap()["accountDBID"], 7);
+    }
+
+    #[test]
+    fn adapt_vehicles_use_roster_entity_id_for_accounts_for() {
+        use std::io::Write;
+        let u32_mp = |v: u32| [&[0xce][..], &v.to_be_bytes()].concat();
+        let row = |id: u32, acc: u32, name: &[u8], ship: u8, team: u8| {
+            [
+                &[0x95, 0x92, 0x00][..],
+                &u32_mp(acc),
+                &[0x92, 15],
+                &u32_mp(id),
+                &[0x92, 31, 0xa0 | name.len() as u8],
+                name,
+                &[0x92, 40, ship, 0x92, 42, team],
+            ]
+            .concat()
+        };
+        let list = [
+            &[0x93][..],
+            &row(1001, 500_000_001, b"me", 50, 1),
+            &row(1002, 500_000_002, b"ally", 51, 1),
+            &row(1003, 500_000_003, b"foe", 52, 0),
+        ]
+        .concat();
+        let zip = |b: &[u8]| {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(b).unwrap();
+            z.finish().unwrap()
+        };
+        let block = |b: Vec<u8>| [&(b.len() as u32).to_le_bytes()[..], &b].concat();
+        let body = [&[0u8; 9][..], &block(zip(&[0x80])), &block(zip(&list)), &block(zip(&[0x90])), &block(zip(&[0x90]))].concat();
+
+        let mut stream = packet(29, 1.0, &body);
+        let mut arena = json!({ "playerName": "me", "clientVersionFromXml": "26,12,0,8873943" });
+        adapt(&mut arena, &mut stream, None);
+        let parsed = crate::arena::parse_arena_bytes(&serde_json::to_vec(&arena).unwrap()).unwrap();
+        let ids: Vec<i64> = parsed.vehicles.iter().map(|v| v.id).collect();
+        assert_eq!(ids, [1001, 1002, 1003]);
+
+        let keys = json!({ "0": "accountDBID", "15": "id", "31": "name", "40": "shipParamsId", "42": "teamId" });
+        let defs: super::super::Defs = serde_json::from_value(json!({
+            "version": "26_12_0",
+            "types": [],
+            "entities": [],
+            "hooks": {},
+            "players": { "player": keys, "bot": keys, "observer": keys }
+        }))
+        .unwrap();
+        let got = super::super::replay::accounts_for(defs, &stream, &parsed.vehicles);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.get("me"), Some(&super::super::replay::RosterAccount { human: Some(500_000_001), has_bot: false }));
+        assert_eq!(got.get("ally"), Some(&super::super::replay::RosterAccount { human: Some(500_000_002), has_bot: false }));
+        assert_eq!(got.get("foe"), Some(&super::super::replay::RosterAccount { human: Some(500_000_003), has_bot: false }));
     }
 
     #[test]

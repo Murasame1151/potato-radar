@@ -67,6 +67,7 @@ pub fn parse_deep(account: &Value) -> Option<DeepStats> {
         div2_wins: div2["wins"].as_u64().unwrap_or(0),
         div3_battles: u64_of(div3, "battles", "battles_count"),
         div3_wins: div3["wins"].as_u64().unwrap_or(0),
+        rank_damage: rank["damage_dealt"].as_u64(),
     })
 }
 
@@ -136,16 +137,24 @@ pub fn parse_clan_info(clan_id: i64, v: &Value) -> Option<ClanInfo> {
     }
     let cv = v.get("clanview").filter(|cv| cv.is_object())?;
     let (wl, mx) = (&cv["wows_ladder"], &cv["wows_ladder"]["max_position"]);
-    Some(ClanInfo {
+    let info = ClanInfo {
         clan_id,
-        tag: cv["clan"]["tag"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+        tag: cv["clan"]["tag"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
         league: wl["league"].as_i64(),
         division: wl["division"].as_i64(),
         public_rating: wl["public_rating"].as_f64(),
         max_league: mx["league"].as_i64(),
         max_division: mx["division"].as_i64(),
         max_public_rating: mx["public_rating"].as_f64(),
-    })
+    };
+    let has_data = info.tag.is_some()
+        || info.league.is_some()
+        || info.division.is_some()
+        || info.public_rating.is_some()
+        || info.max_league.is_some()
+        || info.max_division.is_some()
+        || info.max_public_rating.is_some();
+    has_data.then_some(info)
 }
 
 impl Account {
@@ -236,6 +245,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release gate p20-5"]
+    fn audit_p20_empty_clanview_is_not_a_ladder() {
+        for cv in [serde_json::json!({}), serde_json::json!({"clan":{"tag":" "},"wows_ladder":{}})] {
+            assert!(parse_clan_info(42, &serde_json::json!({"clanview": cv})).is_none());
+        }
+        for cv in [serde_json::json!({"clan":{"tag":"ABC"}}), serde_json::json!({"wows_ladder":{"max_position":{"league":0}}})] {
+            assert!(parse_clan_info(42, &serde_json::json!({"clanview": cv})).is_some());
+        }
+    }
+
+    #[test]
     fn clan_info_validation() {
         for bad in [
             serde_json::json!({"clanview": null}),
@@ -288,5 +308,21 @@ mod tests {
         let hidden = Account::from_vortex(&serde_json::json!({"name": "Player_1", "hidden_profile": true, "created_at": 100})).unwrap();
         assert!(hidden.hidden);
         assert_eq!(hidden.deep.map(|d| (d.has_pvp, d.created_at)), Some((false, Some(100))));
+    }
+
+    #[test]
+    fn parse_deep_reads_rank_damage_and_preserves_legacy_serde() {
+        let v = serde_json::json!({
+            "statistics": {
+                "pvp": {"battles_count": 20, "wins": 10},
+                "rank_solo": {"battles_count": 12, "wins": 7, "premium_exp": 18000, "damage_dealt": 720000}
+            }
+        });
+        let d = parse_deep(&v).unwrap();
+        assert_eq!((d.rank_battles, d.rank_wins, d.rank_xp, d.rank_damage), (12, 7, 18000, Some(720_000)));
+        let mut legacy_val = serde_json::to_value(DeepStats { has_pvp: true, rank_battles: 5, ..Default::default() }).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("rank_damage");
+        let legacy: DeepStats = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy.rank_damage, None);
     }
 }

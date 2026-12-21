@@ -170,6 +170,12 @@ impl Masks {
 }
 
 impl CacheHint {
+    /// Copies only `other`'s `deep` provenance onto `dst` when a same-timestamp merge adopted `other`'s `deep`.
+    pub(crate) fn adopt_deep(dst: &mut Option<Self>, other: Option<Self>) {
+        let Some(deep) = other.and_then(|h| h.deep) else { return };
+        dst.get_or_insert_with(Self::default).deep = Some(deep);
+    }
+
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
         let v = Value::deserialize(d)?;
         let Ok(h) = serde_json::from_value::<Self>(v) else { return Ok(None) };

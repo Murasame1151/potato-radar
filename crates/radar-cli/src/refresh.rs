@@ -103,6 +103,7 @@ pub(crate) struct Refresher {
     modes: Vec<String>,
     phase: Phase,
     passed: HashSet<String>,
+    deferred: HashSet<String>,
     last: Option<Instant>,
 }
 
@@ -531,8 +532,13 @@ impl Refresher {
             modes,
             phase: Phase::Unloaded,
             passed: HashSet::new(),
+            deferred: HashSet::new(),
             last: None,
         }
+    }
+
+    pub(crate) fn set_deferred(&mut self, ids: HashSet<String>) {
+        self.deferred = ids;
     }
 
     pub(crate) fn cancel_for_battle(&mut self) {
@@ -659,7 +665,7 @@ impl Refresher {
         SFut: std::future::Future<Output = anyhow::Result<u16>> + Send + 'static,
     {
         self.poll_phase(now, cfg);
-        if relay.resting() || self.last.is_some_and(|t| t.elapsed() < MIN_GAP) {
+        if relay.pack_resting() || self.last.is_some_and(|t| t.elapsed() < MIN_GAP) {
             return;
         }
         if !matches!(self.phase, Phase::Ready(_)) {
@@ -668,7 +674,8 @@ impl Refresher {
         let Phase::Ready(state) = std::mem::replace(&mut self.phase, Phase::Disabled) else {
             unreachable!();
         };
-        let Some(idx) = pick_next(&state, &self.passed, now) else {
+        let skip: HashSet<String> = self.passed.union(&self.deferred).cloned().collect();
+        let Some(idx) = pick_next(&state, &skip, now) else {
             self.phase = Phase::Ready(state);
             return;
         };
@@ -1577,5 +1584,33 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_ordinary_pack_is_skipped_by_refresher_without_starving_other_battles() {
+        let state = State {
+            server_next_at: 0,
+            server_backoff: 0,
+            items: vec![
+                PendingItem {
+                    id: "20261216_080808".into(),
+                    attempts: 0,
+                    next_at: 0,
+                    misses: 0,
+                },
+                PendingItem {
+                    id: "20261216_070733".into(),
+                    attempts: 0,
+                    next_at: 0,
+                    misses: 0,
+                },
+            ],
+            done: BTreeSet::new(),
+        };
+        let passed = HashSet::new();
+        let deferred = HashSet::from(["20261216_080808".to_string()]);
+        let skip: HashSet<String> = passed.union(&deferred).cloned().collect();
+        let picked = pick_next(&state, &skip, 1_000).unwrap();
+        assert_eq!(state.items[picked].id, "20261216_070733");
     }
 }

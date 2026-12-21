@@ -65,6 +65,21 @@ fn settings(res: Option<&Path>) -> Rule {
     Rule { prefix, own, divmate, clanmate: flag("exclude.clanmateName"), friend: flag("exclude.friendName"), friends: Vec::new() }
 }
 
+/// Whether `game` is a Lesta (Мир кораблей / RU) install: its APIv1 does not expose the contacts hub the
+/// friends mod uses, and TTaro's StreamerMode does not run there.
+pub fn is_lesta(game: &Path) -> bool {
+    if crate::game::detect_region(game).ok() == Some(crate::game::Region::Ru) {
+        return true;
+    }
+    let replays = game.join("replays");
+    replays.join("temp.korablireplay").is_file()
+        || fs::read_dir(replays)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("korablireplay")))
+}
+
 /// load any mod, when there is none); unticked: the mod taken out of every build. Nothing else is touched.
 pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
     if !on {
@@ -78,6 +93,9 @@ pub fn keep_mod(game: &Path, on: bool) -> std::io::Result<()> {
             let _ = crate::cache::replace(&main, FRIENDS_SOURCE);
         }
         return dropped;
+    }
+    if is_lesta(game) {
+        return Ok(());
     }
     // not through or at a link: what goes in there could not be taken out again
     let Some(dir) = contacts::dir(game) else { return Ok(()) };
@@ -145,9 +163,14 @@ pub enum Link {
     Friends(usize),
     /// It ran and could not read them (`error` in friends.json says why).
     Unread,
+    /// Lesta (Мир кораблей / RU) install: StreamerMode and the APIv1 friends mod are not supported there.
+    Unsupported,
 }
 
 pub fn link(game: &Path) -> Link {
+    if is_lesta(game) {
+        return Link::Unsupported;
+    }
     let Some(dir) = contacts::dir(game) else { return Link::Missing };
     if !dir.join("Main.py").is_file() {
         return Link::Missing;
@@ -418,6 +441,30 @@ mod tests {
         assert!(target_mod.join("keep.txt").is_file() && !crate::own::absent(&mod_dir));
         fs::remove_dir(&mod_dir).unwrap();
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lesta_install_never_gets_the_friends_mod() {
+        let root = std::env::temp_dir().join(format!("potato-radar-streamer-lesta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin").join("8873943")).unwrap();
+        fs::create_dir_all(root.join("replays")).unwrap();
+        fs::write(root.join("preferences.xml"), "<active_server>&#1052;&#1048;&#1056; &#1050;&#1054;&#1056;&#1040;&#1041;&#1051;&#1045;&#1049;</active_server>").unwrap();
+        assert!(is_lesta(&root));
+        assert_eq!(link(&root), Link::Unsupported);
+        keep_mod(&root, true).unwrap();
+        assert!(!mod_in(&root));
+        let err = contacts::install(&root).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(!mod_in(&root));
+
+        // Fresh Lesta folder without preferences.xml still caught by temp.korablireplay
+        fs::remove_file(root.join("preferences.xml")).unwrap();
+        assert!(!is_lesta(&root));
+        fs::write(root.join("replays").join("temp.korablireplay"), b"").unwrap();
+        assert!(is_lesta(&root));
+        assert_eq!(link(&root), Link::Unsupported);
         fs::remove_dir_all(&root).unwrap();
     }
 }

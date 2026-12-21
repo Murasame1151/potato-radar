@@ -1,7 +1,7 @@
 //! What the services answer, read into the types of `fetch`.
 // moved to relay-proto, which the client, a verifier and the server all read vortex with
 pub use relay_proto::vortex::{is_hidden, karma_of, parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_vortex_ships};
-use super::{Combat, PlayerClan, Recent};
+use super::{Combat, PlayerClan, Recent, RecentMode, RecentWindow, ShipModes};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -37,23 +37,93 @@ pub(super) fn parse_recent(v: &Value) -> Option<Recent> {
     if v["code"].as_i64() != Some(200) {
         return None;
     }
-    let pvp = &v["data"]["battleTypeInfoList"]["PVP"];
-    let battles = pvp["battleInfo"]["battleInfo"]["battle"].as_u64().unwrap_or(0);
-    if pvp["battle"].as_bool() != Some(true) || battles == 0 {
+    let active_days = v["data"]["recentInfo"].as_array().map_or(0, |d| d.len() as u32);
+    let cap = 200 * u64::from(active_days.max(1));
+    let list = &v["data"]["battleTypeInfoList"];
+    // Reject the entire record if any mode reports career-scale battle counts for a single active day.
+    if ["PVP", "PVP_SOLO", "RANK_SOLO"]
+        .iter()
+        .any(|k| list[k]["battleInfo"]["battleInfo"]["battle"].as_u64().unwrap_or(0) > cap)
+    {
         return None;
     }
-    let days = v["data"]["recentInfo"].as_array().map_or(0, |d| d.len() as u32);
-    // an account Yuyuko has just started tracking reports its whole career as one day
-    if battles > 200 * u64::from(days.max(1)) {
+    let days = 7;
+    let read_mode = |key: &str, require_true: bool| -> Option<(RecentMode, Option<f64>)> {
+        let m = &list[key];
+        if require_true && m["battle"].as_bool() != Some(true) {
+            return None;
+        }
+        if !require_true && m["battle"].as_bool() == Some(false) {
+            return None;
+        }
+        let b = m["battleInfo"]["battleInfo"]["battle"].as_u64().unwrap_or(0);
+        if b == 0 {
+            return None;
+        }
+        let avg = &m["battleInfo"]["avgInfo"];
+        let win_rate = avg["win"]
+            .as_f64()
+            .or_else(|| m["battleInfo"]["battleInfo"]["wins"].as_u64().map(|w| 100.0 * w as f64 / b as f64))
+            .unwrap_or(0.0);
+        let avg_damage = avg["damage"]
+            .as_f64()
+            .or_else(|| m["battleInfo"]["battleInfo"]["damageDealt"].as_u64().map(|d| d as f64 / b as f64));
+        let pr = m["prInfo"]["value"].as_f64().filter(|p| *p > 0.0);
+        Some((RecentMode { battles: b, win_rate, avg_damage, avg_xp: None }, pr))
+    };
+    let pvp = read_mode("PVP", true);
+    let solo = read_mode("PVP_SOLO", false).map(|(m, _)| m);
+    let rank = read_mode("RANK_SOLO", false).map(|(m, _)| m);
+    if pvp.is_none() && solo.is_none() && rank.is_none() {
         return None;
     }
-    let avg = &pvp["battleInfo"]["avgInfo"];
+    let (pvp_mode, pr) = pvp.unwrap_or_default();
+    let avg_damage = pvp_mode.avg_damage.unwrap_or(0.0);
+    let week = RecentWindow {
+        days,
+        pvp: pvp_mode.clone(),
+        pr,
+        solo: solo.clone(),
+        rank: rank.clone(),
+        ..Default::default()
+    };
     Some(Recent {
         days,
-        battles,
-        win_rate: avg["win"].as_f64().unwrap_or(0.0),
-        avg_damage: avg["damage"].as_f64().unwrap_or(0.0),
-        pr: pvp["prInfo"]["value"].as_f64().filter(|p| *p > 0.0),
+        battles: pvp_mode.battles,
+        win_rate: pvp_mode.win_rate,
+        avg_damage,
+        pr,
+        solo,
+        rank,
+        week: Some(week),
+        month: None,
+        ships: HashMap::new(),
+    })
+}
+
+/// Parses Vortex `/{id}/ships/{ship_id}/` or `/{id}/ships/` summary for one ship's division & ranked totals.
+pub(super) fn parse_vortex_ship_modes(v: &Value, id: &str, ship_id: &str) -> Option<ShipModes> {
+    if v["status"].as_str() == Some("error") {
+        return None;
+    }
+    let player = &v["data"][id];
+    if player.is_null() || is_hidden(player) {
+        return None;
+    }
+    let stats = player["statistics"].as_object()?;
+    let ship = stats.get(ship_id)?;
+    let has_mode = ["pvp_solo", "pvp_div2", "pvp_div3", "rank_solo"]
+        .iter()
+        .any(|k| ship.get(*k).is_some_and(Value::is_object));
+    if !has_mode {
+        return None;
+    }
+    let rank = parse_combat(&ship["rank_solo"]);
+    Some(ShipModes {
+        solo: parse_combat(&ship["pvp_solo"]),
+        div2: parse_combat(&ship["pvp_div2"]),
+        div3: parse_combat(&ship["pvp_div3"]),
+        rank: (rank.battles > 0).then_some(rank),
     })
 }
 
@@ -196,10 +266,43 @@ mod tests {
     fn recent() {
         let ok = serde_json::json!({"code": 200, "data": {"recentInfo": [{}, {}, {}, {}, {}], "battleTypeInfoList": {"PVP": {"battle": true, "prInfo": {"value": 1874}, "battleInfo": {"battleInfo": {"battle": 17}, "avgInfo": {"win": 58.82, "damage": 53498}}}}}});
         let r = parse_recent(&ok).unwrap();
-        assert_eq!((r.days, r.battles, r.pr), (5, 17, Some(1874.0)));
+        assert_eq!((r.days, r.battles, r.pr), (7, 17, Some(1874.0)));
         assert!(parse_recent(&serde_json::json!({"code": 412, "data": {}})).is_none());
-        // 7050205088 (China) on 2026-12-16: one day, 8,627 battles = his career
-        let career = serde_json::json!({"code": 200, "data": {"recentInfo": [{}], "battleTypeInfoList": {"PVP": {"battle": true, "prInfo": {"value": 817}, "battleInfo": {"battleInfo": {"battle": 8627}, "avgInfo": {"win": 50.25, "damage": 40000}}}}}});
+        // 7050205088 (China) on 2026-12-16: one day, 8,627 battles = his career (must reject RANK_SOLO too)
+        let career = serde_json::json!({"code": 200, "data": {"recentInfo": [{}], "battleTypeInfoList": {
+            "PVP": {"battle": true, "prInfo": {"value": 817}, "battleInfo": {"battleInfo": {"battle": 8627}, "avgInfo": {"win": 50.25, "damage": 40000}}},
+            "RANK_SOLO": {"battle": true, "battleInfo": {"battleInfo": {"battle": 80}, "avgInfo": {"win": 55.0, "damage": 50000}}}
+        }}});
         assert!(parse_recent(&career).is_none());
+
+        // PVP_SOLO and RANK_SOLO alongside PVP (and RANK_SOLO alone when PVP == 0)
+        let with_rank = serde_json::json!({
+            "code": 200,
+            "data": {
+                "recentInfo": [{}, {}, {}, {}, {}, {}, {}],
+                "battleTypeInfoList": {
+                    "PVP": {"battle": true, "prInfo": {"value": 1600}, "battleInfo": {"battleInfo": {"battle": 10}, "avgInfo": {"win": 60.0, "damage": 70000}}},
+                    "PVP_SOLO": {"battle": true, "battleInfo": {"battleInfo": {"battle": 6}, "avgInfo": {"win": 50.0, "damage": 65000}}},
+                    "RANK_SOLO": {"battle": true, "battleInfo": {"battleInfo": {"battle": 14, "wins": 9, "damageDealt": 910000}, "avgInfo": {"win": 64.3, "damage": 65000}}}
+                }
+            }
+        });
+        let r = parse_recent(&with_rank).unwrap();
+        assert_eq!(r.solo.as_ref().map(|s| (s.battles, s.win_rate, s.avg_damage)), Some((6, 50.0, Some(65000.0))));
+        assert_eq!(r.rank.as_ref().map(|rk| (rk.battles, rk.win_rate, rk.avg_damage)), Some((14, 64.3, Some(65000.0))));
+
+        let rank_only = serde_json::json!({
+            "code": 200,
+            "data": {
+                "recentInfo": [{}, {}, {}],
+                "battleTypeInfoList": {
+                    "PVP": {"battle": false, "battleInfo": {"battleInfo": {"battle": 0}}},
+                    "RANK_SOLO": {"battle": true, "battleInfo": {"battleInfo": {"battle": 8, "wins": 5, "damageDealt": 480000}, "avgInfo": {"win": 62.5, "damage": 60000}}}
+                }
+            }
+        });
+        let ro = parse_recent(&rank_only).unwrap();
+        assert_eq!((ro.days, ro.battles), (7, 0));
+        assert_eq!(ro.rank.as_ref().map(|rk| (rk.battles, rk.avg_damage)), Some((8, Some(60000.0))));
     }
 }
