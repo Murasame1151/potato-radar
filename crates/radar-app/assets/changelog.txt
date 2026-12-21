@@ -16,6 +16,14 @@
     tw 習慣舊版的：點陣容頁 **介面設定** 可隨時切回 ==自訂==
     en Prefer the old layout: open **Display settings** from Roster to switch back to ==Custom== anytime
     ja 従来の表示に戻したい場合：編成ページの **表示設定** からいつでも ==カスタム== に戻せます
+注意 **胜率与伤害模型升级**：更换全新的 ==胜率估计模型== 与 ==伤害统计模型==
+  tw **勝率與傷害模型升級**：更換全新的 ==勝率估計模型== 與 ==傷害統計模型==
+  en **Upgraded win-rate & damage models**: switched to the new ==win-rate prediction model== and ==damage estimation model==
+  ja **勝率・ダメージモデルを刷新**：新しい ==勝率予測モデル== と ==ダメージ推定モデル== に更新
+  - 想用旧版胜率模型的：可在 **设置 → 胜率模型** 关闭 ==新版胜率模型== 切回（即时生效）
+    tw 想用舊版勝率模型的：可在 **設定 → 勝率模型** 關閉 ==新版勝率模型== 切回（即時生效）
+    en Prefer the legacy win-rate model: turn off ==New win-rate model== in **Settings → Win Model** anytime (takes effect immediately)
+    ja 旧版の勝率モデルを使いたい場合：**設定 → 勝率モデル** で ==新版勝率モデル== をオフにすると戻せます（即時反映）
 新功能 **窄屏与竖屏适配**：支持更窄窗口（最小宽 480 px），自动切换紧凑顶栏与折叠导航，**设置 → 显示** 新增 ==界面缩放==（80%–110%）
   tw **窄螢幕與直立畫面適配**：支援更窄視窗（最小寬 480 px），自動切換緊湊頂欄與摺疊導覽，**設定 → 顯示** 新增 ==介面縮放==（80%–110%）
   en **Narrow & portrait layout**: supports narrower windows (down to 480 px wide) with a compact top bar and overflow nav menu, plus ==UI Scale== (80%–110%) in **Settings → Display**
@@ -44,14 +52,6 @@
   tw **開局分房拆解**：隨機 / 排名戰前 2 分鐘分房明顯失衡時，**重點** 頁展示 ==分房拆解卡片==（組隊對位與主要來源），左欄同步高亮開局分房提示
   en **Opening MM breakdown**: when matchmaking leans sharply in the first 2 minutes of Random or Ranked, **Focus** shows a ==matchmaking breakdown card== (division matchups & key factors) and highlights the opening lean in the sidebar
   ja **開幕マッチ偏りの内訳**：ランダム・ランク戦の開幕 2 分間でマッチが大きく偏った際、**注目** ページに ==偏り内訳カード==（分隊対比と主な要因）を表示し、左欄でも強調表示
-改进 **胜率与伤害模型升级**：更换全新的 ==胜率估计模型== 与 ==伤害统计模型==
-  tw **勝率與傷害模型升級**：更換全新的 ==勝率估計模型== 與 ==傷害統計模型==
-  en **Upgraded win-rate & damage models**: switched to the new ==win-rate prediction model== and ==damage estimation model==
-  ja **勝率・ダメージモデルを刷新**：新しい ==勝率予測モデル== と ==ダメージ推定モデル== に更新
-  - 想用旧版胜率模型的：可在 **设置 → 胜率模型** 关闭 ==新版胜率模型== 切回（即时生效）
-    tw 想用舊版勝率模型的：可在 **設定 → 勝率模型** 關閉 ==新版勝率模型== 切回（即時生效）
-    en Prefer the legacy win-rate model: turn off ==New win-rate model== in **Settings → Win Model** anytime (takes effect immediately)
-    ja 旧版の勝率モデルを使いたい場合：**設定 → 勝率モデル** で ==新版勝率モデル== をオフにすると戻せます（即時反映）
 改进 **实力标签按个人分量统一**
   tw **實力標籤按個人份量統一**
   en **Strength tags unified on personal pull**
