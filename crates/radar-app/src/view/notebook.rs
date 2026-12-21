@@ -123,9 +123,30 @@ pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f3
     y
 }
 
-/// The groups read from the game, each with how many are in it, to tick; then 导入选中的 (user, 2026-12-17: "拉的时候没有
-/// 让我选分组再导入"). Returns its bottom.
-fn picker(pen: &mut Pen, d: &Lists, v: &View, left: f32, y: f32, width: f32) -> f32 {
+/// Candidate target tags for a WatchList import category: the original label first, then `notes.offered()`,
+/// then the current custom target if different. Built-in `QUICK` tags keep their canonical key.
+pub(crate) fn target_choices<'a>(notes: &'a Notes, orig: &'a str, current: &'a str) -> Vec<&'a str> {
+    let mut all: Vec<&str> = Vec::new();
+    let mut push = |t: &'a str| {
+        if !t.is_empty() && !all.contains(&t) {
+            all.push(t);
+        }
+    };
+    push(orig);
+    for t in notes.offered() {
+        push(t);
+    }
+    push(current);
+    all
+}
+
+/// The groups read from the game (or ApeRadar WatchList), each with how many are in it, to tick; then 导入选中的.
+/// When `d.found_targets` is populated (WatchList import), each category row also lets the user pick which tag to
+/// import it as (including existing `QUICK` / custom tags or a new custom tag). Returns its bottom.
+fn picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, width: f32) -> f32 {
+    if !d.found_targets.is_empty() {
+        return watchlist_picker(pen, d, v, notes, left, y, width);
+    }
     let (x0, room) = (left + 16.0, width - 32.0);
     let ink = (CHIP_INK.0, CHIP_INK.1, INK);
     let labels: Vec<String> = d.found.iter().take(32).map(|g| format!("{} {}", g.tag, g.people.len())).collect();
@@ -152,6 +173,104 @@ fn picker(pen: &mut Pen, d: &Lists, v: &View, left: f32, y: f32, width: f32) -> 
         pen.put(l, r.x + r.w / 2.0, r.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, color));
         pen.hit(r, hit);
     }
+    let text = (14.0, 600, WHITE);
+    let tw = pen.width("导入选中的", text) + 32.0;
+    let r = Rect::new(left + width - 16.0 - tw, button, tw, 32.0);
+    let ground = if v.pick == 0 { Color { a: 0.3, ..INK } } else if v.hover == Some(Hit::Take) { EVEN } else { NOTE };
+    pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
+    pen.text("导入选中的", r.x + r.w / 2.0, r.y + base(32.0, 14.0), Align::Center, text);
+    pen.hit(r, Hit::Take);
+    y + high
+}
+
+/// WatchList group picker: one row per category with toggle chip on the left and clickable target-tag selector on the right.
+fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, width: f32) -> f32 {
+    let (x0, room) = (left + 16.0, width - 32.0);
+    let count = d.found.len().min(32);
+    // Measure total height first so we can draw the white card background before its contents.
+    let mut row_drawer_h = Vec::with_capacity(count);
+    let mut content_h = 12.0 + 20.0 + 10.0;
+    for i in 0..count {
+        content_h += 30.0;
+        let dh = if v.map_open == Some(i) {
+            let cur = d.found_targets.get(i).map(String::as_str).unwrap_or(d.found[i].tag.as_str());
+            let list = target_choices(notes, &d.found[i].tag, cur);
+            let (_, ch) = chips(pen, &list, (room - 24.0).max(80.0));
+            ch + 18.0
+        } else {
+            0.0
+        };
+        row_drawer_h.push(dh);
+        content_h += dh;
+    }
+    let button = y + content_h + 6.0;
+    let high = button + 32.0 + 12.0 - y;
+    pen.fill(left, y, width, high, 8.0, WHITE);
+    pen.text("选要导入的分组，点右侧标签可改导入后的标签", x0, y + 12.0 + base(20.0, 14.0), Align::Left, (14.0, 400, MUTE));
+
+    let mut cur_y = y + 12.0 + 20.0 + 10.0;
+    let chip_ink = (CHIP_INK.0, CHIP_INK.1, INK);
+    let arrow_w = pen.wide("→", (13.0, 400, MUTE));
+    for (i, g) in d.found.iter().take(count).enumerate() {
+        let label = format!("{} {}", g.tag, g.people.len());
+        let lw = pen.wide(&label, chip_ink) + 16.0;
+        let gr = Rect::new(x0, cur_y, lw, 24.0);
+        let (ghit, ticked) = (Hit::Group(i), v.pick & (1 << i) != 0);
+        let ga = if v.hover == Some(ghit) { 0.18 } else { 0.08 };
+        let (gground, gcolor) = if ticked { (NOTE, WHITE) } else { (Color { a: ga, ..NOTE }, NOTE) };
+        pen.fill(gr.x, gr.y, gr.w, gr.h, 4.0, gground);
+        pen.put(&label, gr.x + gr.w / 2.0, gr.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, gcolor));
+        pen.hit(gr, ghit);
+
+        let arrow_x = gr.right() + 10.0;
+        pen.put("→", arrow_x, cur_y + base(24.0, 13.0), Align::Left, (13.0, 400, MUTE));
+
+        let target = d.found_targets.get(i).map(String::as_str).unwrap_or(g.tag.as_str());
+        let open = v.map_open == Some(i);
+        let remapped = target != g.tag;
+        let tlabel = format!("{} {}", tag_text(target), if open { "▴" } else { "▾" });
+        let tw = pen.wide(&tlabel, chip_ink) + 16.0;
+        let tx = arrow_x + arrow_w + 10.0;
+        let tr = Rect::new(tx, cur_y, tw.min((left + width - 16.0 - tx).max(40.0)), 24.0);
+        let mhit = Hit::MapTag(i);
+        let mhover = v.hover == Some(mhit);
+        let (tground, tcolor) = if open || remapped {
+            (Color { a: if mhover { 0.22 } else { 0.12 }, ..NOTE }, NOTE)
+        } else {
+            (Color { a: if mhover { 0.12 } else { 0.06 }, ..INK }, INK)
+        };
+        pen.fill(tr.x, tr.y, tr.w, tr.h, 4.0, tground);
+        pen.put(&tlabel, tr.x + tr.w / 2.0, tr.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, tcolor));
+        pen.hit(tr, mhit);
+
+        cur_y += 30.0;
+        if open {
+            let dh = row_drawer_h[i];
+            let box_x = x0 + 8.0;
+            let box_w = (room - 8.0).max(96.0);
+            pen.fill(box_x, cur_y, box_w, dh - 6.0, 6.0, HOVER);
+            let list = target_choices(notes, &g.tag, target);
+            let (at, _) = chips(pen, &list, (room - 24.0).max(80.0));
+            for (j, r) in at.iter().enumerate() {
+                let r = Rect::new(box_x + 8.0 + r.x, cur_y + 6.0 + r.y, r.w, r.h);
+                let (hit, text, selected) = match list.get(j) {
+                    Some(t) => (Hit::PickTarget(i, j), tag_text(t), *t == target),
+                    None => (Hit::PickTargetCustom(i), crate::lang::t("＋自定义").into_owned(), false),
+                };
+                let hover = v.hover == Some(hit);
+                let (ground, ink) = match (selected, hit) {
+                    (true, _) => (NOTE, WHITE),
+                    (false, Hit::PickTargetCustom(_)) => (Color { a: if hover { 0.12 } else { 0.06 }, ..INK }, MUTE),
+                    _ => (Color { a: if hover { 0.18 } else { 0.08 }, ..NOTE }, NOTE),
+                };
+                pen.fill(r.x, r.y, r.w, r.h, 4.0, ground);
+                pen.put(&text, r.x + r.w / 2.0, r.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, ink));
+                pen.hit(r, hit);
+            }
+            cur_y += dh;
+        }
+    }
+
     let text = (14.0, 600, WHITE);
     let tw = pen.width("导入选中的", text) + 32.0;
     let r = Rect::new(left + width - 16.0 - tw, button, tw, 32.0);
@@ -451,8 +570,9 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let everyone = notes.recent();
     let top = pen.heading(y, "小本本", &format!("{} 人", everyone.len()));
     let (left, right) = (pen.pane.0, pen.pane.1);
-    // 导入好友分组: the game's friends, groups and 黑名单 as tags, by the radar's own mod (app.rs `contacts`)
-    pen.fill(left, top, right - left, 48.0, 8.0, WHITE);
+    // 导入好友分组 + 导入 ApeRadar 名单: one two-row card, both feeding into the group picker below.
+    let pitch = 48.0 + pen.hair;
+    pen.fill(left, top, right - left, 48.0 + pitch, 8.0, WHITE);
     let r = Rect::new(left, top, right - left, 48.0);
     pen.hit(r, Hit::Contacts);
     pen.tip(r, "book_import");
@@ -460,9 +580,18 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let said = if d.contacts.is_empty() { "从游戏里读好友、分组和黑名单 ›" } else { d.contacts };
     let label = pen.width("导入好友分组", (16.0, 500, INK));
     pen.ell(said, right - 16.0, top + 12.0 + base(24.0, 16.0), right - left - 64.0 - label, Align::Right, choice(16.0, false, v.hover == Some(Hit::Contacts)));
-    let mut y = top + 48.0 + 14.0;
+    let wl_top = top + pitch;
+    pen.hairline(left, wl_top - pen.hair, right - left);
+    let wr = Rect::new(left, wl_top, right - left, 48.0);
+    pen.hit(wr, Hit::WatchList);
+    pen.tip(wr, "book_watchlist");
+    pen.text("导入 ApeRadar 名单", left + 16.0, wl_top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
+    let wl_said = if d.watchlist.is_empty() { "选 WatchList.json 导入 ›" } else { d.watchlist };
+    let wl_label = pen.width("导入 ApeRadar 名单", (16.0, 500, INK));
+    pen.ell(wl_said, right - 16.0, wl_top + 12.0 + base(24.0, 16.0), right - left - 64.0 - wl_label, Align::Right, choice(16.0, false, v.hover == Some(Hit::WatchList)));
+    let mut y = wl_top + 48.0 + 14.0;
     if !d.found.is_empty() {
-        y = picker(pen, d, v, left, y, right - left) + 14.0;
+        y = picker(pen, d, v, notes, left, y, right - left) + 14.0;
     }
     if everyone.is_empty() {
         pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", left + 2.0, y + 12.0 + base(24.0, 15.0), Align::Left, (15.0, 400, MUTE));

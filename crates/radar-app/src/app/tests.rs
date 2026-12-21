@@ -984,6 +984,77 @@ fn the_games_groups_are_put_on() {
     assert!(r.view.mod_ask.is_none() && r.contacts == "没装 mod，没导入");
 }
 
+/// 导入 ApeRadar 名单: picked categories go on as 小本本 tags, and status updates the WatchList row without overwriting contacts.
+#[test]
+fn aperadar_watchlist_groups_are_picked_and_imported() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let json = br#"{"RU":{},"ASIA":{"3006189049":{"name":"reggame_05","status":"Cheater"},"2025245964":{"name":"Poseidon_153","status":"Negtive"},"100":{"name":"GoodMate","status":"Positive"}}}"#;
+    let groups = radar_core::notes::parse_aperadar_watchlist(json, "正面", "负面", "外挂/脚本").unwrap();
+    tell.send(News::WatchList(Ok(groups))).unwrap();
+    r.woken();
+    assert_eq!(r.found.len(), 3);
+    assert_eq!(r.watchlist, "读到了，选要导入的分组");
+    assert!(r.contacts.is_empty());
+    // pick 负面 (index 1) and 外挂/脚本 (index 2), leaving 正面 unticked
+    r.click(Hit::Group(1));
+    r.click(Hit::Group(2));
+    r.click(Hit::Take);
+    assert_eq!(r.notes.people.len(), 2);
+    assert_eq!(r.notes.get("2025245964").unwrap().tags, ["负面"]);
+    assert_eq!(r.notes.get("3006189049").unwrap().tags, ["外挂/脚本"]);
+    assert!(r.notes.get("100").is_none());
+    assert_eq!(r.watchlist, "新贴了 2 人 · 负面 1 · 外挂/脚本 1");
+    assert!(r.contacts.is_empty() && r.found.is_empty() && r.view.pick == 0);
+    // error message clears stale picker and lands on watchlist row
+    tell.send(News::WatchList(Err("文件格式不对，请选 ApeRadar 的 WatchList.json".into()))).unwrap();
+    r.woken();
+    assert_eq!(r.watchlist, "文件格式不对，请选 ApeRadar 的 WatchList.json");
+}
+
+/// WatchList import can remap a category to an existing QUICK/custom tag or a newly typed custom tag.
+#[test]
+fn aperadar_watchlist_can_remap_target_tags() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.notes.make("999", "Existing", "黑名单", 1);
+    let json = br#"{"ASIA":{"100":{"name":"GoodMate","status":"Positive"},"200":{"name":"BadMate","status":"Negtive"},"300":{"name":"Bot","status":"Cheater"}}}"#;
+    let groups = radar_core::notes::parse_aperadar_watchlist(json, "正面", "负面", "外挂/脚本").unwrap();
+    tell.send(News::WatchList(Ok(groups))).unwrap();
+    r.woken();
+    assert_eq!(r.found_targets, ["正面", "负面", "外挂/脚本"]);
+
+    // remap 正面 (0) -> existing QUICK tag 大佬 (choice 1: [正面, 大佬, ...])
+    r.click(Hit::MapTag(0));
+    assert_eq!(r.view.map_open, Some(0));
+    let choices0 = crate::view::watchlist_target_choices(&r.notes, "正面", "正面");
+    let dalao = choices0.iter().position(|t| *t == "大佬").unwrap();
+    r.click(Hit::PickTarget(0, dalao));
+    assert_eq!(r.found_targets[0], "大佬");
+    assert_eq!(r.view.map_open, None);
+    assert_ne!(r.view.pick & 1, 0, "picking a target tag ticks the category");
+
+    // remap 负面 (1) -> existing custom tag 黑名单
+    let choices1 = crate::view::watchlist_target_choices(&r.notes, "负面", "负面");
+    let black = choices1.iter().position(|t| *t == "黑名单").unwrap();
+    r.click(Hit::PickTarget(1, black));
+    assert_eq!(r.found_targets[1], "黑名单");
+
+    // remap 外挂/脚本 (2) -> newly typed custom tag 挂哥 via News::Noted(Typed::MapTag(2))
+    tell.send(News::Noted(String::new(), String::new(), crate::app::client::Typed::MapTag(2), " 挂哥 ".into())).unwrap();
+    r.woken();
+    assert_eq!(r.found_targets[2], "挂哥");
+
+    r.click(Hit::Take);
+    assert_eq!(r.notes.get("100").unwrap().tags, ["大佬"]);
+    assert_eq!(r.notes.get("200").unwrap().tags, ["黑名单"]);
+    assert_eq!(r.notes.get("300").unwrap().tags, ["挂哥"]);
+    assert!(!r.notes.custom.contains(&"大佬".to_string()), "QUICK tag must not duplicate into custom");
+    assert!(r.notes.custom.contains(&"挂哥".to_string()));
+    assert_eq!(r.watchlist, "新贴了 3 人 · 大佬 1 · 黑名单 1 · 挂哥 1");
+    assert!(r.found_targets.is_empty());
+}
+
 #[test]
 fn an_account_is_counted_once_and_only_with_the_switch_on() {
     let (tell, news) = channel();

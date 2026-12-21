@@ -61,11 +61,17 @@ pub(super) fn pick_folder(owner: isize, folder: Option<PathBuf>) -> Option<PathB
     show(true, owner, Kind::Folder(folder))
 }
 
-/// What is picked: the backup zip, a replay or a folder (each starting in that folder).
+/// An ApeRadar `WatchList.json` file to import into 小本本 (read-only). Blocks as `pick` does.
+pub(super) fn pick_watchlist(owner: isize) -> Option<PathBuf> {
+    show(true, owner, Kind::WatchList)
+}
+
+/// What is picked: the backup zip, a replay, a folder, or an ApeRadar WatchList.json.
 enum Kind {
     Zip,
     Replay(Option<PathBuf>),
     Folder(Option<PathBuf>),
+    WatchList,
 }
 
 fn show(open: bool, owner: isize, what: Kind) -> Option<PathBuf> {
@@ -76,21 +82,32 @@ fn show(open: bool, owner: isize, what: Kind) -> Option<PathBuf> {
         let picked = (|| {
             let dialog: IFileDialog = CoCreateInstance(if open { &FileOpenDialog } else { &FileSaveDialog }, None, CLSCTX_INPROC_SERVER).ok()?;
             // in the language of the thread, which the caller set
-            let kind = HSTRING::from(&*crate::lang::t(if matches!(what, Kind::Zip) { "海猴通鉴备份 (*.zip)" } else { "对局录像 (*.wowsreplay)" }));
+            let kind_label = match what {
+                Kind::Zip => "海猴通鉴备份 (*.zip)",
+                Kind::WatchList => "ApeRadar 关注名单 (*.json)",
+                _ => "对局录像 (*.wowsreplay)",
+            };
+            let kind = HSTRING::from(&*crate::lang::t(kind_label));
             let kind = PCWSTR(kind.as_ptr());
-            if let Kind::Replay(folder) | Kind::Folder(folder) = &what {
-                if matches!(what, Kind::Folder(_)) {
-                    dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
-                } else {
-                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.wowsreplay;*.korablireplay") }]).ok()?;
+            match &what {
+                Kind::Replay(folder) | Kind::Folder(folder) => {
+                    if matches!(what, Kind::Folder(_)) {
+                        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
+                    } else {
+                        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.wowsreplay;*.korablireplay") }]).ok()?;
+                    }
+                    // a folder that cannot be opened leaves the dialog where it would have been
+                    if let Some(item) = folder.as_ref().and_then(|f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_os_str()), None).ok()) {
+                        let _ = dialog.SetFolder(&item);
+                    }
                 }
-                // a folder that cannot be opened leaves the dialog where it would have been
-                if let Some(item) = folder.as_ref().and_then(|f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_os_str()), None).ok()) {
-                    let _ = dialog.SetFolder(&item);
+                Kind::WatchList => {
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.json") }]).ok()?;
                 }
-            } else {
-                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.zip") }]).ok()?;
-                dialog.SetDefaultExtension(w!("zip")).ok()?;
+                Kind::Zip => {
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.zip") }]).ok()?;
+                    dialog.SetDefaultExtension(w!("zip")).ok()?;
+                }
             }
             if !open {
                 dialog.SetFileName(&default_name()).ok()?;

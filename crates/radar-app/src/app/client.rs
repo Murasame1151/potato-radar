@@ -529,6 +529,8 @@ pub(super) enum News {
     Seven(String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
+    /// ApeRadar `WatchList.json` read in the background for 小本本's group picker.
+    WatchList(Result<Vec<radar_core::notes::Group>, String>),
     /// 帮助和反馈: live typing sync, box closed with draft or Ctrl+Enter send, Esc canceled, or server reply arrived.
     FeedbackLive { seq: u64, text: String },
     FeedbackEdited { seq: u64, text: String, send: bool },
@@ -557,6 +559,7 @@ pub enum Typed {
     Tag,
     Add(radar_core::notes::Place),
     Edit(usize),
+    MapTag(usize),
 }
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.

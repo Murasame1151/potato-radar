@@ -185,6 +185,38 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("未贴标签", ["Untagged", "タグなし", "未貼標籤"]),
     ("莱服暂不支持主播模式", ["Streamer mode is not supported on Lesta", "Lesta では配信者モード非対応", "萊服暫不支援主播模式"]),
     ("莱服暂不支持导入好友分组", ["Importing friend groups is not supported on Lesta", "Lesta ではフレンドグループの取り込み非対応", "萊服暫不支援匯入好友分組"]),
+    ("导入 ApeRadar 名单", ["Import ApeRadar WatchList", "ApeRadar リスト取込", "匯入 ApeRadar 名單"]),
+    ("选 WatchList.json 导入 ›", ["Pick WatchList.json ›", "WatchList.json を選択 ›", "選 WatchList.json 匯入 ›"]),
+    (
+        "选要导入的分组，点右侧标签可改导入后的标签",
+        [
+            "Pick groups to import; click the right tag to remap",
+            "取り込む区分を選択（右のタグで変更可）",
+            "選要匯入的分組，點右側標籤可改匯入後的標籤",
+        ],
+    ),
+    ("ApeRadar 关注名单 (*.json)", ["ApeRadar WatchList (*.json)", "ApeRadar ウォッチリスト (*.json)", "ApeRadar 關注名單 (*.json)"]),
+    ("正面", ["Positive", "好印象", "正面"]),
+    ("负面", ["Negative", "要注意", "負面"]),
+    ("外挂/脚本", ["Cheater", "チーター", "外掛/腳本"]),
+    ("文件里没有可导入的名单", ["No watch list entries found in file", "取り込める項目がありません", "檔案裡沒有可匯入的名單"]),
+    (
+        "文件格式不对，请选 ApeRadar 的 WatchList.json",
+        [
+            "Invalid format; pick ApeRadar WatchList.json",
+            "形式が不正です。WatchList.json を選んでください",
+            "檔案格式不對，請選 ApeRadar 的 WatchList.json",
+        ],
+    ),
+    ("文件没读出来", ["Could not read file", "ファイルを読み込めませんでした", "檔案沒讀出來"]),
+    (
+        "点一下选 ApeRadar（海猴雷达） 的 WatchList.json 文件（明文直接保存在程序同级目录下），按类别勾选后导入小本本标签（正面、负面、外挂/脚本）。",
+        [
+            "Pick ApeRadar's WatchList.json file (stored as plain JSON next to ApeRadar.exe) and choose categories to import as notebook tags (Positive, Negative, Cheater).",
+            "ApeRadar の WatchList.json（実行ファイルと同階層に平文保存）を選び、区分を選んでメモ帳のタグ（好印象・要注意・チーター）として取り込みます。",
+            "點一下選 ApeRadar（海猴雷達） 的 WatchList.json 檔案（明文直接儲存在程式同級目錄下），按類別勾選後匯入小本本標籤（正面、負面、外掛/腳本）。",
+        ],
+    ),
     ("删掉这组", ["Delete group", "グループ削除", "刪掉這組"]),
     ("从小本本删除", ["Remove from notebook", "メモ帳から削除", "從小本本刪除"]),
     ("删除", ["Delete", "削除", "刪除"]),

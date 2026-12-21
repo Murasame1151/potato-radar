@@ -34,9 +34,11 @@ pub struct Lists<'a> {
     /// the last one went; empty before any.
     pub notes: Option<&'a radar_core::notes::Notes>,
     pub contacts: &'a str,
+    pub watchlist: &'a str,
     /// The groups read from the game and not yet put on, to pick from; the folder the mod would go into, said in the
     /// window that asks.
     pub found: &'a [radar_core::notes::Group],
+    pub found_targets: &'a [String],
     pub mod_at: &'a str,
     /// 主播模式's friends mod, for its row in 设置: none while the switch is off.
     pub friends: Option<radar_core::streamer::Link>,
