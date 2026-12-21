@@ -6,7 +6,7 @@
 
 『World of Warships』ランダム戦向けの開戦レーダー。ロード画面の数秒で両軍の戦績を抜き出し、戦闘中はリアルタイム勝率・狙うべき艦・五分に戻す目安ダメを表示、終了後はリプレイを読んで振り返りまでまとめます。勝率も振り返りもすべて手元の PC で計算します。
 
-**[最新版をダウンロード](https://github.com/Simohara/potato-radar/releases/latest)**（Windows 10/11 64bit、`radar-app.exe` 約 22 MB または zip 約 9 MB、インストール不要）
+**[最新版をダウンロード](https://github.com/Simohara/potato-radar/releases/latest)**（Windows 10/11 64bit、`radar-app.exe` 約 55 MB または zip 約 43 MB、インストール不要）
 
 **[1枚でわかるクイックスタート](screenshots/quickstart.ja.png)**（新しい編成、リアルタイム勝率、戦後振り返り、戦績、1日と1戦ごとの評価）
 
@@ -91,7 +91,7 @@ Kokomi Bot のカードを参考にローカルリプレイから **ランダム
 
 ## 導入とよくある質問
 
-[Releases](https://github.com/Simohara/potato-radar/releases/latest) から `radar-app.exe`（約 22 MB）または zip（約 9 MB）を取得（Win10/11 64bit、導入不要）。未署名のため初回 SmartScreen 警告が出たら許可してください。ゲーム内リプレイを有効にし、複数導入時は **設定 → ゲーム先** で選択、見つからない場合は **手動選択** で指定します。右上の **ヘルプ/支援** は 4 言語に完全対応し、5 カテゴリの Q&A・指標計算ガイド・監視ソフト競合（GamePP・MSI Afterburner / RTSS）の対処法・フィードバック送信・支援ページを備えています。
+[Releases](https://github.com/Simohara/potato-radar/releases/latest) から `radar-app.exe`（約 55 MB）または zip（約 43 MB）を取得（Win10/11 64bit、導入不要）。未署名のため初回 SmartScreen 警告が出たら許可してください。ゲーム内リプレイを有効にし、複数導入時は **設定 → ゲーム先** で選択、見つからない場合は **手動選択** で指定します。右上の **ヘルプ/支援** は 4 言語に完全対応し、5 カテゴリの Q&A・指標計算ガイド・監視ソフト競合（GamePP・MSI Afterburner / RTSS）の対処法・フィードバック送信・支援ページを備えています。
 
 - **対応鯖は？** ASIA・NA・EU・CN・Lesta（作者は ASIA のみ実戦確認。CN・Lesta は新対応のため不具合の可能性あり）。
 - **編成が出ない** リプレイ保存がオフ、または **設定 → ゲーム先** の選択違い。
@@ -105,6 +105,12 @@ Kokomi Bot のカードを参考にローカルリプレイから **ランダム
 ビルド手順と CLI は [BUILD.md](BUILD.md) を参照。
 
 PotatoAlert の Rust 書き直しから始まり、戦績取得は ApeRadar（海猴レーダー）を参考にしました。艦強弱は ShipTool、PR 基準は wows-numbers、直近戦績は Yuyuko、戦績カードは Kokomi Bot に感謝します。
+
+## 支援
+
+無料・広告なし・課金要素なし。お役に立てていればコーヒー一杯分ご支援いただけると嬉しいです（完全に任意です）。
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Simohara) [![Afdian](https://img.shields.io/badge/Afdian-793db6?style=for-the-badge)](https://ifdian.net/a/Tsurumi2778)
 
 ## ライセンス
 

@@ -6,7 +6,7 @@
 
 A Random Battle match monitor for World of Warships. Pulls both lineups in seconds on load, tracks live win odds, focus targets, and the damage needed to carry, then reads the replay for a post-battle breakdown. Win odds and reviews are all worked out on your own PC.
 
-**[Download Latest](https://github.com/Simohara/potato-radar/releases/latest)** (Windows 10/11 64-bit, single `radar-app.exe` ~22 MB or the zip ~9 MB, portable)
+**[Download Latest](https://github.com/Simohara/potato-radar/releases/latest)** (Windows 10/11 64-bit, single `radar-app.exe` ~55 MB or the zip ~43 MB, portable)
 
 **[Quick start in one picture](screenshots/quickstart.en.png)** (new roster, live win odds, post-battle review, recent stats, day and battle verdicts)
 
@@ -91,7 +91,7 @@ Key **Settings**:
 
 ## Setup & FAQ
 
-Grab `radar-app.exe` (~22 MB) or the zip (~9 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest)—Windows 10/11 64-bit, no install. Unsigned binary, so SmartScreen may warn once. Enable replays in-game; with multiple installs, pick yours in **Settings → Game Dir**; if yours isn't found, use **Pick manually** there. **Help/Tip** at the top right is fully translated in all 4 languages, with 5 FAQ categories, a stats calculation guide, overlay conflict troubleshooting (GamePP, MSI Afterburner / RTSS), built-in feedback, and a support/tipping page.
+Grab `radar-app.exe` (~55 MB) or the zip (~43 MB) from [Releases](https://github.com/Simohara/potato-radar/releases/latest)—Windows 10/11 64-bit, no install. Unsigned binary, so SmartScreen may warn once. Enable replays in-game; with multiple installs, pick yours in **Settings → Game Dir**; if yours isn't found, use **Pick manually** there. **Help/Tip** at the top right is fully translated in all 4 languages, with 5 FAQ categories, a stats calculation guide, overlay conflict troubleshooting (GamePP, MSI Afterburner / RTSS), built-in feedback, and a support/tipping page.
 
 - **Supported servers?** Asia, NA, EU, China and Lesta (tested primarily on Asia; China and Lesta are new and may have rough edges).
 - **Roster blank on load?** Replays are off in-game, or **Settings → Game Dir** points to the wrong install.
@@ -105,6 +105,12 @@ Grab `radar-app.exe` (~22 MB) or the zip (~9 MB) from [Releases](https://github.
 See [BUILD.md](BUILD.md) for source builds and CLI usage.
 
 Started as a Rust rewrite of PotatoAlert, following ApeRadar (海猴雷达) for stat lookups. Ship strength from ShipTool, PR baselines from wows-numbers, recent stats from Yuyuko, and stats cards inspired by Kokomi bot.
+
+## Support
+
+Free, ad-free, and never paywalled. If it has helped you out, feel free to buy me a coffee — tipping is completely optional.
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Simohara) [![Afdian](https://img.shields.io/badge/Afdian-793db6?style=for-the-badge)](https://ifdian.net/a/Tsurumi2778)
 
 ## Licence
 

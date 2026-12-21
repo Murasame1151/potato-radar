@@ -4,9 +4,11 @@
 
 **简体中文** | [English](README.en.md) | [日本語](README.ja.md)
 
+![海猴通鉴](screenshots/banner.jpg)
+
 《战舰世界》随机战开局雷达。进图三秒看穿全场水表，开打实时算胜率、集火目标和输出缺口，打完读录像出复盘。胜率和复盘都在你自己的电脑上算。
 
-**[下载最新版](https://github.com/Simohara/potato-radar/releases/latest)**（Windows 10/11 64 位，单个 `radar-app.exe` 约 22 MB 或压缩包约 9 MB，免安装）
+**[下载最新版](https://github.com/Simohara/potato-radar/releases/latest)**（Windows 10/11 64 位，单个 `radar-app.exe` 约 55 MB 或压缩包约 43 MB，免安装）
 
 **[一图看懂：快速上手](screenshots/quickstart.png)**（新阵容、实时胜率、赛后复盘、战绩和每天 / 每局评价）
 
@@ -91,7 +93,7 @@
 
 ## 上手和常见问题
 
-在 [Releases](https://github.com/Simohara/potato-radar/releases/latest) 下 `radar-app.exe`（约 22 MB）或压缩包（约 9 MB），Win10/11 64 位免安装。无代码签名，SmartScreen 首次拦截放行即可。需开游戏录像，多客户端在「设置 → 游戏目录」选，没找到客户端可点「手动选择」。右上角 **帮助/赞赏** 完整支持四语，提供 5 大分类常见问题、指标计算指南、游戏加加 / 微星小飞机（RTSS）冲突排查、意见反馈与赞助支持页面。
+在 [Releases](https://github.com/Simohara/potato-radar/releases/latest) 下 `radar-app.exe`（约 55 MB）或压缩包（约 43 MB），Win10/11 64 位免安装。无代码签名，SmartScreen 首次拦截放行即可。需开游戏录像，多客户端在「设置 → 游戏目录」选，没找到客户端可点「手动选择」。右上角 **帮助/赞赏** 完整支持四语，提供 5 大分类常见问题、指标计算指南、游戏加加 / 微星小飞机（RTSS）冲突排查、意见反馈与赞助支持页面。
 
 - **支持哪些服务器？** 亚服、美服、欧服、国服、莱服（作者仅亚服实测；国服、莱服是新加的，可能有问题）。
 - **进图不出阵容？** 未开录像，或「设置 → 游戏目录」选错。
@@ -105,6 +107,12 @@
 源码编译和命令行模式见 [BUILD.md](BUILD.md)。
 
 起于用 Rust 重写 PotatoAlert，查战绩参考 ApeRadar（海猴雷达）；船强弱来自 ShipTool，PR 基准来自 wows-numbers，近期战绩来自 Yuyuko，战绩卡片参考 Kokomi 机器人。
+
+## 赞赏支持
+
+免费无广告、永无付费墙；如果它帮到过你，欢迎请作者喝杯咖啡，赞赏全凭自愿。
+
+[![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-793db6?style=for-the-badge)](https://ifdian.net/a/Tsurumi2778) [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Simohara)
 
 ## 协议
 
