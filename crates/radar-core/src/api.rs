@@ -473,14 +473,18 @@ impl Http {
         let _slot = self.slots.acquire().await.expect("semaphore closed");
         self.pace().await;
         self.started.fetch_add(1, Ordering::Relaxed);
-        let Received { response, whole, _flight, _hedge } = self.get(url, &[], 0).await?;
+        let Received { mut response, whole, _flight, _hedge } = self.get(url, &[], 0).await?;
         if !response.status().is_success() {
             return Err(anyhow!("{url} 返回 HTTP {}", response.status().as_u16()));
         }
-        Ok(match whole {
-            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            None => response.text().await?,
-        })
+        let bytes = match whole {
+            Some(bytes) => bytes,
+            None => body(&mut response).await?,
+        };
+        if bytes.len() > MAX_BODY {
+            return Err(anyhow!("{url} 响应过大"));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// WG/vortex style: body must be `{"status":"ok", ...}`.

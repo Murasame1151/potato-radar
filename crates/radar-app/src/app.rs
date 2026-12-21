@@ -115,6 +115,8 @@ impl Saved {
         if !self.personal_on {
             (self.prefs.personal, self.personal_on) = (true, true);
         }
+        self.hotkey_toggle = self.hotkey_toggle.filter(|b| b.is_valid());
+        self.hotkey_switch = self.hotkey_switch.filter(|b| b.is_valid());
         self
     }
 }
@@ -342,7 +344,6 @@ pub struct Radar {
     rest: Option<((Rect, &'static str), f64)>,
     ops: Vec<Op>,
     overlay_open: bool,
-    pending_mini_resize: bool,
     dirty_save_at: Option<f64>,
     last_battle_tab: Tab,
     last_framed_size: (f32, f32),
@@ -398,6 +399,9 @@ impl Radar {
         let read: Option<Saved> = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok());
         // a ui.json from before 个人修正 was on by default: ticked now, and said so once
         let told = read.as_ref().is_some_and(|s| !s.personal_on);
+        let cleaned_hotkeys = read
+            .as_ref()
+            .is_some_and(|s| s.hotkey_toggle.is_some_and(|b| !b.is_valid()) || s.hotkey_switch.is_some_and(|b| !b.is_valid()));
         let had = read.is_some();
         let saved = read
             .unwrap_or_else(|| {
@@ -418,8 +422,10 @@ impl Radar {
         }
         radar.reread_layout();
         radar.migrate_ape_default();
-        if told {
-            radar.view.told = true;
+        if told || cleaned_hotkeys {
+            if told {
+                radar.view.told = true;
+            }
             radar.save();
         }
         radar.init_news(had, update::running());
@@ -691,7 +697,9 @@ impl Radar {
         });
     }
 
-    fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, saved: Saved) -> Self {
+    fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, mut saved: Saved) -> Self {
+        saved.hotkey_toggle = saved.hotkey_toggle.filter(|b| b.is_valid());
+        saved.hotkey_switch = saved.hotkey_switch.filter(|b| b.is_valid());
         Self {
             port,
             news,
@@ -794,16 +802,15 @@ impl Radar {
                 } else {
                     ops.push(Op::Framed(saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)));
                 }
-                if let Some(b) = saved.hotkey_toggle {
+                if let Some(b) = saved.hotkey_toggle.filter(|b| b.is_valid()) {
                     ops.push(Op::RegisterHotKey { id: HK_TOGGLE, modifiers: b.modifiers, vk: b.vk });
                 }
-                if let Some(b) = saved.hotkey_switch {
+                if let Some(b) = saved.hotkey_switch.filter(|b| b.is_valid()) {
                     ops.push(Op::RegisterHotKey { id: HK_SWITCH, modifiers: b.modifiers, vk: b.vk });
                 }
                 ops
             },
             overlay_open: false,
-            pending_mini_resize: false,
             dirty_save_at: None,
             last_battle_tab: Tab::Focus,
             last_framed_size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
@@ -1112,7 +1119,7 @@ impl Radar {
                     _ => [0, 1],
                 };
                 for i in order {
-                    if let Some(b) = slots[i].1 {
+                    if let Some(b) = slots[i].1.filter(|b| b.is_valid()) {
                         self.ops.push(Op::RegisterHotKey { id: slots[i].0, modifiers: b.modifiers, vk: b.vk });
                     }
                 }
@@ -1461,14 +1468,10 @@ impl Radar {
             (p.ape, p.figs, p.figs_live, p.mini, p.group) = (l.ape, l.figs, l.figs_live, l.mini, l.group);
             self.clear_nav();
             self.bump_scene();
-            // the mini panel on show takes its new height, deferred if overlay is expanded
-            if taller && self.saved.mini {
-                if self.overlay_open {
-                    self.pending_mini_resize = true;
-                } else {
-                    let (w, h) = view::mini_size(&l.mini);
-                    self.ops.push(Op::Panel(w, h));
-                }
+            // the mini panel on show takes its new height (overlay collapse recomputes `mini_size` directly)
+            if taller && self.saved.mini && !self.overlay_open {
+                let (w, h) = view::mini_size(&l.mini);
+                self.ops.push(Op::Panel(w, h));
             }
         }
     }
@@ -1519,7 +1522,7 @@ impl Radar {
 
     fn open_layout_if_ready(&mut self) {
         if let Some(port) = self.take_layout_port() {
-            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}", local_key(), self.view.prefs.lang.code()));
+            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}", layout_key(), self.view.prefs.lang.code()));
         }
     }
 
@@ -2968,7 +2971,6 @@ impl App for Radar {
                     self.ops.push(Op::OverlayExpand { width: w, height: h, from_mini: self.saved.mini });
                 } else {
                     self.overlay_open = false;
-                    self.pending_mini_resize = false;
                     let (w, h) = if self.saved.mini {
                         view::mini_size(&self.view.prefs.mini)
                     } else {
@@ -3001,15 +3003,14 @@ impl App for Radar {
         let Some(slot) = self.view.capturing_hotkey else {
             return false;
         };
-        // Ignore standalone modifier key presses and synthetic/IME virtual keys (0, VK_PROCESSKEY, VK_PACKET).
-        if matches!(vk, 0 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0xE5 | 0xE7) {
-            return true;
-        }
         if vk == 0x1B && modifiers == 0 {
             self.set_capturing_hotkey(None);
             return true;
         }
         let bind = HotkeyBind { modifiers, vk };
+        if !bind.is_valid() {
+            return true;
+        }
         self.view.hotkeys[slot] = Some(bind);
         self.view.hotkey_conflict[slot] = false;
         if slot == 0 {

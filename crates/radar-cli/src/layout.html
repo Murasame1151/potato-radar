@@ -263,7 +263,6 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
       </ol>
     </details>
   </details>
-  </details>
   <div class="left">
     <div class="box opts">
       <span class="seg" id="mode"><button data-v="0">自定义</button><button data-v="1">海猴式</button></span>
@@ -313,7 +312,16 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 // writing Chinese and T looks each text up here, [Traditional, English, Japanese]; the words the window has too are
 // its own (assets/lang.json), so the preview reads like the radar. F fills a text's {} in turn. A text missing here
 // stays Chinese; http.rs tests that every T/F text and every Chinese text of the page is here.
-const LANG = { tw: 0, en: 1, ja: 2 }[new URLSearchParams(location.search).get('lang')];
+const _qs = new URLSearchParams(location.search);
+const _lang = _qs.get('lang');
+const LANG_MAP = { tw: 0, en: 1, ja: 2 };
+const LANG = _lang && Object.hasOwn(LANG_MAP, _lang) ? LANG_MAP[_lang] : undefined;
+const LAYOUT_KEY = _qs.get('key') || '';
+if (_qs.has('key')) {
+  _qs.delete('key');
+  const _next = _qs.toString();
+  history.replaceState(null, '', location.pathname + (_next ? '?' + _next : '') + location.hash);
+}
 const WORDS = {
   '界面设置 · 海猴通鉴': ['介面設定 · 海猴通鑑', 'Display settings · Potato Radar', '表示設定 · 海猿図鑑'],
   '界面设置': ['介面設定', 'Display settings', '表示設定'],
@@ -1006,9 +1014,8 @@ async function save() {
   const body = JSON.stringify({ ...state, figs_live: state.figs_live || undefined });
   $('save').disabled = true;
   try {
-    // the server's key of this run, in the address the app opened (a 403 after a restart: open it again from the app)
-    const key = new URLSearchParams(location.search).get('key') || '';
-    const r = await fetch('/layout.json', { method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-Radar-Key': key } });
+    // the scoped layout key handed to this tab on open (already stripped from the URL bar)
+    const r = await fetch('/layout.json', { method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-Radar-Key': LAYOUT_KEY } });
     const got = r.ok ? await r.json() : { error: r.status === 403 ? T('后台重启过，请从海猴通鉴里重新打开这一页') : F('后台没答应（{}）', r.status) };
     if (got.error) throw new Error(got.error);
     saved = text;
@@ -1029,12 +1036,12 @@ async function load() {
     const r = await fetch('/layout.json', { cache: 'no-store' });
     if (r.status === 200) {
       const got = await r.json();
-      const six = list => Array.from({ length: 6 }, (_, k) => list[k]).map(f => (f && BY[f] ? f : null));
+      const six = list => Array.from({ length: 6 }, (_, k) => list[k]).map(f => (f && Object.hasOwn(BY, f) ? f : null));
       const figs = six(got.figs || []);
       // a layout.json from before has no figs_live: the battle shows those of before
       const figsLive = Array.isArray(got.figs_live) ? six(got.figs_live) : null;
       // a layout.json from before the mini panel could be picked has the four of old
-      const mini = Array.isArray(got.mini) ? got.mini.filter(k => BAND[k]).slice(0, 6) : [...DEFAULT.mini];
+      const mini = Array.isArray(got.mini) ? got.mini.filter(k => Object.hasOwn(BAND, k)).slice(0, 6) : [...DEFAULT.mini];
       // a layout.json from before has no group: divisions default to grouped together
       const ape = typeof got.ape === 'boolean' ? got.ape : DEFAULT.ape;
       state = { ape, group: typeof got.group === 'boolean' ? got.group : true, figs, figs_live: figsLive, mini: [...new Set(mini)] };

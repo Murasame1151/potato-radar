@@ -98,12 +98,23 @@ struct Buf {
 }
 
 extern "C" {
-    fn rs_seal(entropy: &[u8; 64], packed_log: *const u8, packed_len: usize, sealed: *mut Buf) -> i32;
-    fn rs_stakes_open(entropy: &[u8; 64], battle_identity: &[u8; 32], origin: u8) -> *mut c_void;
-    fn rs_stakes_frame(stakes: *mut c_void, line_digest: &[u8; 32], battle_second: i64, stage: i64, win_chance: f64, stake: *mut Buf) -> i32;
+    fn rs_seal(entropy: *const u8, packed_log: *const u8, packed_len: usize, sealed: *mut Buf) -> i32;
+    fn rs_stakes_open(entropy: *const u8, battle_identity: *const u8, origin: u8) -> *mut c_void;
+    fn rs_stakes_frame(stakes: *mut c_void, line_digest: *const u8, battle_second: i64, stage: i64, win_chance: f64, stake: *mut Buf) -> i32;
     fn rs_stakes_close(stakes: *mut c_void, closing_stake: *mut Buf) -> i32;
     fn rs_stakes_free(stakes: *mut c_void);
     fn rs_free(ptr: *mut u8, len: usize);
+}
+
+struct BufGuard(Buf);
+
+impl Drop for BufGuard {
+    fn drop(&mut self) {
+        if !self.0.ptr.is_null() {
+            // SAFETY: `self.0` was allocated by the library and is freed exactly once here.
+            unsafe { rs_free(self.0.ptr, self.0.len) };
+        }
+    }
 }
 
 /// The library has no randomness of its own: 64 fresh bytes for each seal and each chain.
@@ -115,21 +126,26 @@ fn entropy() -> Option<[u8; 64]> {
 
 /// The bytes the library wrote into `out`, if it said it was done.
 fn taken(status: i32, out: Buf) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if !out.ptr.is_null() {
-        // SAFETY: the library hands over `len` bytes it allocated and does not touch again until `rs_free`
-        bytes = unsafe { core::slice::from_raw_parts(out.ptr, out.len) }.to_vec();
-        unsafe { rs_free(out.ptr, out.len) };
+    let guard = BufGuard(out);
+    if status != 0 {
+        return None;
     }
-    (status == 0).then_some(bytes)
+    if guard.0.ptr.is_null() || guard.0.len == 0 {
+        return Some(Vec::new());
+    }
+    if guard.0.len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: `status == 0` guarantees the library initialized `len` bytes at `ptr` and does not touch them until `rs_free`.
+    Some(unsafe { core::slice::from_raw_parts(guard.0.ptr, guard.0.len) }.to_vec())
 }
 
 /// None when this build cannot seal (no key in the library) or the system gave no randomness.
 pub fn seal(pack: PackedLog) -> Option<SealedPack> {
     let entropy = entropy()?;
     let mut out = Buf { ptr: core::ptr::null_mut(), len: 0 };
-    // SAFETY: the pack is read only for the call, `out` is written by it
-    let status = unsafe { rs_seal(&entropy, pack.0.as_ptr(), pack.0.len(), &mut out) };
+    // SAFETY: `entropy` is 64 bytes, `pack` is read only for the call, `out` is written by it.
+    let status = unsafe { rs_seal(entropy.as_ptr(), pack.0.as_ptr(), pack.0.len(), &mut out) };
     taken(status, out).map(SealedPack)
 }
 
@@ -143,14 +159,14 @@ impl Stakes {
     /// None when this build cannot seal or the system gave no randomness.
     pub fn open(battle: BattleIdentity, origin: Origin) -> Option<Self> {
         let entropy = entropy()?;
-        NonNull::new(unsafe { rs_stakes_open(&entropy, &battle.0, origin as u8) }).map(Self)
+        NonNull::new(unsafe { rs_stakes_open(entropy.as_ptr(), battle.0.as_ptr(), origin as u8) }).map(Self)
     }
 
     /// A stake to log with this frame's line, or None when none is due.
     pub fn frame(&mut self, frame: &LoggedFrame) -> Result<Option<Stake>, Refused> {
         let mut out = Buf { ptr: core::ptr::null_mut(), len: 0 };
         let (sec, stage, chance) = (frame.battle_second.unwrap_or(NONE), frame.stage.unwrap_or(NONE), frame.win_chance.unwrap_or(f64::NAN));
-        let status = unsafe { rs_stakes_frame(self.0.as_ptr(), &frame.line_digest, sec, stage, chance, &mut out) };
+        let status = unsafe { rs_stakes_frame(self.0.as_ptr(), frame.line_digest.as_ptr(), sec, stage, chance, &mut out) };
         let stake = taken(status, out).ok_or(Refused)?;
         Ok((!stake.is_empty()).then_some(Stake(stake)))
     }

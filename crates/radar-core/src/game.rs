@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,9 +77,13 @@ fn read_text(path: &Path, max: u64, tail: bool) -> Result<String> {
 }
 
 pub fn preferences_region(text: &str) -> Option<Region> {
-    let raw = Regex::new(r"(?is)<active_server>(.*?)</active_server>").unwrap().captures(text)?[1].to_string();
+    static ACTIVE_SERVER: OnceLock<Regex> = OnceLock::new();
+    static NUMERIC_ENTITY: OnceLock<Regex> = OnceLock::new();
+    let active = ACTIVE_SERVER.get_or_init(|| Regex::new(r"(?is)<active_server>(.*?)</active_server>").unwrap());
+    let entity = NUMERIC_ENTITY.get_or_init(|| Regex::new(r"&#(\d+);").unwrap());
+    let raw = active.captures(text)?[1].to_string();
     // Lesta's client writes its name as numeric entities (PotatoAlert Game.cpp)
-    let decoded = Regex::new(r"&#(\d+);").unwrap().replace_all(&raw, |c: &regex::Captures| c[1].parse().ok().and_then(char::from_u32).map(String::from).unwrap_or_default());
+    let decoded = entity.replace_all(&raw, |c: &regex::Captures| c[1].parse().ok().and_then(char::from_u32).map(String::from).unwrap_or_default());
     let value = decoded.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
     if value == "МИР КОРАБЛЕЙ" {
         return Some(Region::Ru);
@@ -87,7 +92,8 @@ pub fn preferences_region(text: &str) -> Option<Region> {
 }
 
 pub fn log_region(text: &str) -> Option<Region> {
-    let re = Regex::new(r"(?i)Selected realm:[ \t]*([^\r\n]*)").unwrap();
+    static SELECTED_REALM: OnceLock<Regex> = OnceLock::new();
+    let re = SELECTED_REALM.get_or_init(|| Regex::new(r"(?i)Selected realm:[ \t]*([^\r\n]*)").unwrap());
     re.captures_iter(text).last().and_then(|c| Region::parse(&c[1]))
 }
 
@@ -196,7 +202,8 @@ fn listed() -> Vec<(PathBuf, Source)> {
     }
     let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
     let apps = Path::new(&program_data).join("Wargaming.net").join("GameCenter").join("apps");
-    let app_re = Regex::new(r"(?i)^wows\.(ww|na|eu|asia|ru|cn)\.production$").unwrap();
+    static APP_RE: OnceLock<Regex> = OnceLock::new();
+    let app_re = APP_RE.get_or_init(|| Regex::new(r"(?i)^wows\.(ww|na|eu|asia|ru|cn)\.production$").unwrap());
     if let Ok(dirs) = fs::read_dir(&apps) {
         for dir in dirs.flatten().filter(|d| app_re.is_match(&d.file_name().to_string_lossy())) {
             for file in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
@@ -206,7 +213,8 @@ fn listed() -> Vec<(PathBuf, Source)> {
             }
         }
     }
-    let install_re = Regex::new(r#"(?i)"installdir"\s+"([^"]+)""#).unwrap();
+    static INSTALL_RE: OnceLock<Regex> = OnceLock::new();
+    let install_re = INSTALL_RE.get_or_init(|| Regex::new(r#"(?i)"installdir"\s+"([^"]+)""#).unwrap());
     for library in steam_libraries() {
         if let Ok(text) = read_text(&library.join("appmanifest_552990.acf"), 256 << 10, false) {
             if let Some(c) = install_re.captures(&text) {
@@ -227,7 +235,9 @@ fn steam_libraries() -> Vec<PathBuf> {
     let Ok(steam) = key.get_value::<String, _>("SteamPath") else { return vec![] };
     let mut libraries = vec![PathBuf::from(&steam).join("steamapps")];
     if let Ok(text) = read_text(&Path::new(&steam).join("steamapps").join("libraryfolders.vdf"), 2 << 20, false) {
-        for c in Regex::new(r#""path"\s+"([^"]+)""#).unwrap().captures_iter(&text) {
+        static PATH_RE: OnceLock<Regex> = OnceLock::new();
+        let path_re = PATH_RE.get_or_init(|| Regex::new(r#""path"\s+"([^"]+)""#).unwrap());
+        for c in path_re.captures_iter(&text) {
             libraries.push(PathBuf::from(c[1].replace(r"\\", r"\")).join("steamapps"));
         }
     }

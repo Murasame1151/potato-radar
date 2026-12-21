@@ -229,11 +229,18 @@ fn steps(fr: &[&Frame]) -> (Vec<Step>, Vec<Vec<(Track, f64, bool)>>) {
     (out, tracks)
 }
 
+/// Upper bound on the time span expanded into a per-second grid in `spans` (2 hours, far beyond any match).
+const MAX_SPAN: i64 = 7_200;
+
 /// (from second, to second, value then, value now).
 fn spans(first_p: f64, st: &[Step]) -> Vec<(i64, i64, f64, f64)> {
     let (Some(a), Some(b)) = (st.first(), st.last()) else { return Vec::new() };
     let (first, mut j, mut cur) = (a.t0, 0, first_p);
-    let mut grid = Vec::new(); // the value shown at each whole second
+    let Some(span) = b.t1.checked_sub(first) else { return Vec::new() };
+    if !first_p.is_finite() || !(0..=MAX_SPAN).contains(&span) {
+        return Vec::new();
+    }
+    let mut grid = Vec::with_capacity(span as usize + 1); // the value shown at each whole second
     for s in first..=b.t1 {
         while j < st.len() && st[j].t1 <= s {
             cur = st[j].p1;
@@ -264,10 +271,10 @@ fn spans(first_p: f64, st: &[Step]) -> Vec<(i64, i64, f64, f64)> {
         }
     }
     // the first two minutes show the pre-battle number, which moves only as the players' stats come in
-    out.retain(|s| first + s.1 as i64 >= QUIET_S);
+    out.retain(|s| first.checked_add(s.1 as i64).is_some_and(|t| t >= QUIET_S));
     // in order of their end, which the replay's chips and 为什么跳 go by
     out.sort_by_key(|s| s.1);
-    out.into_iter().map(|(a, b, _)| (first + a as i64, first + b as i64, grid[a], grid[b])).collect()
+    out.into_iter().map(|(a, b, _)| (first.saturating_add(a as i64), first.saturating_add(b as i64), grid[a], grid[b])).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,7 +408,7 @@ fn causes(st: &[Step], a: i64, b: i64) -> (Vec<Booked>, f64, Capturers) {
 
 /// The swings of the frames so far, oldest first. Frames outside the running battle are passed over.
 pub fn swings(frames: &[Frame]) -> Vec<Swing> {
-    let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some() && f.sec.is_some() && f.stage == Some(0)).collect();
+    let fr: Vec<&Frame> = frames.iter().filter(|f| f.p.is_some_and(f64::is_finite) && f.sec.is_some() && f.stage == Some(0)).collect();
     let Some(first) = fr.first() else { return Vec::new() };
     let (st, tracks) = steps(&fr);
     // a ship's health and whether it had been seen, at the last frame up to `sec` (0.0 once it is gone): a second can

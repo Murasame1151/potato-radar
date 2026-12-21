@@ -62,14 +62,19 @@ pub fn adapt(arena: &mut Value, stream: &mut Vec<u8>, header_results: Option<&[u
     }
 }
 
-/// WG's numbers (`renumber`) on every packet of `stream`, a finished replay's or as much of a growing one as there is.
+/// WG's numbers (`renumber`) on every complete packet of `stream`, a finished replay's or as much of a growing one as there is.
 pub fn renumber_all(stream: &mut [u8]) {
     let mut pos = 0;
-    while pos + 12 <= stream.len() {
-        let size = u32::from_le_bytes(stream[pos..pos + 4].try_into().unwrap()) as usize;
-        let kind = renumber(u32::from_le_bytes(stream[pos + 4..pos + 8].try_into().unwrap()));
-        stream[pos + 4..pos + 8].copy_from_slice(&kind.to_le_bytes());
-        pos += 12 + size;
+    let total = stream.len();
+    while let Some(chunk) = stream.get_mut(pos..).filter(|s| s.len() >= 12) {
+        let size = u32::from_le_bytes(chunk[..4].try_into().unwrap()) as usize;
+        let Some(end) = pos.checked_add(12).and_then(|p| p.checked_add(size)) else { break };
+        if end > total {
+            break;
+        }
+        let kind = renumber(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
+        chunk[4..8].copy_from_slice(&kind.to_le_bytes());
+        pos = end;
     }
 }
 

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Pages allowed to change something here: the app's window only. Any web page can send a POST to 127.0.0.1, but
 /// the browser always names the page it came from.
@@ -15,16 +15,34 @@ const ORIGINS: [&str; 1] = ["http://tauri.localhost"];
 /// In the data folder: this run's key (`key`), which every POST carries in `KEY_HEADER`. Any process on the machine,
 /// another Windows user's too, can name the app's window as its origin; only this user's can read the file.
 pub const KEY_FILE: &str = "local-api.key";
+/// Scoped key for the browser-based `/layout` editor (valid only for `POST /layout.json`).
+pub const LAYOUT_KEY_FILE: &str = "local-layout.key";
 pub const KEY_HEADER: &str = "X-Radar-Key";
+
+fn random_key() -> String {
+    let mut b = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("the system's randomness");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 /// A new random key every run of the server.
 pub(crate) fn key() -> &'static str {
     static KEY: OnceLock<String> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let mut b = [0u8; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("the system's randomness");
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    })
+    KEY.get_or_init(random_key)
+}
+
+/// A separate per-run key scoped strictly to `POST /layout.json` from the browser layout page.
+pub(crate) fn layout_key() -> &'static str {
+    static LAYOUT_KEY: OnceLock<String> = OnceLock::new();
+    LAYOUT_KEY.get_or_init(random_key)
+}
+
+fn eq_key(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// A request for this machine by name: after DNS rebinding a web page asks as its own origin, under its own host name.
@@ -35,6 +53,8 @@ fn local_host(head: &str) -> bool {
 
 const MAX_HEAD: usize = 1 << 16;
 const MAX_BODY: usize = 1 << 16;
+const HEAD_DEADLINE: Duration = Duration::from_secs(2);
+const BODY_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_KEEPALIVE_CONNS: usize = 16;
 const MAX_KEEPALIVE_REQS: usize = 600;
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
@@ -63,14 +83,23 @@ enum Head {
     Ok(String, Vec<u8>),
     Empty,
     TooLarge,
+    Timeout,
+    Bad,
+}
+
+enum Body {
+    Ok(String),
+    TooLarge,
+    Timeout,
     Bad,
 }
 
 /// The head of a request, starting from any pipelined bytes in `pending`, read until its blank line (a browser's
 /// passes 8 KiB with the cookies other 127.0.0.1 services set), and the bytes of the body/next request read with it.
-/// Incomplete or oversized heads are rejected.
+/// Incomplete, timed-out, or oversized heads are rejected.
 fn read_head(conn: &mut TcpStream, pending: &mut Vec<u8>) -> Head {
     let (mut got, mut buf) = (std::mem::take(pending), [0u8; 8192]);
+    let mut deadline: Option<Instant> = None;
     let split = loop {
         if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
             let end = i + 4;
@@ -82,12 +111,26 @@ fn read_head(conn: &mut TcpStream, pending: &mut Vec<u8>) -> Head {
         if got.len() >= MAX_HEAD {
             return Head::TooLarge;
         }
+        if !got.is_empty() {
+            let limit = *deadline.get_or_insert_with(|| Instant::now() + HEAD_DEADLINE);
+            let Some(rem) = limit.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return Head::Timeout;
+            };
+            let next_timeout = conn.read_timeout().ok().flatten().map_or(rem, |cur| cur.min(rem));
+            let _ = conn.set_read_timeout(Some(next_timeout));
+        }
         let n = match conn.read(&mut buf) {
             Ok(n @ 1..) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return if got.is_empty() { Head::Empty } else { Head::Timeout };
+            }
             _ if got.is_empty() => return Head::Empty,
             _ => return Head::Bad,
         };
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return Head::Timeout;
+        }
         got.extend_from_slice(&buf[..n]);
     };
     let rest = got.split_off(split);
@@ -135,10 +178,17 @@ fn headers<'a>(head: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
     head.lines().skip(1).take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
+/// The single value of header `name`; returns None when absent or duplicated.
+fn single_header<'a>(head: &'a str, name: &'a str) -> Option<&'a str> {
+    let mut it = headers(head, name);
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
+}
+
 /// (method, path, whether the Origin header is one of `ORIGINS`) of a request's head.
 fn parse_request(head: &str) -> (&str, &str, bool) {
     let mut first = head.lines().next().unwrap_or_default().split_whitespace();
-    (first.next().unwrap_or_default(), first.next().unwrap_or_default(), headers(head, "origin").next().is_some_and(|o| ORIGINS.contains(&o)))
+    (first.next().unwrap_or_default(), first.next().unwrap_or_default(), single_header(head, "origin").is_some_and(|o| ORIGINS.contains(&o)))
 }
 
 /// Cursor for `GET /poll`, carried back in `X-Radar-Cursor`.
@@ -260,16 +310,49 @@ fn reply_busy(conn: &mut TcpStream) {
 }
 
 /// What follows the head of a request whose first bytes are `first`: read on until Content-Length is there.
-fn body(conn: &mut TcpStream, head: &str, first: &[u8]) -> String {
-    let length = headers(head, "content-length").next().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(MAX_BODY);
+/// Rejects oversized bodies (413), unsupported/malformed framing (400), and incomplete/timed-out bodies (400/408).
+fn body(conn: &mut TcpStream, head: &str, first: &[u8]) -> Body {
+    if headers(head, "transfer-encoding").next().is_some() {
+        return Body::Bad;
+    }
+    let mut cl = headers(head, "content-length");
+    let length = match cl.next() {
+        None => 0usize,
+        Some(v) => {
+            if cl.next().is_some() {
+                return Body::Bad;
+            }
+            let Ok(n) = v.parse::<usize>() else { return Body::Bad };
+            if n > MAX_BODY {
+                return Body::TooLarge;
+            }
+            n
+        }
+    };
     let mut body = first.to_vec();
     let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + BODY_DEADLINE;
     while body.len() < length {
-        let Ok(n @ 1..) = conn.read(&mut buf) else { break };
-        body.extend_from_slice(&buf[..n]);
+        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Body::Timeout;
+        };
+        let next_timeout = conn.read_timeout().ok().flatten().map_or(rem, |cur| cur.min(rem));
+        let _ = conn.set_read_timeout(Some(next_timeout));
+        match conn.read(&mut buf) {
+            Ok(n @ 1..) => {
+                if Instant::now() > deadline {
+                    return Body::Timeout;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            Ok(0) => return Body::Bad,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Body::Timeout,
+            Err(_) => return Body::Bad,
+        }
     }
     body.truncate(length);
-    String::from_utf8_lossy(&body).into_owned()
+    Body::Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 struct ServerCtx<'a, H, I, L> {
@@ -303,6 +386,10 @@ where
             let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Next::Done;
         }
+        Head::Timeout => {
+            let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Next::Done;
+        }
         Head::Bad => {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Next::Done;
@@ -313,13 +400,29 @@ where
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Next::Done;
     }
-    let (method, path, trusted) = parse_request(request);
-    let trusted = trusted || path == LAYOUT && headers(request, "origin").next().is_some_and(|o| ctx.own.iter().any(|x| x == o));
-    // and the key of this run, which only this Windows user can read
-    let trusted = trusted && headers(request, KEY_HEADER).next() == Some(key());
+    let (method, path, app_origin) = parse_request(request);
+    let layout_origin = path == LAYOUT && single_header(request, "origin").is_some_and(|o| ctx.own.iter().any(|x| x == o));
+    // the app uses the run's main key; the browser layout page uses a separate key scoped only to POST /layout.json
+    let got_key = single_header(request, KEY_HEADER);
+    let trusted = (app_origin && got_key.is_some_and(|k| eq_key(k, key())))
+        || (layout_origin && got_key.is_some_and(|k| eq_key(k, layout_key())));
     if method == "POST" {
         let job = if trusted {
-            let data = body(stream, request, &first);
+            let data = match body(stream, request, &first) {
+                Body::Ok(data) => data,
+                Body::TooLarge => {
+                    let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return Next::Done;
+                }
+                Body::Timeout => {
+                    let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return Next::Done;
+                }
+                Body::Bad => {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return Next::Done;
+                }
+            };
             (ctx.long.lock().unwrap())(path, &data)
         } else {
             None
@@ -549,10 +652,12 @@ pub(crate) fn http(
                     let ctx_ref = &ctx;
                     let _ = std::thread::Builder::new().name("http-keepalive".into()).spawn_scoped(scope, move || {
                         let _guard = guard;
-                        let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE));
                         let mut slot = Some(stream);
                         let mut pending = rest;
                         for i in 1..MAX_KEEPALIVE_REQS {
+                            if let Some(s) = slot.as_ref() {
+                                let _ = s.set_read_timeout(Some(KEEPALIVE_IDLE));
+                            }
                             let allow = i + 1 < MAX_KEEPALIVE_REQS;
                             match handle_one(ctx_ref, &mut slot, &mut pending, allow) {
                                 Next::KeepAlive(next_rest) => pending = next_rest,
@@ -758,17 +863,21 @@ mod tests {
         let page = ask("GET /layout?key=x HTTP/1.1\r\n\r\n".into());
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("text/html") && page.contains("阵容自定义"));
         assert!(ask("GET /layout.json HTTP/1.1\r\n\r\n".into()).ends_with("\r\n\r\n{\"ape\":true}"));
-        let post = |origin: &str| ask(format!("POST /layout.json HTTP/1.1\r\n{origin}{KEY_HEADER}: {}\r\nContent-Length: 2\r\n\r\n{{}}", key()));
-        // the page itself, under either name of this machine
-        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
-        assert!(post(&format!("Origin: http://localhost:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
+        let post = |origin: &str, k: &str| ask(format!("POST /layout.json HTTP/1.1\r\n{origin}{KEY_HEADER}: {k}\r\nContent-Length: 2\r\n\r\n{{}}"));
+        // the page itself, under either name of this machine, using its scoped layout key
+        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port()), layout_key()).ends_with("{\"saved\": {}}"));
+        assert!(post(&format!("Origin: http://localhost:{}\r\n", at.port()), layout_key()).ends_with("{\"saved\": {}}"));
+        // the master key is not accepted from the browser layout origin
+        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port()), key()).starts_with("HTTP/1.1 403"));
         // any other page, or a page on another port of this machine, may not
         for bad in ["Origin: https://evil.example\r\n".to_string(), "Origin: http://127.0.0.1:1\r\n".into(), String::new()] {
-            assert!(post(&bad).starts_with("HTTP/1.1 403"), "{bad}");
+            assert!(post(&bad, layout_key()).starts_with("HTTP/1.1 403"), "{bad}");
         }
-        // and the page's origin gets no other POST
-        let refresh = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://127.0.0.1:{}\r\n\r\n", at.port()));
+        // and the layout key gets no other POST, even when spoofing the app's origin
+        let refresh = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\n\r\n", layout_key()));
         assert!(refresh.starts_with("HTTP/1.1 403"));
+        let refresh_browser = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://127.0.0.1:{}\r\n{KEY_HEADER}: {}\r\n\r\n", at.port(), layout_key()));
+        assert!(refresh_browser.starts_with("HTTP/1.1 403"));
     }
 
     #[test]
@@ -1943,5 +2052,48 @@ mod tests {
         assert_eq!(v["lib_id"], radar_joint::LIB_ID);
         assert_eq!(v["linked_external"], radar_joint::LINKED_EXTERNAL);
         assert!(v["edition"].is_string());
+    }
+
+    #[test]
+    fn oversized_or_truncated_post_bodies_are_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reached.clone();
+        std::thread::spawn(move || {
+            http(
+                listener,
+                &Mutex::new(Served::default()),
+                |_| None,
+                || (),
+                move |path, body| {
+                    seen.lock().unwrap().push(format!("{path}:{body}"));
+                    Some(Box::new(|| r#"{"ok":true}"#.to_string()) as Job)
+                },
+            )
+        });
+        let send = |raw: &[u8]| {
+            let mut conn = TcpStream::connect(at).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(raw).unwrap();
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+            let mut reply = String::new();
+            let _ = conn.read_to_string(&mut reply);
+            reply
+        };
+        let too_big = format!(
+            "POST {LAYOUT} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\nContent-Length: {}\r\n\r\n",
+            at.port(),
+            key(),
+            MAX_BODY + 1,
+        );
+        assert!(send(too_big.as_bytes()).starts_with("HTTP/1.1 413"));
+        let short = format!(
+            "POST {LAYOUT} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\nContent-Length: 20\r\n\r\nabc",
+            at.port(),
+            key(),
+        );
+        assert!(send(short.as_bytes()).starts_with("HTTP/1.1 400"));
+        assert!(reached.lock().unwrap().is_empty(), "invalid POST body reached handler: {:?}", *reached.lock().unwrap());
     }
 }

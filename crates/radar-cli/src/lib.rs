@@ -60,7 +60,7 @@ mod serve;
 use anyhow::{bail, Context, Result};
 use feed::{LiveFeed, Plans, Poll};
 /// Where the server keeps the key its POSTs need, and the header that carries it (the app's window sends it).
-pub use http::{KEY_FILE, KEY_HEADER};
+pub use http::{KEY_FILE, KEY_HEADER, LAYOUT_KEY_FILE};
 use radar_core::plan_a::{self, seat};
 use radar_core::{arena, battle, cache, expected, fetch, game, live, ships, win};
 use std::io::Write;

@@ -112,8 +112,11 @@ pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hw
             DispatchMessageW(&msg);
         }
         clear_multiline(&hwnd_slot);
-        let typed = (DONE.get() == Some(true)).then(|| read_edit_text(edit));
-        let _ = DestroyWindow(edit);
+        let alive = IsWindow(Some(edit)).as_bool();
+        let typed = (DONE.get() == Some(true) && alive).then(|| read_edit_text(edit));
+        if alive {
+            let _ = DestroyWindow(edit);
+        }
         if shared {
             let _ = AttachThreadInput(me, them, false);
         }
@@ -283,6 +286,13 @@ unsafe extern "system" fn keys(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_FEEDBACK_DISMISS | WM_CLOSE => {
             done(false);
             return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            if DONE.get().is_none() {
+                DONE.set(Some(false));
+                // SAFETY: exits the modal GetMessageW loop on this thread if the EDIT HWND is destroyed externally.
+                unsafe { PostQuitMessage(0) };
+            }
         }
         WM_KILLFOCUS => done(true),
         _ => {}

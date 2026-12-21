@@ -741,7 +741,7 @@ impl Decoder {
                 let part = |name: &str| hit.field(types, name).and_then(Value::float);
                 part("damage").or_else(|| Some(part("instantDamage")? + part("periodicDamage")?))
             };
-            for hit in args[0].list().unwrap_or_default() {
+            for hit in args.first().and_then(Value::list).unwrap_or_default() {
                 if let (Some(by), Some(damage)) = (hit.field(types, "vehicleID").and_then(Value::int), damage(hit)) {
                     *self.dealt.entry((id, by)).or_default() += damage;
                     self.deeds.damage.push((self.clock, id, by, damage));
@@ -782,7 +782,8 @@ impl Decoder {
         }
         let Some(at) = self.defs.hooks.get(&m.name) else { return Ok(()) };
         if m.name == "receiveVehicleDeath" {
-            let (killed, by) = (args[at[0]].int(), at.get(1).and_then(|i| args[*i].int()));
+            let killed = at.first().and_then(|&i| args.get(i)).and_then(Value::int);
+            let by = at.get(1).and_then(|&i| args.get(i)).and_then(Value::int);
             let mut credit = None;
             if let Some((k, left)) = killed.and_then(|k| Some((k, self.health(k)?))) {
                 if left > 0.0 && !self.deaths.iter().any(|d| d.0 == killed) {
@@ -805,7 +806,8 @@ impl Decoder {
         }
         let keys = &self.defs.players;
         for (list, (i, keys)) in at.iter().zip([&keys.player, &keys.bot, &keys.observer]).enumerate() {
-            let blob = match &args[*i] {
+            let Some(arg) = args.get(*i) else { bail!("名单参数下标越界") };
+            let blob = match arg {
                 Value::Bytes(b) => b,
                 // a STRING that is valid UTF-8 reaches the reference's pickle.loads as text, which it rejects
                 Value::Str(b) if std::str::from_utf8(b).is_err() => b,
@@ -993,7 +995,11 @@ impl Decoder {
                 let mut c = Cur { b: bits.rest() };
                 let mut new = Vec::new();
                 while !c.b.is_empty() {
+                    let before = c.b.len();
                     new.push(decode(types, *of, &mut c, 1)?);
+                    if c.b.len() >= before {
+                        bail!("嵌套列表元素未消耗字节");
+                    }
                 }
                 if slice {
                     let first = first.min(vals.len());

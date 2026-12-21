@@ -431,8 +431,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let beat_version = beat.clone();
     let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten().map(Arc::new);
     let (log_dir, models, expected) = (make_log_dir(data)?, models_dir(data), data.join("expected.json"));
-    // for the app's window, which sends it with every POST (`http::key`)
+    // for the app's window, which sends it with every POST (`http::key`), and a scoped key for the browser layout page
     write_local_key(data, http::key()).context("写不了本机接口的密钥")?;
+    radar_core::cache::replace(&data.join(http::LAYOUT_KEY_FILE), http::layout_key()).context("写不了布局页的密钥")?;
     // a new install reads the battles played from now on; the older replays wait for 导入录像
     if let Err(e) = store::start_unread(data, &local_now().replace(['-', ':'], "").replace('T', "_")) {
         eprintln!("记不下从哪一局开始读: {e:#}");

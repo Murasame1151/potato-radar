@@ -675,6 +675,18 @@ pub struct HotkeyBind {
     pub vk: u32,
 }
 impl HotkeyBind {
+    /// Valid global hotkey: known Win32 `MOD_*` bits only, not a standalone modifier / synthetic / IME key,
+    /// and requires at least one modifier unless it is a function key (`F1`–`F24`).
+    pub fn is_valid(self) -> bool {
+        if self.modifiers & !0x000F != 0 {
+            return false;
+        }
+        if matches!(self.vk, 0 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0xE5 | 0xE7) {
+            return false;
+        }
+        self.modifiers != 0 || matches!(self.vk, 0x70..=0x87)
+    }
+
     pub fn format(self) -> String {
         let mut parts = Vec::new();
         if self.modifiers & 0x0002 != 0 {

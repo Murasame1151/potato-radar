@@ -149,9 +149,9 @@ fn refresh_local_key(cache: &Mutex<KeyCache>, starts: u64, prev: &str, read: imp
     cache.lock().unwrap_or_else(|e| e.into_inner()).refresh(starts, prev, read)
 }
 
-/// The key the server wrote at its start (`radar_cli::KEY_FILE`), cached per `STARTS` generation and refreshed on 403.
-pub(super) fn local_key() -> String {
-    cached_local_key(&KEY_CACHE, crate::STARTS.load(Ordering::Acquire), read_local_key)
+/// Scoped key for the browser layout page (`radar_cli::LAYOUT_KEY_FILE`), read on demand when opening the editor.
+pub(super) fn layout_key() -> String {
+    std::fs::read_to_string(radar_core::data::dir().join(radar_cli::LAYOUT_KEY_FILE)).unwrap_or_default().trim().to_owned()
 }
 
 const MAX_RESP_HEAD: usize = 1 << 16;

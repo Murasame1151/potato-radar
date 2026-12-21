@@ -129,9 +129,9 @@ impl Projection {
                 _ => seat(&v[4]),
             };
             self.events.push_back(DamageEvent {
-                seq: v[3].as_i64().ok_or("callback")? as i32,
-                at_ms: v[2].as_i64().ok_or("clock")? as i32,
-                second: v[1].as_i64().unwrap_or(-1) as i32,
+                seq: i32::try_from(v[3].as_i64().ok_or("callback")?).map_err(|_| "callback")?,
+                at_ms: i32::try_from(v[2].as_i64().ok_or("clock")?).map_err(|_| "clock")?,
+                second: i32::try_from(v[1].as_i64().unwrap_or(-1)).map_err(|_| "clock")?,
                 seat,
                 actor,
                 kind,
@@ -145,12 +145,14 @@ impl Projection {
             self.bases.push((
                 i,
                 val(&u[1]),
-                u[2].as_i64().ok_or("base")? as i32,
-                u[3].as_i64().unwrap_or(-1) as i32,
+                i32::try_from(u[2].as_i64().ok_or("base")?).map_err(|_| "base")?,
+                i32::try_from(u[3].as_i64().unwrap_or(-1)).map_err(|_| "base")?,
             ))
         }
         let q = &x["live"];
-        let t = q["sec"].as_i64().unwrap_or(-1) as i32;
+        let Some(t) = q["sec"].as_i64().and_then(|s| i32::try_from(s).ok()) else {
+            return Ok(None);
+        };
         if q["stage"] != 0
             || !(0..1200).contains(&t)
             || q["settled"] == true
@@ -164,7 +166,12 @@ impl Projection {
         if q["my_team"] != self.home {
             return Err("side");
         }
-        let ms = (x["clock"].as_f64().ok_or("timestamp")? * 1000.).round_ties_even() as i32;
+        let clock = x["clock"].as_f64().filter(|c| c.is_finite()).ok_or("timestamp")?;
+        let ms_f = (clock * 1000.).round_ties_even();
+        if !(i32::MIN as f64..=i32::MAX as f64).contains(&ms_f) {
+            return Err("timestamp");
+        }
+        let ms = ms_f as i32;
         let (mut direct, mut credit, mut exact, mut sunk, mut seen) =
             ([0; 24], [0; 24], [false; 24], [-1; 24], [false; 24]);
         for u in items(&q["players"]) {
@@ -191,17 +198,18 @@ impl Projection {
                 .filter(|&s| s >= 0 && s <= t as i64)
                 .unwrap_or(-1) as i16;
         }
+        let cutoff = ms.saturating_sub(5);
         let mut events = vec![];
         while self
             .events
             .front()
-            .is_some_and(|v| v.at_ms < ms - 5 && v.second <= t)
+            .is_some_and(|v| v.at_ms < cutoff && v.second <= t)
         {
             events.push(self.events.pop_front().unwrap())
         }
         let mut bases = vec![];
         self.bases.retain(|v| {
-            if v.2 < ms - 5 && v.3 <= t {
+            if v.2 < cutoff && v.3 <= t {
                 bases.push(*v);
                 false
             } else {
