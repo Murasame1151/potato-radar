@@ -189,19 +189,40 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         pen.text(&p, x, line, Align::Left, white(32.0, 600));
         at += pen.width(&p, white(32.0, 600)) + 8.0;
     }
-    // the padlock beside 还原, alone in the corner once it is locked
+    // Top-right controls: when unlocked, padlock + 主窗 + ×; when locked, only the padlock remains clickable.
     let (mut lock, top) = (right - 16.0, pad + (head - 16.0) / 2.0);
     if !v.locked {
+        let close_w = 20.0;
+        let close_r = Rect::new(right - close_w + 2.0, pad + (head - 22.0) / 2.0, close_w, 22.0);
+        if v.hover == Some(Hit::MiniClose) {
+            pen.fill(close_r.x, close_r.y, close_r.w, close_r.h, 4.0, Color { a: 0.22, ..WHITE });
+        }
+        let (cx, cy, d) = (close_r.x + close_r.w / 2.0, close_r.y + close_r.h / 2.0, 3.6);
+        pen.item(Kind::Line { points: vec![(cx - d, cy - d), (cx + d, cy + d)], width: 1.6, color: WHITE, dash: None });
+        pen.next();
+        pen.item(Kind::Line { points: vec![(cx + d, cy - d), (cx - d, cy + d)], width: 1.6, color: WHITE, dash: None });
+        pen.next();
+        pen.hit(close_r, Hit::MiniClose);
+
         let (ink, small) = (white(13.0, 500), pad + base(head, 13.0));
-        let w = pen.width("还原", ink);
-        pen.text("还原", right, small, Align::Right, ink);
-        pen.hit(Rect::new(right - w, pad + (head - 22.5) / 2.0, w, 22.5), Hit::Restore);
-        lock = right - w - 8.0 - 16.0;
+        let w = pen.width("主窗", ink);
+        let main_right = close_r.x - 6.0;
+        let main_r = Rect::new(main_right - w - 4.0, pad + (head - 22.5) / 2.0, w + 8.0, 22.5);
+        if v.hover == Some(Hit::Restore) {
+            pen.fill(main_r.x, main_r.y, main_r.w, main_r.h, 4.0, Color { a: 0.22, ..WHITE });
+        }
+        pen.text("主窗", main_right, small, Align::Right, ink);
+        pen.hit(main_r, Hit::Restore);
+        lock = main_r.x - 6.0 - 16.0;
+    }
+    let lock_hit = Rect::new(lock - 4.0, top - 4.0, 24.0, 24.0);
+    if v.hover == Some(Hit::Lock) {
+        pen.fill(lock_hit.x, lock_hit.y, lock_hit.w, lock_hit.h, 4.0, Color { a: 0.22, ..WHITE });
     }
     pen.fill(lock + 2.5, top + 7.2, 11.0, 7.8, 1.5, WHITE);
     let icon = if v.locked { Icon::Locked } else { Icon::Unlocked };
     pen.item(Kind::Icon { icon, rect: Rect::new(lock, top, 16.0, 16.0), color: WHITE, rotation: 0.0 });
-    pen.hit(Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), Hit::Lock);
+    pen.hit(lock_hit, Hit::Lock);
     let room = (lock - 6.0 - at).max(0.0);
     if let Some(o) = opening_lean(m) {
         if let Some(fc) = m.display_forecast_for(use_j04) {
@@ -236,7 +257,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
             pen.ell(lean_label(o.without), at, line, room, Align::Left, white(16.0, 600));
         }
     } else {
-        pen.text(text, at, line, Align::Left, white(16.0, 600));
+        pen.ell(text, at, line, room, Align::Left, white(16.0, 600));
     }
     let bands: Vec<Band> = v.prefs.mini.iter().flatten().copied().collect();
     let mut tops = Vec::new();
@@ -384,6 +405,14 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         let (top, h) = (tops[k], bands[k].height());
         ground(&mut pen, top, h, band_w, 0.5);
         pen.text("有新版，还原后更新", x, top + base(h, 15.0), Align::Left, white(15.0, 500));
+    }
+    if !v.locked {
+        let grip = Color { a: 0.38, ..WHITE };
+        let (rx, by) = (v.size.0 - 3.0, v.size.1 - 3.0);
+        for d in [4.5f32, 8.5] {
+            pen.item(Kind::Line { points: vec![(rx - d, by), (rx, by - d)], width: 1.2, color: grip, dash: None });
+            pen.next();
+        }
     }
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted: mini_size(&v.prefs.mini).1, pane: None, list: None, rows: None, ships: None, log: None, side: None, heights: [0.0; 2], has_bar: false, nav_bar: None }
 }

@@ -31,8 +31,12 @@ use std::sync::LazyLock;
 pub use side::{ALERT_PULSE, mini, pressing, side_color};
 pub use stats::{FeedbackStatus, FeedbackView, GameRow, Got, Lists};
 
-/// The mini panel.
+/// The mini panel's default logical size, width bounds (DIPs), and independent scale bounds.
 pub const MINI: (f32, f32) = (260.0, 174.0);
+pub const MINI_MIN_W: f32 = 220.0;
+pub const MINI_MAX_W: f32 = 560.0;
+pub const MINI_MIN_SCALE: f32 = 0.7;
+pub const MINI_MAX_SCALE: f32 = 2.0;
 /// Width of the left column.
 /// The left column; 220 since 2026-12-16 (user: "能不能加宽窗体+缩短左边的边栏来达到同样的效果", "220加这个").
 const SIDE: f32 = 220.0;
@@ -778,8 +782,9 @@ pub enum Hit {
     Told,
     /// 确定 of the one-time window about what goes to the author's server.
     Shared,
-    /// To the mini panel, and back from it.
+    /// Toggle the independent mini window, bring the main window forward from it, or close it.
     Mini,
+    MiniClose,
     Restore,
     /// One of the game installs in 设置, and the row under them that picks a folder by hand.
     Game(usize),
@@ -910,6 +915,8 @@ pub struct View {
     /// The page a battle was opened from: the back link names it.
     pub from: Tab,
     pub prefs: Prefs,
+    /// Whether the independent mini window is currently open.
+    pub mini_open: bool,
     /// The mini panel is pinned: only its padlock answers.
     pub locked: bool,
     pub update: Update,
@@ -1136,14 +1143,18 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> (bool, Ve
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
     let left_items: Vec<(Hit, &str)> = back.into_iter().chain(tabs).collect();
     let from = (m.past.is_some() || replay).then_some(Hit::Tab(v.from));
-    let all_links = [
-        (Hit::Mini, "小窗"),
+    let mini_label = if v.mini_open { "关小窗" } else { "小窗" };
+    let mut all_links: Vec<(Hit, &str)> = vec![(Hit::Mini, mini_label)];
+    if v.mini_open {
+        all_links.push((Hit::Lock, if v.locked { "解锁" } else { "锁定" }));
+    }
+    all_links.extend([
         (Hit::Tab(Tab::Settings), "设置"),
         (Hit::Tab(Tab::History), "历史"),
         (Hit::Tab(Tab::Stats), "战绩"),
         (Hit::Tab(Tab::Notebook), "小本本"),
         (Hit::Tab(Tab::Help), "帮助/赞赏"),
-    ];
+    ]);
     let mut shown_links: Vec<(Hit, &str)> = all_links.into_iter().filter(|(hit, _)| Some(*hit) != from).collect();
     let found = matches!(v.update, Update::Found | Update::Asking);
     let collapse_order = [
@@ -1152,6 +1163,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> (bool, Ve
         Hit::Tab(Tab::Settings),
         Hit::Tab(Tab::History),
         Hit::Tab(Tab::Stats),
+        Hit::Lock,
         Hit::Mini,
     ];
     let left_width = |tab_sz: f32| -> f32 {
@@ -1276,7 +1288,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> (bool, Ve
         rx -= w + right_gap;
     }
     for (hit, text) in &shown_links {
-        let on = *hit == Hit::Tab(v.tab);
+        let on = *hit == Hit::Tab(v.tab) || (*hit == Hit::Mini && v.mini_open) || (*hit == Hit::Lock && v.locked);
         let ink = choice(link_sz, on, v.hover == Some(*hit));
         let w = pen.width(text, ink);
         pen.text(text, rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);

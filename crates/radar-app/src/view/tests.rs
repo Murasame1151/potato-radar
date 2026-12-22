@@ -238,14 +238,23 @@ fn an_answer_becomes_the_page() {
     assert!(!texts(&without).iter().any(|t| *t == "人品" || t.starts_with("近7天")));
     assert!(texts(&without).contains(&name.as_str()) && !texts(&with).contains(&name.as_str()));
 
-    // the mini panel: the same battle, and the way back
+    // the mini panel: the same battle, with independent 主窗 / × / padlock controls when unlocked
     let p = mini(&m, &View { size: MINI, ..view() }, &Flat);
     let does = |p: &Page| p.hits.iter().map(|h| h.1).collect::<Vec<_>>();
-    assert!(does(&p) == [Hit::Restore, Hit::Lock] && !p.hits[0].0.contains(p.hits[1].0.right() - 0.1, p.hits[1].0.y + 13.0));
+    assert_eq!(does(&p), [Hit::MiniClose, Hit::Restore, Hit::Lock]);
+    for pair in p.hits.windows(2) {
+        assert!(!pair[0].0.contains(pair[1].0.right() - 0.1, pair[1].0.y + 10.0), "overlapping mini header hits: {:?}", p.hits);
+    }
+    assert!(texts(&p).contains(&"主窗"));
     // pinned, the mouse goes through all of it but the padlock
     let pinned = mini(&m, &View { size: MINI, locked: true, ..view() }, &Flat);
-    assert!(does(&pinned) == [Hit::Lock] && !texts(&pinned).contains(&"还原"));
+    assert!(does(&pinned) == [Hit::Lock] && !texts(&pinned).contains(&"主窗") && !texts(&pinned).contains(&"还原"));
     assert!(texts(&p).contains(&"大势已去") && texts(&p).iter().filter(|t| t.starts_with('+')).count() == 2);
+    // main window nav bar shows 关小窗 and 锁定/解锁 while the independent mini window is open, and translates cleanly
+    let open_nav = page(&m, &View { mini_open: true, locked: false, ..view() });
+    assert!(texts(&open_nav).contains(&"关小窗") && texts(&open_nav).contains(&"锁定"));
+    let locked_nav = page(&m, &View { mini_open: true, locked: true, ..view() });
+    assert!(texts(&locked_nav).contains(&"关小窗") && texts(&locked_nav).contains(&"解锁"));
 }
 
 #[test]
@@ -802,6 +811,8 @@ fn every_region_has_its_tip() {
     look(&m);
     // the small window: under the two ships what even odds still take, 15 万 less the 2 万 dealt, and the first alert
     chinese(&mini(&m, &english(&View { size: MINI, ..view() }), &Flat), false);
+    chinese(&page(&m, &english(&View { mini_open: true, locked: false, ..view() })), false);
+    chinese(&page(&m, &english(&View { mini_open: true, locked: true, ..view() })), false);
     // and every band that can be picked has its words too
     use crate::view::Band;
     for bands in [[0, 1, 2, 3, 4, 5], [6, 7, 0, 0, 0, 0]] {

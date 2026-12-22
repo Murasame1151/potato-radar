@@ -636,15 +636,14 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
     hear(&mut r, News::Checked(Ok(Some((vec![1], release())))));
     assert_eq!((r.view.update, r.owed, r.at(Hit::UpdateNow)), (Update::Found, true, None));
-    // nor does it open in the small window, where it has no room
-    (r.live.ended, r.saved.mini) = (true, true);
-    r.frame();
-    assert_eq!(r.view.update, Update::Found);
-    r.saved.mini = false;
+    // Once the battle ends, the full main window can show the update prompt even when the independent mini window is open
+    r.mini(true);
+    r.live.ended = true;
     r.frame();
     r.frame();
-    assert!(r.view.update == Update::Asking && r.at(Hit::UpdateNow).is_some());
+    assert!(r.mini_open && r.view.update == Update::Asking && r.at(Hit::UpdateNow).is_some());
     assert!(r.at(Hit::Tab(Tab::Settings)).is_none(), "nothing under the window answers");
+    r.mini(false);
     // 以后再说: not again while the program runs, but 设置 still opens it
     r.press(Hit::UpdateLater);
     assert_eq!((r.view.update, r.owed, r.at(Hit::UpdateNow)), (Update::Found, false, None));
@@ -3003,22 +3002,86 @@ fn m5_zoomed_tick_and_mini_preserve_last_framed_size() {
     assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
     assert!(r.dirty_save_at.is_none());
 
-    // Switching to mini mode while maximized must persist last_framed_size instead of maximized size.
+    // Opening the independent mini window while maximized must preserve last_framed_size instead of maximized size,
+    // and never turn the main window itself into an Op::Panel.
     r.mini(true);
-    assert!(r.saved.mini);
+    assert!(r.mini_open && r.view.mini_open && !r.mini_locked);
     assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Panel(..))));
+    assert!(!r.take_ops().iter().any(|op| matches!(op, Op::Panel(..))));
 
-    // Restoring from mini returns to the saved framed size.
+    // Closing the independent mini window keeps the main window framed.
     r.mini(false);
-    assert!(!r.saved.mini);
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Framed(w, h) if (w - 920.0).abs() < 0.01 && (h - 580.0).abs() < 0.01)));
+    assert!(!r.mini_open && !r.view.mini_open);
+    assert!(!r.take_ops().iter().any(|op| matches!(op, Op::Framed(..))));
 
     // Unzoomed framed resize followed by mini(true) persists the new normal size.
     r.zoomed_override = Some(false);
     r.tick(3.0, (1000.0, 640.0), 1.0);
     r.mini(true);
     assert_eq!((r.saved.width, r.saved.height), (1000.0, Some(640.0)));
+}
+
+#[test]
+fn independent_mini_window_lifecycle_persistence_and_lock_memory() {
+    // Old ui.json without new mini_* fields deserializes cleanly.
+    let legacy: Saved = serde_json::from_str(r#"{"mini":true,"locked":true,"width":1060.0}"#).unwrap();
+    assert_eq!((legacy.mini_pos, legacy.mini_width, legacy.mini_scale), (None, None, None));
+
+    // Relaunching with saved mini=true and locked=true keeps main window framed and restores independent mini open + locked.
+    let saved = Saved {
+        mini: true,
+        locked: true,
+        mini_pos: Some((120, 80)),
+        mini_width: Some(320.0),
+        mini_scale: Some(1.25),
+        ..Saved::default()
+    };
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    let startup_ops = r.take_ops();
+    assert!(startup_ops.iter().any(|op| matches!(op, Op::Framed(..))));
+    assert!(!startup_ops.iter().any(|op| matches!(op, Op::Panel(..) | Op::Through(_))));
+    assert!(r.mini_open && r.view.mini_open && r.mini_locked && r.view.locked);
+    assert_eq!((r.mini_width, r.mini_scale), (320.0, 1.25));
+
+    // Closing via MiniClose sets saved.mini=false while preserving saved.locked=true.
+    r.frame();
+    tell.send(News::Mini(MiniEvent::Click(Hit::MiniClose))).unwrap();
+    r.woken();
+    assert!(!r.mini_open && !r.view.mini_open && !r.saved.mini && r.saved.locked);
+
+    // Reopening via 小窗 restores remembered locked=true, width, and scale.
+    r.click(Hit::Mini);
+    assert!(r.mini_open && r.view.mini_open && r.saved.mini && r.mini_locked && r.view.locked);
+    assert_eq!((r.mini_width, r.mini_scale), (320.0, 1.25));
+
+    // Toggling lock updates and persists saved.locked without pushing Op::Through to main window.
+    r.click(Hit::Lock);
+    assert!(!r.mini_locked && !r.view.locked && !r.saved.locked);
+    assert!(!r.take_ops().iter().any(|op| matches!(op, Op::Through(_))));
+
+    // Moving and resizing the mini window persists pos, width, and scale.
+    tell.send(News::Mini(MiniEvent::Settled { pos: (500, 300), width: 380.0, scale: 1.4 })).unwrap();
+    r.woken();
+    assert_eq!(r.saved.mini_pos, Some((500, 300)));
+    assert_eq!(r.saved.mini_width, Some(380.0));
+    assert_eq!(r.saved.mini_scale, Some(1.4));
+
+    // Global overlay hotkey expands/collapses the main window as framed while keeping mini_open tracked.
+    r.hotkey(HK_TOGGLE);
+    assert!(r.overlay_open && r.mini_open);
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayExpand { from_mini: false, .. })));
+    r.hotkey(HK_TOGGLE);
+    assert!(!r.overlay_open && r.mini_open);
+    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayCollapse { to_mini: false, .. })));
+
+    // Closing and reopening preserves unlocked state and updated geometry.
+    r.click(Hit::Mini);
+    assert!(!r.mini_open && !r.saved.mini);
+    r.click(Hit::Mini);
+    assert!(r.mini_open && r.saved.mini && !r.mini_locked && !r.view.locked);
+    assert_eq!(r.saved.mini_pos, Some((500, 300)));
+    assert_eq!((r.mini_width, r.mini_scale), (380.0, 1.4));
 }
 
 #[test]

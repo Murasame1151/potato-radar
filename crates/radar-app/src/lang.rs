@@ -159,6 +159,10 @@ fn han(c: char) -> bool {
 
 /// New headings and 小本本 copy merged into `TABLE` so `assets/lang.json` stays untouched.
 const EXTRA: &[(&str, [&str; 3])] = &[
+    ("主窗", ["Main", "メイン", "主視窗"]),
+    ("关小窗", ["Close Mini", "ミニを閉じる", "關小窗"]),
+    ("锁定", ["Lock", "ロック", "鎖定"]),
+    ("解锁", ["Unlock", "ロック解除", "解鎖"]),
     ("显示", ["Display", "表示", "顯示"]),
     ("备份与录像", ["Backup & Replays", "バックアップとリプレイ", "備份與錄像"]),
     ("上传与统计", ["Upload & Stats", "送信と統計", "上傳與統計"]),

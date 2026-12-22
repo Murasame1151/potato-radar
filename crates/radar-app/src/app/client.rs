@@ -551,6 +551,8 @@ pub(super) enum News {
         mod_in: bool,
         maybe_in: bool,
     },
+    /// Events from the independent always-on-top mini window.
+    Mini(super::mini_win::MiniEvent),
 }
 
 /// What 小本本's box was opened for: a tag of the user's own, a new line (written in this battle), or line `n`.

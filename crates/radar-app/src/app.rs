@@ -2,6 +2,7 @@
 mod client;
 mod dialog;
 mod input;
+mod mini_win;
 #[cfg(test)]
 mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
@@ -15,6 +16,7 @@ use kit::scene::{Rect, Scene, TextMeasure};
 use kit::scroll::Scroll;
 use kit::window::{App, Op, Pointer, Start, Waker};
 use client::*;
+use mini_win::{MiniEvent, MiniWin, clamp_mini_scale, clamp_mini_width};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -59,9 +61,19 @@ struct Saved {
     prefs: Prefs,
     /// The install chosen in 设置; None: the one played last.
     game: Option<PathBuf>,
+    /// Whether the independent mini window is open (restored on next launch).
     mini: bool,
-    /// The mini panel lets the mouse through.
+    /// Whether the mini window lets the mouse through (remembered across toggles and restarts).
     locked: bool,
+    /// Last screen position (physical pixels, top-left) of the independent mini window.
+    #[serde(default)]
+    mini_pos: Option<(i32, i32)>,
+    /// Logical base width (DIPs) of the independent mini window; defaults to `MINI.0`.
+    #[serde(default)]
+    mini_width: Option<f32>,
+    /// Independent scale multiplier (0.7..=2.0) of the mini window; defaults to 1.0.
+    #[serde(default)]
+    mini_scale: Option<f32>,
     /// Of the full window.
     width: f32,
     /// User-resized height of the full window; None on first launch (uses `SIZE.1` clamped to work area).
@@ -102,7 +114,7 @@ struct Saved {
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, mini_pos: None, mini_width: None, mini_scale: None, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true }
     }
 }
 impl Saved {
@@ -192,7 +204,7 @@ struct SceneKey {
     scene_gen: u64,
     size: (u32, u32),
     scale: u32,
-    mini_only: bool,
+    mini_open: bool,
     tab: Tab,
     from: Tab,
     mode: recent::BattleMode,
@@ -354,7 +366,14 @@ pub struct Radar {
     rest: Option<((Rect, &'static str), f64)>,
     ops: Vec<Op>,
     overlay_open: bool,
-    pending_mini_resize: bool,
+    mini_open: bool,
+    mini_locked: bool,
+    mini_hover: Option<Hit>,
+    mini_width: f32,
+    mini_scale: f32,
+    mini_win: Option<MiniWin>,
+    main_hwnd: isize,
+    clock_sync: Option<(f64, std::time::Instant)>,
     dirty_save_at: Option<f64>,
     last_battle_tab: Tab,
     last_framed_size: (f32, f32),
@@ -447,6 +466,12 @@ impl Radar {
         if radar.view.prefs.update {
             radar.check();
         }
+        if radar.saved.mini
+            && let Some((post, waker)) = &radar.post
+            && post.send(News::Mini(MiniEvent::StartupOpen)).is_ok()
+        {
+            waker.wake();
+        }
         radar
     }
 
@@ -460,15 +485,15 @@ impl Radar {
         self.bump_scene();
     }
 
-    fn scene_key(&self, mini_only: bool) -> SceneKey {
+    fn scene_key(&self) -> SceneKey {
         let v = &self.view;
         let s = &v.stats;
-        let pulsing = !mini_only && matches!(v.update, Update::Found | Update::Asking) && v.hover != Some(Hit::Check);
+        let pulsing = matches!(v.update, Update::Found | Update::Asking) && v.hover != Some(Hit::Check);
         SceneKey {
             scene_gen: self.scene_gen,
             size: (v.size.0.to_bits(), v.size.1.to_bits()),
             scale: v.scale.to_bits(),
-            mini_only,
+            mini_open: v.mini_open,
             tab: v.tab,
             from: v.from,
             mode: v.mode,
@@ -747,6 +772,7 @@ impl Radar {
             asking_modes: Default::default(),
             view: View {
                 prefs: saved.prefs,
+                mini_open: saved.mini,
                 locked: saved.locked,
                 size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
                 scale: 1.0,
@@ -805,13 +831,7 @@ impl Radar {
             rest: None,
             ops: {
                 let scale = if saved.ui_scale > 0.0 { saved.ui_scale } else { 1.0 };
-                let mut ops = vec![Op::Scale(scale)];
-                if saved.mini {
-                    ops.push(Op::Panel(MINI.0, view::mini_size(&saved.prefs.mini).1));
-                    ops.push(Op::Through(saved.locked));
-                } else {
-                    ops.push(Op::Framed(saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)));
-                }
+                let mut ops = vec![Op::Scale(scale), Op::Framed(saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1))];
                 if let Some(b) = saved.hotkey_toggle {
                     ops.push(Op::RegisterHotKey { id: HK_TOGGLE, modifiers: b.modifiers, vk: b.vk });
                 }
@@ -821,7 +841,14 @@ impl Radar {
                 ops
             },
             overlay_open: false,
-            pending_mini_resize: false,
+            mini_open: saved.mini,
+            mini_locked: saved.locked,
+            mini_hover: None,
+            mini_width: saved.mini_width.map(clamp_mini_width).unwrap_or(MINI.0),
+            mini_scale: saved.mini_scale.map(clamp_mini_scale).unwrap_or(1.0),
+            mini_win: None,
+            main_hwnd: 0,
+            clock_sync: None,
             dirty_save_at: None,
             last_battle_tab: Tab::Focus,
             last_framed_size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
@@ -1418,14 +1445,80 @@ impl Radar {
         self.marks.out = Some(self.now);
     }
 
+    fn current_now(&self) -> f64 {
+        self.clock_sync.map_or(self.now, |(base, at)| base + at.elapsed().as_secs_f64())
+    }
+
+    fn ensure_main_hwnd(&mut self) -> isize {
+        if self.main_hwnd == 0 && self.post.is_some() {
+            self.main_hwnd = mini_win::find_main_hwnd();
+        }
+        self.main_hwnd
+    }
+
+    fn sync_mini(&mut self) {
+        if !self.mini_open {
+            return;
+        }
+        let content_h = view::mini_size(&self.view.prefs.mini).1;
+        let px_scale = self.mini_win.as_ref().map_or(self.view.scale.max(0.5), MiniWin::scale_now);
+        let mini_view = View {
+            prefs: self.view.prefs,
+            mini_open: true,
+            locked: self.mini_locked,
+            hover: self.mini_hover,
+            fx: self.view.fx,
+            update: self.view.update,
+            size: (self.mini_width, content_h),
+            scale: px_scale,
+            ui_scale: self.view.ui_scale * self.mini_scale,
+            ..Default::default()
+        };
+        let page = view::mini(&self.live, &mini_view, self.measure.as_ref());
+        let animating = self.view.fx.alert < view::ALERT_PULSE.0;
+        if let Some(win) = &self.mini_win {
+            win.set_content_height(page.wanted);
+            win.update(page.scene, page.hits, animating);
+        }
+    }
+
+    fn launch_mini_win(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let main_hwnd = self.ensure_main_hwnd();
+        let content_h = view::mini_size(&self.view.prefs.mini).1;
+        if self.mini_win.is_none() {
+            self.mini_win = MiniWin::open(
+                main_hwnd,
+                self.saved.mini_pos,
+                self.mini_width,
+                self.mini_scale,
+                self.view.ui_scale,
+                content_h,
+                post,
+                waker,
+            );
+        }
+        self.sync_mini();
+        if let Some(win) = &self.mini_win {
+            win.set_locked(self.mini_locked);
+        }
+        if !self.overlay_open {
+            if let Some(win) = &self.mini_win {
+                win.show();
+            }
+            mini_win::minimize_main(main_hwnd);
+        }
+    }
+
     fn mini(&mut self, on: bool) {
         self.clear_nav();
         self.set_capturing_hotkey(None);
         self.dismiss_note_input();
         self.dismiss_feedback_input();
         self.dirty_save_at = None;
+        self.saved.mini = on;
         if on {
-            let (fw, fh) = if !self.saved.mini && !self.overlay_open && !self.is_zoomed() && self.view.size.0 >= MIN.0 && self.view.size.1 >= MIN.1 {
+            let (fw, fh) = if !self.overlay_open && !self.is_zoomed() && self.view.size.0 >= MIN.0 && self.view.size.1 >= MIN.1 {
                 self.last_framed_size = self.view.size;
                 self.view.size
             } else {
@@ -1433,14 +1526,24 @@ impl Radar {
             };
             self.saved.width = fw;
             self.saved.height = Some(fh);
-            let (w, h) = view::mini_size(&self.view.prefs.mini);
-            self.ops.push(Op::Panel(w, h));
+            self.mini_width = self.saved.mini_width.map(clamp_mini_width).unwrap_or(self.mini_width);
+            self.mini_scale = self.saved.mini_scale.map(clamp_mini_scale).unwrap_or(self.mini_scale);
+            self.mini_open = true;
+            self.mini_locked = self.saved.locked;
+            self.mini_hover = None;
+            self.view.mini_open = true;
+            self.view.locked = self.mini_locked;
+            self.launch_mini_win();
         } else {
-            self.ops.push(Op::Framed(self.saved.width.max(MIN.0), self.saved.height.unwrap_or(SIZE.1).max(MIN.1)));
+            self.mini_win = None;
+            self.mini_open = false;
+            self.mini_hover = None;
+            self.view.mini_open = false;
+            self.view.locked = self.saved.locked;
         }
-        self.saved.mini = on;
         (self.pointer, self.pressed, self.held) = (None, None, None);
         self.save();
+        self.bump_scene();
     }
 
     /// The roster's layout as `layout.json` has it now, when it changed since it was last read or written here: the
@@ -1479,14 +1582,9 @@ impl Radar {
             (p.ape, p.figs, p.figs_live, p.mini, p.group) = (l.ape, l.figs, l.figs_live, l.mini, l.group);
             self.clear_nav();
             self.bump_scene();
-            // the mini panel on show takes its new height, deferred if overlay is expanded
-            if taller && self.saved.mini {
-                if self.overlay_open {
-                    self.pending_mini_resize = true;
-                } else {
-                    let (w, h) = view::mini_size(&l.mini);
-                    self.ops.push(Op::Panel(w, h));
-                }
+            // The independent mini window automatically adjusts its height to match the updated bands.
+            if taller && self.mini_open {
+                self.sync_mini();
             }
         }
     }
@@ -1526,7 +1624,7 @@ impl Radar {
 
     fn take_layout_port(&mut self) -> Option<u16> {
         let (launch, deadline) = self.layout_pending?;
-        if self.now >= deadline || self.saved.mini || self.pending.is_some() || launch != crate::STARTS.load(Ordering::Acquire) {
+        if self.now >= deadline || self.pending.is_some() || launch != crate::STARTS.load(Ordering::Acquire) {
             self.layout_pending = None;
             return None;
         }
@@ -1567,6 +1665,10 @@ impl Radar {
                 self.view.ui_scale = scale;
                 self.clear_nav();
                 self.ops.push(Op::Scale(scale));
+                if let Some(win) = &self.mini_win {
+                    win.set_global_scale(scale);
+                }
+                self.sync_mini();
                 self.save();
             }
             Hit::HotkeyRecord(slot) if slot < 2 => {
@@ -1785,14 +1887,26 @@ impl Radar {
             }
             Hit::Game(_) => {}
             Hit::GameDir => self.pick_game(),
-            Hit::Mini => self.mini(true),
-            Hit::Restore => self.mini(false),
-            Hit::Lock => {
-                self.saved.locked = !self.saved.locked;
-                self.view.locked = self.saved.locked;
-                self.ops.push(Op::Through(self.saved.locked));
+            Hit::Mini => self.mini(!self.mini_open),
+            Hit::MiniClose => self.mini(false),
+            Hit::Restore => {
+                let main_hwnd = self.ensure_main_hwnd();
+                mini_win::restore_main(main_hwnd);
+            }
+            Hit::Lock if self.mini_open => {
+                self.mini_locked = !self.mini_locked;
+                self.saved.locked = self.mini_locked;
+                self.view.locked = self.mini_locked;
+                if self.mini_locked {
+                    self.mini_hover = None;
+                }
+                self.sync_mini();
+                if let Some(win) = &self.mini_win {
+                    win.set_locked(self.mini_locked);
+                }
                 self.save();
             }
+            Hit::Lock => {}
             Hit::Replay => self.pick_replay(),
             Hit::Node(i) => {
                 if let Some(to) = self.playback.as_ref().and_then(|p| p.swings.get(i)).map(|s| s.to) {
@@ -2531,6 +2645,7 @@ impl App for Radar {
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
         let moved = size != self.view.size || scale != self.view.scale;
         self.now = now;
+        self.clock_sync = Some((now, std::time::Instant::now()));
         self.open_layout_if_ready();
         (self.view.size, self.view.scale) = (size, scale);
         if moved {
@@ -2538,7 +2653,7 @@ impl App for Radar {
             self.clear_nav();
         }
         let zoomed = self.is_zoomed();
-        if !self.saved.mini && !self.overlay_open && !zoomed && size != self.last_framed_size && size.0 >= MIN.0 && size.1 >= MIN.1 {
+        if !self.overlay_open && !zoomed && size != self.last_framed_size && size.0 >= MIN.0 && size.1 >= MIN.1 {
             self.last_framed_size = size;
             self.saved.width = size.0;
             self.saved.height = Some(size.1);
@@ -2592,12 +2707,12 @@ impl App for Radar {
         if self.view.tab == Tab::Settings && (self.view.prefs.streamer || self.mod_in || self.drop_failed) && now - self.friends.1 >= 3.0 {
             self.poll_friends();
         }
-        if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
+        if self.owed && self.view.update == Update::Found && !self.fighting() {
             self.ask_update();
         }
         // any window over the page (the update ones as view/update.rs draws them) takes the floating box away
         let update_window = matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
-        if moved || pane_moved || self.view.tab != Tab::Help || self.view.help_tab != view::HelpTab::Help || !self.feedback_open || self.saved.mini || update_window || self.view.news.is_some() || self.view.mod_ask.is_some() || self.view.share_ask || self.view.purged || self.view.told {
+        if moved || pane_moved || self.view.tab != Tab::Help || self.view.help_tab != view::HelpTab::Help || !self.feedback_open || update_window || self.view.news.is_some() || self.view.mod_ask.is_some() || self.view.share_ask || self.view.purged || self.view.told {
             self.dismiss_feedback_input();
         }
         let on = self.pointer.filter(|_| self.held.is_none()).and_then(|(x, y)| self.told(x, y));
@@ -2613,7 +2728,7 @@ impl App for Radar {
         };
         self.view.tip = tip;
         let modal_now = self.has_modal();
-        if modal_now || self.saved.mini || self.view.tab != Tab::Settings {
+        if modal_now || self.view.tab != Tab::Settings {
             self.set_capturing_hotkey(None);
         }
         if !self.marks.had_modal && modal_now {
@@ -2622,23 +2737,19 @@ impl App for Radar {
         self.marks.had_modal = modal_now;
         self.sample(now);
         self.view.hover = self.held.map(|h| h.bar).or_else(|| self.pointer.and_then(|(x, y)| self.hit(x, y)));
+        self.sync_mini();
     }
 
     fn scene(&self) -> Scene<Style> {
-        let mini_only = self.saved.mini && !self.overlay_open;
         let fx_active = self.view.fx.moving();
-        let key = (!fx_active).then(|| self.scene_key(mini_only));
+        let key = (!fx_active).then(|| self.scene_key());
         if let Some(ref k) = key
             && let Some((ref cached_k, ref cached_scene)) = *self.scene_cache.borrow()
             && cached_k == k
         {
             return cached_scene.clone();
         }
-        let page = if mini_only {
-            view::mini(&self.live, &self.view, self.measure.as_ref())
-        } else {
-            view::page(self.model(), &self.lists(), &self.view, self.measure.as_ref())
-        };
+        let page = view::page(self.model(), &self.lists(), &self.view, self.measure.as_ref());
         let has_spinner = page.spinning
             && page.scene.items.iter().any(|item| matches!(item.kind, kit::scene::Kind::Icon { icon: view::Icon::Spin, .. }));
         self.hits.replace(page.hits);
@@ -2651,7 +2762,7 @@ impl App for Radar {
         let scene = page.scene;
         *self.scene_cache.borrow_mut() = if !fx_active {
             // Recompute key after updating `spinning` so a newly appeared spinner invalidates on the next turn.
-            Some((self.scene_key(mini_only), scene.clone()))
+            Some((self.scene_key(), scene.clone()))
         } else {
             None
         };
@@ -2676,8 +2787,7 @@ impl App for Radar {
         {
             want(since + REST - self.now);
         }
-        let mini_only = self.saved.mini && !self.overlay_open;
-        if !mini_only && matches!(self.view.update, Update::Found | Update::Asking) && self.view.hover != Some(Hit::Check) {
+        if matches!(self.view.update, Update::Found | Update::Asking) && self.view.hover != Some(Hit::Check) {
             want(0.08);
         }
         if let Some(at) = self.dirty_save_at {
@@ -2690,6 +2800,9 @@ impl App for Radar {
     }
 
     fn woken(&mut self) {
+        if self.mini_open {
+            self.now = self.current_now();
+        }
         while let Ok(news) = self.news.try_recv() {
             match news {
                 News::Battle(starts, b, frames) => {
@@ -2703,9 +2816,6 @@ impl App for Radar {
                     self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
                     self.review_live(true);
-                    if self.saved.mini {
-                        (self.opened, self.playback) = (None, None);
-                    }
                     if self.opened.is_none() {
                         self.view.open = None;
                     }
@@ -3012,6 +3122,41 @@ impl App for Radar {
                         self.drop_failed = next_drop_failed;
                     }
                 }
+                News::Mini(ev) => match ev {
+                    MiniEvent::StartupOpen => {
+                        if self.mini_open && self.mini_win.is_none() {
+                            self.launch_mini_win();
+                        }
+                    }
+                    MiniEvent::Hover(h) => {
+                        self.mini_hover = h;
+                    }
+                    MiniEvent::Click(hit) => match hit {
+                        Hit::Lock | Hit::Restore | Hit::MiniClose => self.click(hit),
+                        _ => {}
+                    },
+                    MiniEvent::Sizing { width, scale } => {
+                        self.mini_width = clamp_mini_width(width);
+                        self.mini_scale = clamp_mini_scale(scale);
+                    }
+                    MiniEvent::Settled { pos, width, scale } => {
+                        self.mini_width = clamp_mini_width(width);
+                        self.mini_scale = clamp_mini_scale(scale);
+                        self.saved.mini_pos = Some(pos);
+                        self.saved.mini_width = Some(self.mini_width);
+                        self.saved.mini_scale = Some(self.mini_scale);
+                        self.save();
+                    }
+                    MiniEvent::Tick => {}
+                    MiniEvent::Poll => {
+                        let now = self.current_now();
+                        if self.post.is_some() && now - self.layout_looked >= 1.0 {
+                            self.layout_looked = now;
+                            self.poll_layout();
+                        }
+                    }
+                    MiniEvent::Closed => self.mini(false),
+                },
             }
         }
         // the new exe waits for this battle's end: seen in its frames, which come here also while minimized (no tick
@@ -3021,6 +3166,12 @@ impl App for Radar {
             self.restart();
         }
         self.count();
+        if self.mini_open {
+            let now = self.current_now();
+            self.now = now;
+            self.sample(now);
+            self.sync_mini();
+        }
     }
 
     fn pointer(&mut self, kind: Pointer, x: f32, y: f32) {
@@ -3093,9 +3244,7 @@ impl App for Radar {
         self.hit(x, y).is_none()
     }
 
-    fn double_click(&mut self) {
-        self.mini(false);
-    }
+    fn double_click(&mut self) {}
 
     fn hotkey(&mut self, id: i32) {
         self.set_capturing_hotkey(None);
@@ -3113,18 +3262,22 @@ impl App for Radar {
                         self.go(self.last_battle_tab);
                     }
                     self.overlay_open = true;
+                    if let Some(win) = &self.mini_win {
+                        win.hide();
+                    }
                     let w = self.saved.width.max(MIN.0);
                     let h = self.saved.height.unwrap_or(SIZE.1).max(MIN.1);
-                    self.ops.push(Op::OverlayExpand { width: w, height: h, from_mini: self.saved.mini });
+                    self.ops.push(Op::OverlayExpand { width: w, height: h, from_mini: false });
                 } else {
                     self.overlay_open = false;
-                    self.pending_mini_resize = false;
-                    let (w, h) = if self.saved.mini {
-                        view::mini_size(&self.view.prefs.mini)
-                    } else {
-                        (self.saved.width.max(MIN.0), self.saved.height.unwrap_or(SIZE.1).max(MIN.1))
-                    };
-                    self.ops.push(Op::OverlayCollapse { width: w, height: h, to_mini: self.saved.mini });
+                    let (w, h) = (self.saved.width.max(MIN.0), self.saved.height.unwrap_or(SIZE.1).max(MIN.1));
+                    self.ops.push(Op::OverlayCollapse { width: w, height: h, to_mini: false });
+                    if self.mini_open {
+                        if let Some(win) = &self.mini_win {
+                            win.show();
+                        }
+                        self.sync_mini();
+                    }
                 }
             }
             HK_SWITCH => {
